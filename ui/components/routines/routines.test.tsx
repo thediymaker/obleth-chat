@@ -8,7 +8,7 @@ import { polyfillLayout } from "@/components/chat/test-queries";
 import { mockApi, renderPage } from "@/components/manage/test-utils";
 import { ApiError } from "@/lib/api";
 import { dayFromToday, nextWords, renewable, scheduleWords, stateWords, type Routine, type RoutineDetail, type RoutineLimits } from "./api";
-import { routineBody } from "./routine-dialog";
+import { RoutineDialog, routineBody } from "./routine-dialog";
 import { RoutinePage, RoutinesPage } from "./routines-page";
 
 vi.mock("@/lib/session", () => import("@/components/manage/test-utils"));
@@ -217,5 +217,25 @@ describe("a routine's page", () => {
     mockApi(() => new ApiError("Not found", 404), { routines: true });
     renderPage(<RoutinePage id="r9" />);
     expect(await screen.findByRole("link", { name: /routines/i })).toHaveAttribute("href", "/routines");
+  });
+});
+
+describe("the dialog", () => {
+  test("a new routine starts on the person's default model, weekdays at 8:00", async () => {
+    mockApi(
+      (path) =>
+        path === "/api/models"
+          ? { models: [{ id: "auto", name: "Auto" }, { id: "m1", name: "Model One" }, { id: "m2", name: "Model Two" }] }
+          : path === "/api/preferences"
+            ? { preferences: { defaultModel: "m2" } }
+            : { projects: [], connections: [], collections: [] },
+      { routines: true },
+    );
+    renderPage(<RoutineDialog open onOpenChange={vi.fn()} limits={limits} />);
+    await waitFor(() => expect(screen.getByLabelText("Model").textContent).toContain("Model Two"));
+    expect(screen.getByLabelText("When").textContent).toContain("Weekdays");
+    expect(screen.getByText(/Weekdays at about 8:00, in /)).toBeInTheDocument();
+    expect(screen.getByLabelText("Time limit")).toHaveValue(10);
+    expect(screen.getByLabelText("Ends on")).toHaveValue(dayFromToday(30));
   });
 });

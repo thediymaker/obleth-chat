@@ -62,7 +62,7 @@ export function RoutineDialog({ open, onOpenChange, routine, limits, onSaved }: 
   const client = useQueryClient();
   const features = useCapabilities().data?.features ?? {};
   const models = (useModels().data ?? []).filter((m) => m.id);
-  const preferences = usePreferences().data as { defaultModel?: string } | undefined;
+  const preferences = (usePreferences().data as { preferences?: { defaultModel?: string } } | undefined)?.preferences;
   const projects = useProjects().data?.projects ?? [];
   const collections = useCollections(!!features.knowledge).data?.collections ?? [];
   const connections = useConnections(!!features.connections && open).data ?? [];
@@ -120,7 +120,8 @@ export function RoutineDialog({ open, onOpenChange, routine, limits, onSaved }: 
         </Columns>
         <CheckField id="routine-quiet" label="Only tell me when there is something to report" defaultChecked={routine?.quiet ?? false} description="A run with nothing new is kept in the routine's history, but it does not show in your chats or in the count." />
         <Columns>
-          <SelectField id="routine-model" label="Model" options={models.map((m) => [m.id, m.name || m.id] as const)} defaultValue={model} />
+          {/* Picked again once the models and the person's default have loaded. */}
+          <SelectField key={model} id="routine-model" label="Model" options={models.map((m) => [m.id, m.name || m.id] as const)} defaultValue={model} />
           <SelectField id="routine-project" label="Project" options={[["", "No project"] as const, ...projects.map((p) => [p.id, p.name] as const)]} defaultValue={routine?.projectId ?? ""} help="Each run's chat goes in it, with what a project chat gets." />
         </Columns>
         {(connections.length > 0 || features.workspaces || features.browser || (features.knowledge && collections.length > 0)) && (

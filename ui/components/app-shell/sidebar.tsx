@@ -1,9 +1,10 @@
 "use client";
 
-import { Bookmark, Brain, ChevronDown, ChevronRight, Folder, Layers, LogOut, MessageSquare, MessageSquarePlus, MoreHorizontal, Plus, Search, Server, Settings, Users } from "lucide-react";
+import { Bookmark, Brain, CalendarClock, ChevronDown, ChevronRight, Folder, Layers, LogOut, MessageSquare, MessageSquarePlus, MoreHorizontal, Plus, Search, Server, Settings, Users } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { Brand } from "@/components/brand";
+import { useRoutineBadge } from "@/components/routines/api";
 import { ChatMenuItems } from "@/components/chat/chat-menu";
 import { NEW_CHAT_EVENT, useChatSelect } from "@/components/chat/chat-provider";
 import { Button } from "@/components/ui/button";
@@ -43,12 +44,15 @@ export function Sidebar({ onNavigate, onSearch, onFeedback }: { onNavigate?: () 
   // The chat a reply is being written in here is marked as alive at once; the list
   // says the same of chats at work in other windows, and which one waits for an answer.
   const working = useChatSelect((store) => store.streamChatId);
+  // Routine runs not opened yet that reported or need the person.
+  const { data: fresh = 0 } = useRoutineBadge();
   const features = capabilities?.features ?? {};
   const section = sectionOf(path);
   const name = user.display_name || user.username;
-  const nav = [
+  const nav: { id: string; href: string; label: string; icon: typeof MessageSquare; on: boolean; count?: number }[] = [
     { id: "chat", href: "/", label: "Chat", icon: MessageSquare, on: true },
     { id: "projects", href: "/projects", label: "Projects", icon: Folder, on: true },
+    { id: "routines", href: "/routines", label: "Routines", icon: CalendarClock, on: !!features.routines, count: fresh },
     { id: "library", href: "/library", label: "Library", icon: Bookmark, on: !!features.knowledge },
     { id: "memory", href: "/memory", label: "Memory", icon: Brain, on: !!features.memory },
     { id: "batches", href: "/batches", label: "Batches", icon: Layers, on: !!features.batches },
@@ -83,7 +87,7 @@ export function Sidebar({ onNavigate, onSearch, onFeedback }: { onNavigate?: () 
         <kbd className="ml-auto rounded-sm border border-current px-[5px] py-px font-sans text-2xs font-normal">⇧⌘O</kbd>
       </Button>
       <nav className="grid gap-0.5">
-        {nav.map(({ id, href, label, icon: Icon }) => (
+        {nav.map(({ id, href, label, icon: Icon, count }) => (
           <Link
             key={id}
             href={href}
@@ -96,6 +100,11 @@ export function Sidebar({ onNavigate, onSearch, onFeedback }: { onNavigate?: () 
           >
             <Icon className="size-4 opacity-80" />
             {label}
+            {!!count && (
+              <span className="ml-auto min-w-5 rounded-full bg-signal px-1.5 text-center text-2xs leading-5 font-semibold text-signal-foreground tabular-nums" aria-label={`${count} new`}>
+                {count > 99 ? "99+" : count}
+              </span>
+            )}
           </Link>
         ))}
       </nav>

@@ -33,6 +33,7 @@ import { SelectionBar } from "./selection-bar";
 import { SidePane } from "./side-pane";
 import { NotFound } from "@/components/app-shell/page";
 import { Pill } from "@/components/manage/kit";
+import { useRoutineOpened } from "@/components/routines/api";
 
 function Alert({ message, onRetry }: { message: string; onRetry?: () => void }) {
   if (!message) return null;
@@ -285,6 +286,7 @@ export function ChatPage({ id }: { id: string }) {
   const c = store.active?.id === id ? store.active : null;
   const readOnly = !!store.shared || !c;
   usePageChrome(c?.title || "Chat", useMemo(() => (readOnly ? <FocusToggle /> : <DetailsButton />), [readOnly]), "Chat");
+  useRoutineOpened(id);
   // ⌘. opens and closes the chat's details.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

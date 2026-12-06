@@ -1356,13 +1356,15 @@ export class ChatStore {
     this.queuedNotes.delete(id);
     return list.filter((n) => !read.has(n));
   }
-  /** Allow, allow for the chat, or deny a step waiting for approval. */
-  async decide(callId: string, choice: "allow" | "chat" | "deny") {
+  /** Allow, allow for the chat, allow for the routine whose run this is, or deny a
+   *  step waiting for approval. */
+  async decide(callId: string, choice: "allow" | "chat" | "routine" | "deny") {
     const id = this.route.id,
       remember = choice === "chat",
-      decision = remember ? "allow" : choice;
+      routine = choice === "routine",
+      decision = remember || routine ? "allow" : choice;
     try {
-      await this.options.api.request(`${chatPath(id)}/approvals`, { method: "POST", body: { callId, decision, remember } });
+      await this.options.api.request(`${chatPath(id)}/approvals`, { method: "POST", body: { callId, decision, remember, ...(routine ? { routine } : {}) } });
     } catch (e) {
       // The answer never arrived, so the step still waits for one: the card stays.
       this.toast((e as Error).message);

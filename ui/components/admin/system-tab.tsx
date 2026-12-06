@@ -20,6 +20,7 @@ import { CompareCard, type CompareSettings } from "./compare-card";
 import { LogCard, type LogSettings } from "./log-card";
 import { MemoryCard, type MemorySettings } from "./memory-card";
 import { NotebookCard, type NotebookSettings } from "./notebook-card";
+import { RoutinesCard, type RoutineSettings } from "./routines-card";
 
 // ---- About ----
 
@@ -647,6 +648,7 @@ export function SystemTab() {
   const notebook = useQuery({ queryKey: ["admin", "notebook"], queryFn: () => orError<NotebookSettings>("/api/admin/notebook"), enabled: knowledge });
   const banner = useQuery({ queryKey: ["admin", "banner"], queryFn: () => orError<BannerSettings & { error?: string }>("/api/admin/banner") });
   const log = useQuery({ queryKey: ["admin", "log"], queryFn: () => orError<LogSettings>("/api/admin/log") });
+  const routines = useQuery({ queryKey: ["admin", "routines"], queryFn: () => orError<RoutineSettings>("/api/admin/routines") });
   const set = <T,>(key: string) => (value: T) => queries.setQueryData(["admin", key], value);
   const pages: [typeof Box, string, string, string][] = [
     [Box, "Connect the gateway", "/connect-gateway", "Model access and inference through Obleth"],
@@ -711,6 +713,21 @@ export function SystemTab() {
                 log={log.data}
                 onSaved={(saved) => {
                   set<LogSettings>("log")(saved);
+                  queries.invalidateQueries({ queryKey: ["capabilities"] });
+                }}
+              />
+            ))}
+          {routines.data &&
+            (routines.data.error ? (
+              <Section title="Routines">
+                <ErrorBox error={routines.data.error} />
+              </Section>
+            ) : (
+              <RoutinesCard
+                key={`routines-${JSON.stringify(routines.data)}`}
+                routines={routines.data}
+                onSaved={(saved) => {
+                  set<RoutineSettings>("routines")(saved);
                   queries.invalidateQueries({ queryKey: ["capabilities"] });
                 }}
               />

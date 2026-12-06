@@ -2549,7 +2549,9 @@ async fn run_generation(
                             // allowed for the routine from now on.
                             let for_routine = routine.as_ref().filter(|_| !replaces);
                             if let Some(run) = for_routine {
-                                entry["routine"] = json!({"id":run.routine,"name":run.name});
+                                let (connection, tool) = set.grant(index);
+                                entry["routine"] = json!({"id":run.routine,"name":run.name,
+                                    "connectionId":connection,"tool":tool});
                             }
                             record(&mut activity, &entry, false);
                             emit(&mut tx, "tool", entry.clone());

@@ -800,6 +800,24 @@ async fn a_card_in_a_run_allows_the_tool_for_the_routine_from_now_on(pool: PgPoo
         .fetch_one(&f.pool)
         .await
         .unwrap();
+    // The card says which routine, and what allowing it for the routine would grant.
+    let activity: Value = sqlx::query_scalar(
+        "SELECT activity FROM messages WHERE conversation_id = $1 AND role = 'assistant'",
+    )
+    .bind(chat)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let card = activity
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "call_note")
+        .unwrap();
+    assert_eq!(
+        card["routine"],
+        json!({"id":id,"name":"Notes","connectionId":connection,"tool":"add_note"})
+    );
     let (status, _) = call(
         &f.app,
         "POST",

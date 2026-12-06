@@ -182,6 +182,9 @@ pub async fn run_once(pool: &PgPool) -> Result<Option<RunReport>, ApiError> {
     sqlx::query("DELETE FROM oidc_transactions WHERE expires_at <= NOW()")
         .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM globus_sign_ins WHERE expires_at <= NOW()")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM login_throttles WHERE window_start < FLOOR(EXTRACT(EPOCH FROM NOW()) / 60)::BIGINT - $1")
         .bind(crate::auth::FAILING_WINDOWS)
         .execute(&mut *tx)

@@ -1170,7 +1170,7 @@ async fn run_generation(
     let mut first = true;
     let generation_id = turn.generation_id;
     if let Some(set) = toolset.as_mut() {
-        set.begin(generation_id);
+        set.begin(generation_id, turn.assistant_id);
     }
     let mut tx = Some(tx);
     // Where the chat's attached files are in its workspace, for the model.
@@ -2408,6 +2408,7 @@ async fn run_generation(
                     {
                         // What the card shows comes from the code that will carry the
                         // call out; a call it would refuse is refused without asking.
+                        set.prepare(index, &call.arguments).await;
                         let review = match set.review(index, &call.arguments) {
                             Ok(review) => review,
                             Err(error) => {

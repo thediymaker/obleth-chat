@@ -260,6 +260,9 @@ export function explanation(check: Check): string {
   }
 }
 
+/** A statement in quotation marks, unless it already is one. */
+export const inQuotes = (statement: string) => (/^["“„«].*["”“»]$/s.test(statement.trim()) ? statement.trim() : `“${statement.trim()}”`);
+
 /** The ordinary message that asks the model to find sources for a statement. */
 export const askForSources = (statement: string) =>
   `Find sources for this statement and say where each comes from:\n\n${statement

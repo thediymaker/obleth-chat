@@ -12,7 +12,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { messageOf } from "@/components/manage/kit";
 import { api } from "@/lib/api";
-import { askForSources, checksKey, checksPath, explanation, headline, placeOf, toneOf, type Check, type CheckFinding, type CheckTone } from "@/lib/chat/checks";
+import { askForSources, checksKey, checksPath, explanation, headline, inQuotes, placeOf, toneOf, type Check, type CheckFinding, type CheckTone } from "@/lib/chat/checks";
 import type { Message } from "@/lib/chat/types";
 import { cn } from "@/lib/utils";
 import { useChatStore } from "./chat-provider";
@@ -126,8 +126,9 @@ function Finding({ f }: { f: CheckFinding }) {
   return <Passage f={f} tone={f.kind === "quote" ? "verified" : "reading"} />;
 }
 
-/** One check's result, with what it established and what it did not. */
-export function CheckResult({ check, chatId, mine }: { check: Check; chatId: string; mine: boolean }) {
+/** One check's result, with what it established and what it did not. `bare` leaves out
+ *  the result in a few words and the statement, which a list row already shows. */
+export function CheckResult({ check, chatId, mine, bare = false }: { check: Check; chatId: string; mine: boolean; bare?: boolean }) {
   const store = useChatStore();
   const queries = useQueryClient();
   const [busy, setBusy] = useState(false);
@@ -159,13 +160,13 @@ export function CheckResult({ check, chatId, mine }: { check: Check; chatId: str
     });
   return (
     <div className="grid min-w-0 gap-2.5 text-sm" data-check-result={check.id} data-tone={tone}>
-      <div className="flex min-w-0 items-start gap-2.5">
+      <div className={cn("flex min-w-0 items-start gap-2.5", bare && "sr-only")}>
         <Dot tone={tone} />
         <div className="min-w-0 flex-1">
           <p className="font-medium text-foreground" role={tone === "now" ? "status" : undefined}>
             {headline(check)}
           </p>
-          <p className="mt-0.5 line-clamp-3 text-text-2 [overflow-wrap:anywhere]">“{check.statement}”</p>
+          <p className="mt-0.5 line-clamp-3 text-text-2 [overflow-wrap:anywhere]">{inQuotes(check.statement)}</p>
         </div>
       </div>
       {findings.map((f, i) => (
@@ -235,13 +236,13 @@ export function SourceChecks({ m }: { m: Message }) {
                 <Dot tone={tone} />
                 <span className="min-w-0 flex-1">
                   <span className="block text-sm font-medium text-foreground">{headline(check)}</span>
-                  <span className="block truncate text-xs text-muted-foreground">“{check.statement}”</span>
+                  <span className="block truncate text-xs text-muted-foreground">{inQuotes(check.statement)}</span>
                 </span>
                 <ChevronDown className={cn("mt-1 size-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-180")} />
               </button>
               {open && (
                 <div className="border-t border-line-soft px-3 py-3">
-                  <CheckResult check={check} chatId={chatId} mine={owner} />
+                  <CheckResult check={check} chatId={chatId} mine={owner} bare />
                 </div>
               )}
             </li>

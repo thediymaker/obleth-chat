@@ -8,8 +8,10 @@
 
 import { Bookmark, Check, ChevronDown, Clock, Download, File, Globe, MessageSquare, Orbit, PanelLeft, Play, Terminal, Users } from "lucide-react";
 import { useEffect, useState } from "react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Pill } from "@/components/manage/kit";
+import { api } from "@/lib/api";
 import { clock } from "@/lib/chat/composer";
 import { steerDraft } from "@/lib/chat/steer-draft";
 import { changeOf, FILE_TOOLS, filterOf, gist, isLive, runState, stagesOf, stats as statsOf, steerPlaceholder, stepMark, stepTime, browsing, TOOL_ICONS, workOf, type ChangeItem, type Row, type Stats, type Work } from "@/lib/chat/turn";
@@ -137,23 +139,29 @@ function StepText({ s }: { s: ActivityEntry }) {
   return <>{s.summary || s.tool}</>;
 }
 
-const DECISIONS: ["allow" | "chat" | "deny", (s: ActivityEntry) => string, boolean][] = [
+const DECISIONS: ["allow" | "chat" | "routine" | "deny", (s: ActivityEntry) => string, boolean][] = [
   ["allow", (s) => (s.question ? "Allow once" : "Allow"), true],
   ["chat", (s) => s.remember || "Allow for this chat", false],
+  ["routine", () => "Allow for this routine", false],
   ["deny", () => "Deny", false],
 ];
+const decisionTitle = (decision: string, s: ActivityEntry) =>
+  decision === "chat" ? `Run ${s.summary} without asking for the rest of this chat` : decision === "routine" ? `Run ${s.summary} without asking in this routine's runs from now on` : undefined;
 function Decisions({ s, size = "xs" }: { s: ActivityEntry; size?: "xs" | "sm" }) {
   const store = useChatStore();
   const [busy, setBusy] = useState(false);
+  // A card in a routine's run may allow the tool for the routine, when the change
+  // cannot destroy anything (the server says so with `routine`).
+  const decisions = DECISIONS.filter(([decision]) => decision !== "routine" || s.routine);
   return (
     <>
-      {DECISIONS.map(([decision, label, primary]) => (
+      {decisions.map(([decision, label, primary]) => (
         <Button
           key={decision}
           size={size}
           variant={primary ? "default" : "outline"}
           disabled={busy}
-          title={decision === "chat" ? `Run ${s.summary} without asking for the rest of this chat` : undefined}
+          title={decisionTitle(decision, s)}
           onClick={async () => {
             setBusy(true);
             await store.decide(s.id!, decision);
@@ -175,6 +183,40 @@ function Approval({ s }: { s: ActivityEntry }) {
       <div className="flex flex-wrap items-center gap-2">
         <Decisions s={s} />
       </div>
+    </div>
+  );
+}
+
+/** A routine's run that stopped at a step for the person's say, after it ended: what
+ *  they can do now, without a run waiting for the answer. */
+function Unanswered({ s }: { s: ActivityEntry }) {
+  const [state, setState] = useState<"" | "busy" | "done">("");
+  const routine = s.routine as { id: string; name: string; connectionId?: string; tool?: string } | undefined;
+  async function allow() {
+    setState("busy");
+    try {
+      await api.request(`/api/routines/${encodeURIComponent(routine!.id)}/grants`, { method: "POST", body: { connectionId: routine!.connectionId, tool: routine!.tool } });
+      setState("done");
+    } catch (e) {
+      toast((e as Error).message);
+      setState("");
+    }
+  }
+  return (
+    <div className="mt-2 grid gap-2 rounded-lg border border-amber/40 bg-amber/[0.06] px-3 py-2.5">
+      <span className={EYEBROW_ASK}>Needs your say</span>
+      <span className="text-md">The run stopped here, since nobody was there to answer. Reply in this chat to carry on, and you will be asked again.</span>
+      {routine?.connectionId && routine.tool && (
+        <div className="flex flex-wrap items-center gap-2">
+          {state === "done" ? (
+            <span className="text-sm text-text-2">Allowed for “{routine.name}” from its next run.</span>
+          ) : (
+            <Button size="xs" variant="outline" disabled={state === "busy"} onClick={allow} title={`Run ${s.summary} without asking in this routine's runs from now on`}>
+              Allow for this routine
+            </Button>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -335,6 +377,13 @@ function Step({ s }: { s: ActivityEntry }) {
         <div className="flex items-center">{head}</div>
         {s.detail && <Pre text={s.detail} />}
         <Approval s={s} />
+      </>
+    );
+  else if (s.unanswered)
+    body = (
+      <>
+        <div className="flex items-center">{head}</div>
+        <Unanswered s={s} />
       </>
     );
   else if (detail && !(FILE_TOOLS.has(s.tool || "") && s.status === "completed"))

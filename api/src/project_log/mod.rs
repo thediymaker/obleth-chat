@@ -895,6 +895,23 @@ struct ChoiceInput {
     time_zone: Option<String>,
 }
 
+/// Whether a time zone, as a browser names it, is one Postgres knows.
+pub async fn known_zone(pool: &PgPool, zone: &str) -> Result<bool, sqlx::Error> {
+    let shaped = !zone.is_empty()
+        && zone.len() <= 64
+        && zone.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && zone
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_+/-".contains(c));
+    Ok(shaped
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)",
+        )
+        .bind(zone)
+        .fetch_one(pool)
+        .await?)
+}
+
 /// Saves the person's switch and zone; a zone must be one Postgres knows.
 pub async fn save_choice_for(
     pool: &PgPool,
@@ -903,20 +920,7 @@ pub async fn save_choice_for(
     time_zone: Option<&str>,
 ) -> Result<Choice, ApiError> {
     if let Some(zone) = time_zone {
-        let shaped = !zone.is_empty()
-            && zone.len() <= 64
-            && zone.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-            && zone
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "_+/-".contains(c));
-        let known = shaped
-            && sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)",
-            )
-            .bind(zone)
-            .fetch_one(pool)
-            .await?;
-        if !known {
+        if !known_zone(pool, zone).await? {
             return Err(ApiError::bad("That is not a time zone this server knows"));
         }
     }

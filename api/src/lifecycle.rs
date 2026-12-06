@@ -26,35 +26,48 @@ pub async fn stop(
     Json(body): Json<Stop>,
 ) -> Result<Json<Value>, ApiError> {
     let user = state.auth.require(&headers, true).await?;
+    request_stop(&state, user.id, id, body.generation_id).await?;
+    Ok(Json(
+        json!({"conversation":state.store.get(user.id,id).await?}),
+    ))
+}
+
+/// Stops a chat's running reply as the person's Stop does, when `generation` is the
+/// one running; a reply that already ended is left as it is. A routine's time limit
+/// stops its run this way.
+pub async fn request_stop(
+    state: &AppState,
+    owner: Uuid,
+    id: Uuid,
+    generation: Uuid,
+) -> Result<(), ApiError> {
     // Recover an already-expired lease before comparing the requested generation.
-    state.store.recover_expired(user.id).await?;
+    state.store.recover_expired(owner).await?;
     let mut tx = state.store.pool.begin().await?;
     // The person was checked as the request came in.
-    store::lock_owner(&mut tx, user.id, Require::Any).await?;
+    store::lock_owner(&mut tx, owner, Require::Any).await?;
     let (active,): (Option<Uuid>,) = sqlx::query_as(
         "SELECT active_generation FROM conversations WHERE id=$1 AND owner_id=$2 FOR UPDATE",
     )
     .bind(id)
-    .bind(user.id)
+    .bind(owner)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(ApiError::not_found)?;
     if let Some(active) = active {
-        if active != body.generation_id {
+        if active != generation {
             return Err(ApiError::conflict(
                 "A different response is now running. Refresh before stopping it.",
             ));
         }
         sqlx::query("UPDATE conversations SET generation_cancel_requested=TRUE WHERE id=$1 AND owner_id=$2 AND active_generation=$3")
-            .bind(id).bind(user.id).bind(active).execute(&mut *tx).await?;
+            .bind(id).bind(owner).bind(active).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     if active.is_some() {
         state.wakeups.send(&state.store.pool, &stop_key(id)).await;
     }
-    Ok(Json(
-        json!({"conversation":state.store.get(user.id,id).await?}),
-    ))
+    Ok(())
 }
 
 /// The wake-up key Stop sends for a chat's running reply, on every replica.

@@ -1084,6 +1084,30 @@ impl Toolset {
         }
     }
 
+    /// Whether a change may destroy or replace what exists, so that it asks the
+    /// person whatever a routine was allowed to do. Chat's own tools are told by what
+    /// they do: cancelling a job, replacing or trashing files, applying or deleting
+    /// Kubernetes resources, anything on a device, starting or cancelling a Globus
+    /// transfer. Another service's tool only adds when its server says so.
+    pub fn replaces(&self, index: usize, arguments: &str) -> bool {
+        let offered = &self.tools[index];
+        if offered.tool.read_only {
+            return false;
+        }
+        let arguments: Value = serde_json::from_str(arguments).unwrap_or(json!({}));
+        match &self.servers[offered.server].backend {
+            Backend::Mcp { .. } => !offered.tool.additive,
+            Backend::Slurm(..) => match offered.tool.name.as_str() {
+                "submit" | "files_move" => false,
+                "files_write" => arguments["overwrite"] == true,
+                _ => true,
+            },
+            // A transfer replaces files of the same name at the destination, and a
+            // cancel cannot be undone.
+            Backend::Kubernetes(_) | Backend::Device | Backend::Globus(_) => true,
+        }
+    }
+
     /// The call's arguments as the tool will get them. A tool of Chat's own that
     /// changes something takes only the arguments it names: one it would ignore has
     /// no place in a call a person is asked to read and allow. Its yes/no arguments
@@ -1392,7 +1416,8 @@ pub enum Decision {
     Expired,
 }
 
-/// Records that a tool call waits for the person.
+/// Records that a tool call waits for the person. `routine` is the routine whose run
+/// asks, when the person may allow the tool for it from now on.
 pub async fn ask(
     pool: &PgPool,
     owner: Uuid,
@@ -1400,14 +1425,15 @@ pub async fn ask(
     generation: Uuid,
     call: &str,
     (connection, tool): (Uuid, &str),
+    routine: Option<Uuid>,
 ) -> Result<(), ApiError> {
     sqlx::query("DELETE FROM tool_approvals WHERE created_at < NOW() - INTERVAL '1 day'")
         .execute(pool)
         .await?;
     // A new question is always undecided: an answer to an earlier call that used
     // the same id says nothing about this one.
-    sqlx::query("INSERT INTO tool_approvals(generation_id,call_id,conversation_id,owner_id,connection_id,tool_name) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT (generation_id,call_id) DO UPDATE SET decision=NULL, connection_id=EXCLUDED.connection_id, tool_name=EXCLUDED.tool_name, created_at=NOW()")
-        .bind(generation).bind(call).bind(conversation).bind(owner).bind(connection).bind(tool)
+    sqlx::query("INSERT INTO tool_approvals(generation_id,call_id,conversation_id,owner_id,connection_id,tool_name,routine_id) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (generation_id,call_id) DO UPDATE SET decision=NULL, connection_id=EXCLUDED.connection_id, tool_name=EXCLUDED.tool_name, routine_id=EXCLUDED.routine_id, created_at=NOW()")
+        .bind(generation).bind(call).bind(conversation).bind(owner).bind(connection).bind(tool).bind(routine)
         .execute(pool).await?;
     Ok(())
 }
@@ -2411,6 +2437,10 @@ struct Approval {
     /// With allow: run this tool without asking for the rest of the conversation.
     #[serde(default)]
     remember: bool,
+    /// With allow, in a routine's run: run this tool without asking in the routine's
+    /// runs from now on.
+    #[serde(default)]
+    routine: bool,
 }
 
 async fn decide(
@@ -2424,15 +2454,22 @@ async fn decide(
         return Err(ApiError::bad("Choose allow or deny"));
     }
     let mut tx = s.store.pool.begin().await?;
-    let decided: Option<(Option<Uuid>, Option<String>)> = sqlx::query_as("UPDATE tool_approvals SET decision=$4 WHERE conversation_id=$1 AND call_id=$2 AND owner_id=$3 AND decision IS NULL RETURNING connection_id,tool_name")
+    let decided: Option<(Option<Uuid>, Option<String>, Option<Uuid>)> = sqlx::query_as("UPDATE tool_approvals SET decision=$4 WHERE conversation_id=$1 AND call_id=$2 AND owner_id=$3 AND decision IS NULL RETURNING connection_id,tool_name,routine_id")
         .bind(conversation).bind(&body.call_id).bind(user.id).bind(&body.decision)
         .fetch_optional(&mut *tx).await?;
-    let Some(tool) = decided else {
+    let Some((connection, name, routine)) = decided else {
         return Err(ApiError::conflict(
             "This step is no longer waiting for an answer",
         ));
     };
-    match (body.remember, body.decision.as_str(), tool) {
+    if body.routine && body.decision == "allow" {
+        // Only a card the run offered it on: one whose change cannot destroy.
+        let (Some(routine), Some(connection), Some(name)) = (routine, connection, &name) else {
+            return Err(ApiError::bad("This step can't be allowed for a routine"));
+        };
+        crate::routines::tools::grant_in(&mut tx, user.id, routine, connection, name).await?;
+    }
+    match (body.remember, body.decision.as_str(), (connection, name)) {
         (true, "allow", (Some(connection), Some(name))) => {
             sqlx::query("INSERT INTO tool_grants(conversation_id,connection_id,tool_name) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
                 .bind(conversation).bind(connection).bind(name)
@@ -2512,6 +2549,7 @@ mod tests {
                 description: String::new(),
                 input_schema: json!({"type":"object","properties":{"to":{"type":"string"}}}),
                 read_only: false,
+                additive: false,
             },
         });
         Toolset {
@@ -2607,11 +2645,28 @@ mod tests {
         }
         let replace = json!({"path":"a","content":"x","overwrite":true});
         assert_eq!(set.gate(write, &replace.to_string()), gate::Gate::Ask);
-        let review = reviewed(&set, "sol__files_write", replace).unwrap();
+        let review = reviewed(&set, "sol__files_write", replace.clone()).unwrap();
         assert_eq!(review["items"][0]["facts"][1][0], "Replaces the file");
         let new = json!({"path":"a","content":"x","overwrite":null});
         assert_eq!(set.gate(write, &new.to_string()), gate::Gate::Judge);
-        assert!(reviewed(&set, "sol__files_write", new).is_ok());
+        assert!(reviewed(&set, "sol__files_write", new.clone()).is_ok());
+
+        // What destroys or replaces what exists asks in a routine's run, granted or not.
+        let replaces =
+            |name: &str, args: Value| set.replaces(set.find(name).unwrap(), &args.to_string());
+        assert!(replaces("sol__files_write", replace));
+        assert!(!replaces("sol__files_write", new));
+        assert!(!replaces("sol__submit", json!({"script":"x"})));
+        assert!(!replaces("sol__files_move", json!({"from":"a","to":"b"})));
+        assert!(!replaces("sol__jobs", json!({})));
+        assert!(replaces("sol__cancel", json!({"job_id":42})));
+        assert!(replaces("sol__files_remove", json!({"paths":["a"]})));
+        assert!(replaces("lab__apply", json!({"manifest":{}})));
+        assert!(replaces("lab__delete", json!({"kind":"Pod","name":"x"})));
+        assert!(
+            replaces("docs__send", json!({"to":"x"})),
+            "another service's change destroys unless its server says otherwise"
+        );
 
         // Another service's tool has no summary, and all of its arguments.
         let long = "line\n".repeat(2_000);

@@ -4,17 +4,19 @@
 
 import { useQueryClient } from "@tanstack/react-query";
 import { Bookmark, ChevronDown, ChevronLeft, ChevronRight, Clock, Columns2, Copy, ExternalLink, GitBranch, Info, Orbit, Pencil, Plus, RefreshCw, ThumbsDown, ThumbsUp } from "lucide-react";
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BrandLogo } from "@/components/brand";
 import { BrowserCard } from "@/components/browser/browser-card";
 import { DeviceCard } from "@/components/devices/device-card";
 import { MessageActivity } from "@/components/workspace/message-activity";
 import { Button } from "@/components/ui/button";
+import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { copyText } from "@/lib/clipboard";
 import { useBranding } from "@/lib/branding-context";
 import { attachmentUrl, describe } from "@/lib/chat/attachments";
 import { autoWhyShort, autoWhyText } from "@/lib/chat/auto-why";
+import { markChecks } from "@/lib/chat/checks";
 import { clock, effortLabel, NUDGE } from "@/lib/chat/composer";
 import { isPendingMessage, responseVersion } from "@/lib/chat/conversation-state";
 import { ratable } from "@/lib/chat/feedback";
@@ -28,6 +30,7 @@ import { useChatStore } from "./chat-provider";
 import { CompareCard } from "./compare-card";
 import { CompareDialog } from "./compare-dialog";
 import { NamedIcon } from "./icon";
+import { CheckResult, openCheck, SourceChecks, useChecks, useOpenCheck } from "./source-checks";
 import { citeHtml, KnowledgeSources } from "@/components/knowledge/chat-knowledge";
 import { SavedNotes } from "@/components/library/saved-notes";
 import { MemoryCards } from "@/components/memory/memory-cards";
@@ -345,12 +348,47 @@ function AnswerContent({ m, index }: { m: ChatMessage; index: number }) {
     !(m.activity || []).some((e) => ["question", "workspace", "research", "app", "project"].includes(e.kind || ""));
   const canSave = store.feature("knowledge") && !store.active?.temporary;
   const client = useQueryClient();
+  // Words of the reply a source check is about are marked, and open its result.
+  const chatId = store.active?.id;
+  const checks = useChecks(m.role === "assistant" && m.id ? chatId : null);
+  const marks = useMemo(() => (checks.data?.checks || []).filter((c) => c.messageId === m.id), [checks.data, m.id]);
+  const cite = useMemo(() => (m.role === "assistant" ? (html: string) => markChecks(citeHtml(html, m), marks) : undefined), [m, marks]);
+  const open = useOpenCheck();
+  const opened = marks.find((c) => c.id === open);
+  const answer = useRef<HTMLDivElement>(null);
+  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  // After every draw: the reply's HTML is made again as checks change.
+  useLayoutEffect(() => {
+    const root = answer.current;
+    root?.querySelectorAll("mark[data-open]").forEach((x) => x.removeAttribute("data-open"));
+    const el = opened && /^[\w-]+$/.test(opened.id) ? root?.querySelector<HTMLElement>(`mark[data-check="${opened.id}"]`) : null;
+    el?.setAttribute("data-open", "");
+    setAnchor(el || null);
+  });
+  const pick = (target: EventTarget | null) => {
+    const mark = (target as HTMLElement | null)?.closest?.<HTMLElement>("mark[data-check]");
+    if (!mark) return false;
+    openCheck(open === mark.dataset.check ? null : mark.dataset.check || null);
+    return true;
+  };
   return (
-    <div className="min-w-0" data-answer>
+    // The marks inside are buttons by role; the div only delegates their clicks and keys.
+    // eslint-disable-next-line jsx-a11y/no-static-element-interactions
+    <div
+      ref={answer}
+      className="min-w-0"
+      data-answer
+      onClick={(e) => {
+        if (pick(e.target)) e.preventDefault();
+      }}
+      onKeyDown={(e) => {
+        if ((e.key === "Enter" || e.key === " ") && pick(e.target)) e.preventDefault();
+      }}
+    >
       <Markdown
         text={m.content}
         className={m.status === "streaming" && String(m.content || "").trim() ? "is-writing" : undefined}
-        cite={m.role === "assistant" ? (html) => citeHtml(html, m) : undefined}
+        cite={cite}
         onSaveCode={canSave ? async (item) => store.saveFromChat({ ...item, title: item.title || codeTitle(item.body) }, index, await conversationProjectId(client, store.shared ? null : (store.active?.id ?? null))) : undefined}
       />
       {m.finishReason === "length" && String(m.content || "").trim() && (
@@ -362,6 +400,25 @@ function AnswerContent({ m, index }: { m: ChatMessage; index: number }) {
       )}
       {m.errorMessage && m.status === "error" && <p className="mt-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive-foreground">{m.errorMessage}</p>}
       {thinkingOnly && <p className="mt-2 rounded-md bg-muted px-3 py-2 text-sm text-text-2">The model returned thinking without a final answer. Try increasing the output limit in Parameters or lowering thinking effort.</p>}
+      {anchor && opened && chatId && (
+        <Popover open onOpenChange={(next) => !next && openCheck(null)}>
+          <PopoverAnchor virtualRef={{ current: anchor }} />
+          <PopoverContent
+            side="bottom"
+            align="start"
+            collisionPadding={8}
+            className="w-[min(26rem,calc(100vw-16px))] p-3"
+            aria-label="Source check"
+            onOpenAutoFocus={(e) => e.preventDefault()}
+            onInteractOutside={(e) => {
+              // Its own words toggle it themselves.
+              if (anchor.contains(e.target as Node)) e.preventDefault();
+            }}
+          >
+            <CheckResult check={opened} chatId={chatId} mine={!!checks.data?.mine && !store.shared} />
+          </PopoverContent>
+        </Popover>
+      )}
     </div>
   );
 }
@@ -462,6 +519,7 @@ export const MessageView = memo(
             <>
               <LoadNotice m={m} index={index} />
               <KnowledgeSources message={m} />
+              <SourceChecks m={m} />
               <SavedNotes message={m} />
               <MemoryCards message={m} />
               <QuestionCard m={m} index={index} />

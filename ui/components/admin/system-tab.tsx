@@ -1,8 +1,8 @@
 "use client";
 
 // Administration › System: which Chat this is, the banner, data retention, memory and
-// the project log on the left; knowledge search's embedding model, the notebook,
-// decisions and guides for everything set where Chat runs on the right.
+// the project log on the left; knowledge search's embedding model, the notebook, source
+// check, decisions and guides for everything set where Chat runs on the right.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { BarChart3, BookOpen, Box, ExternalLink, Link2, Lock, Settings, Shield, Terminal } from "lucide-react";
@@ -20,6 +20,7 @@ import { CompareCard, type CompareSettings } from "./compare-card";
 import { LogCard, type LogSettings } from "./log-card";
 import { MemoryCard, type MemorySettings } from "./memory-card";
 import { NotebookCard, type NotebookSettings } from "./notebook-card";
+import { SourceCheckCard, type SourceCheckSettings } from "./source-check-card";
 
 // ---- About ----
 
@@ -645,6 +646,7 @@ export function SystemTab() {
   const memory = useQuery({ queryKey: ["admin", "memory"], queryFn: () => orError<MemorySettings>("/api/admin/memory") });
   const compare = useQuery({ queryKey: ["admin", "compare"], queryFn: () => orError<CompareSettings>("/api/admin/compare") });
   const notebook = useQuery({ queryKey: ["admin", "notebook"], queryFn: () => orError<NotebookSettings>("/api/admin/notebook"), enabled: knowledge });
+  const sourceCheck = useQuery({ queryKey: ["admin", "source-check"], queryFn: () => orError<SourceCheckSettings>("/api/admin/source-check") });
   const banner = useQuery({ queryKey: ["admin", "banner"], queryFn: () => orError<BannerSettings & { error?: string }>("/api/admin/banner") });
   const log = useQuery({ queryKey: ["admin", "log"], queryFn: () => orError<LogSettings>("/api/admin/log") });
   const set = <T,>(key: string) => (value: T) => queries.setQueryData(["admin", key], value);
@@ -734,6 +736,21 @@ export function SystemTab() {
               </Section>
             ) : (
               <NotebookCard key={JSON.stringify(notebook.data)} notebook={notebook.data} onSaved={set<NotebookSettings>("notebook")} />
+            ))}
+          {sourceCheck.data &&
+            (sourceCheck.data.error ? (
+              <Section title="Source check">
+                <ErrorBox error={sourceCheck.data.error} />
+              </Section>
+            ) : (
+              <SourceCheckCard
+                key={`check-${JSON.stringify(sourceCheck.data)}`}
+                check={sourceCheck.data}
+                onSaved={(saved) => {
+                  set<SourceCheckSettings>("source-check")(saved);
+                  queries.invalidateQueries({ queryKey: ["capabilities"] });
+                }}
+              />
             ))}
           {d &&
             (d.error ? (

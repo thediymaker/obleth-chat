@@ -10,6 +10,7 @@ pub mod banner;
 pub mod batches;
 pub mod board;
 pub mod browser;
+pub mod check;
 pub mod code;
 pub mod compare;
 pub mod config;
@@ -177,6 +178,7 @@ pub fn router(state: AppState, branding_dir: PathBuf) -> Router {
     let notebook = notebook::router(state.clone());
     let batches = batches::router(state.clone());
     let scratch = scratch::router(state.clone());
+    let checks = check::router(state.clone());
     let metrics = state.metrics.clone();
     let sandboxes = state.sandboxes.clone();
     let ui_url = state.ui_url.clone();
@@ -247,6 +249,7 @@ pub fn router(state: AppState, branding_dir: PathBuf) -> Router {
         .merge(notebook)
         .merge(batches)
         .merge(scratch)
+        .merge(checks)
         .fallback_service(web(branding_dir, ui_url, sandboxes.as_ref()))
         .layer(DefaultBodyLimit::max(128 * 1024))
         .layer(middleware::from_fn(error::envelope))
@@ -376,6 +379,7 @@ async fn capabilities(State(s): State<AppState>, headers: HeaderMap) -> Json<Val
     let mut value = json!({"application":"obleth-chat","mode":"connected","liveExecution":s.sandboxes.is_some(),"integrations":{"gateway":{"configured":s.gateway.is_some()},"oidc":{"configured":s.auth.oidc_enabled()},"rag":{"configured":s.knowledge.is_some()},"kubernetes":{"configured":s.sandboxes.is_some()},"slurm":{"configured":false}},"features":{"localAuth":s.auth.password_sign_in(),"durableConversations":true,"streaming":s.gateway.is_some(),"metrics":true,"modelAccess":true,"history":true,"savedPreferences":true,"workspaces":false,"connections":s.connections.is_some(),"clusters":s.connections.as_ref().is_some_and(|c| c.clusters_enabled()),"devices":s.connections.as_ref().is_some_and(|c| c.devices_enabled()),"jobOutput":s.connections.as_ref().is_some_and(|c| c.clusters_enabled() && c.job_output_available()),"autoMode":s.connections.as_ref().is_some_and(|c| c.auto_mode_allowed()),"knowledge":s.knowledge.is_some() && s.gateway.is_some()}});
     value["features"]["memory"] = json!(memory::available(&s).await);
     value["features"]["batches"] = json!(s.gateway.is_some());
+    value["features"]["sourceCheck"] = json!(check::available(&s).await);
     let user = s.auth.require(&headers, false).await.ok();
     // The project log: on this server, and on for this person.
     let log = project_log::available(&s).await;

@@ -251,6 +251,31 @@ pub async fn reserve_notebook_in(
     )
     .await
 }
+/// A source check's reading of passages (see `check`), on one row leased for
+/// `lease_seconds`. The caller holds the enabled owner's users row lock. It runs beside
+/// the chat, so it counts toward the daily limits but not the account's responses at
+/// once.
+pub async fn reserve_check_in(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    generation: Uuid,
+    model: &str,
+    max_tokens: i32,
+    context_bytes: usize,
+    lease_seconds: i64,
+) -> Result<(), ApiError> {
+    recover_in(tx, owner).await?;
+    reserve_kind_in(
+        tx,
+        owner,
+        generation,
+        model,
+        max_tokens,
+        context_bytes,
+        Some(("check", lease_seconds)),
+    )
+    .await
+}
 async fn reserve_kind_in(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
@@ -277,8 +302,9 @@ async fn reserve_kind_in(
     let limits = limits_in(tx, owner).await?;
     let active:i64=sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM conversations WHERE owner_id=$1 AND active_generation IS NOT NULL AND generation_expires>NOW()) + (SELECT COUNT(*) FROM generation_usage WHERE user_id=$1 AND status='reserved' AND purpose='follow_up' AND reservation_expires>NOW())").bind(owner).fetch_one(&mut **tx).await?;
     // A reply and its suggestions are the responses the limit counts. A turn's worker
-    // agents and background work (a comparison, the project log, a notebook) run
-    // inside or beside one, and would otherwise be refused while their own turn is open.
+    // agents and background work (a comparison, the project log, a notebook, a source
+    // check) run inside or beside one, and would otherwise be refused while their own
+    // turn is open.
     let counted = leased.is_none_or(|(purpose, _)| purpose == "follow_up");
     if counted && active >= limits.concurrent_requests {
         return Err(ApiError::too_many(format!("Your account allows {} responses at once. Stop or wait for a response before starting another.",limits.concurrent_requests)));
@@ -377,10 +403,10 @@ impl Counts {
     }
 }
 /// A reservation still held: a chat turn its conversation still leases, or a follow-up,
-/// worker, second-opinion, log or notebook request inside its own lease. Rows aliased `g` in `generation_usage`.
+/// worker, second-opinion, log, notebook or source check request inside its own lease. Rows aliased `g` in `generation_usage`.
 macro_rules! live {
     () => {
-        "((g.purpose='chat' AND EXISTS(SELECT 1 FROM conversations c WHERE c.active_generation=g.generation_id AND c.generation_expires>NOW())) OR (g.purpose IN ('follow_up','agent','compare','log','notebook') AND g.reservation_expires>NOW()))"
+        "((g.purpose='chat' AND EXISTS(SELECT 1 FROM conversations c WHERE c.active_generation=g.generation_id AND c.generation_expires>NOW())) OR (g.purpose IN ('follow_up','agent','compare','log','notebook','check') AND g.reservation_expires>NOW()))"
     };
 }
 const LIVE: &str = live!();

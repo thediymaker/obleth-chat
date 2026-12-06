@@ -29,7 +29,7 @@ export function useChecks(chatId: string | null | undefined) {
     queryFn: () => api.request<ChecksPage>(checksPath(chatId!)),
     enabled: !!chatId,
     staleTime: 30_000,
-    refetchInterval: (query) => (query.state.data?.checks.some((c) => c.status === "running") ? 2000 : false),
+    refetchInterval: (query) => (query.state.data?.checks?.some((c) => c.status === "running") ? 2000 : false),
   });
 }
 

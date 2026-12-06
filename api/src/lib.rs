@@ -39,6 +39,7 @@ pub mod projects;
 pub mod questions;
 pub mod research;
 pub mod retention;
+pub mod routines;
 pub mod sandbox;
 pub mod scratch;
 pub mod secrets;
@@ -120,6 +121,8 @@ pub struct AppState {
     /// Wakes waits on this replica, and on the others once its listener runs.
     pub wakeups: connections::wakeups::Wakeups,
     pub decisions: decisions::Decisions,
+    /// Routine runs going on this replica.
+    pub routines: routines::Running,
 }
 impl AppState {
     pub fn new(auth: Auth, pool: PgPool, gateway: Option<Gateway>, max_streams: usize) -> Self {
@@ -140,6 +143,7 @@ impl AppState {
             connections: None,
             knowledge: None,
             wakeups: connections::wakeups::Wakeups::default(),
+            routines: routines::Running::default(),
         }
     }
 }
@@ -174,6 +178,7 @@ pub fn router(state: AppState, branding_dir: PathBuf) -> Router {
     let mcp = mcp::router(state.clone());
     let memory = memory::router(state.clone());
     let project_log = project_log::router(state.clone());
+    let routines = routines::router(state.clone());
     let notebook = notebook::router(state.clone());
     let batches = batches::router(state.clone());
     let scratch = scratch::router(state.clone());
@@ -244,6 +249,7 @@ pub fn router(state: AppState, branding_dir: PathBuf) -> Router {
         .merge(mcp)
         .merge(memory)
         .merge(project_log)
+        .merge(routines)
         .merge(notebook)
         .merge(batches)
         .merge(scratch)
@@ -386,6 +392,11 @@ async fn capabilities(State(s): State<AppState>, headers: HeaderMap) -> Json<Val
             .is_ok_and(|c| c.enabled),
         _ => false,
     });
+    // Routines, on this server; opening Chat counts as using it.
+    value["features"]["routines"] = json!(user.is_some() && routines::available(&s).await);
+    if let Some(user) = &user {
+        routines::touch(&s.store.pool, user.id).await;
+    }
     if user.as_ref().is_some_and(|u| u.is_admin()) {
         value["adminGatewayUrl"] = json!(s.admin_gateway_url);
     }
@@ -729,6 +740,9 @@ pub(crate) enum Started {
     Token(Uuid),
     /// Chat itself, as Auto mode's nudges do: it runs for no session.
     Alone,
+    /// Chat itself, for a routine's scheduled run: no session, and the run's context
+    /// and tools (routines/tools.rs).
+    Routine(routines::tools::Run),
 }
 
 /// Starts a turn and its background worker.
@@ -747,6 +761,10 @@ pub(crate) async fn launch_turn(
         overrides,
         variant,
     } = launch;
+    // A person sending, from a browser or with a token, is using Chat.
+    if matches!(starter, Started::Session(_) | Started::Token(_)) {
+        routines::touch(&s.store.pool, user.id).await;
+    }
     // A send Chat has no room for is refused before any catalog or tool discovery.
     let permit = s
         .slots
@@ -1112,6 +1130,14 @@ async fn run_generation(
     );
     // Models with tools may ask the person to choose before going on.
     let asks = resolved.capabilities.supports_function_calling == Some(true);
+    // A routine's scheduled run: nobody watches it, and it has its notes (and, for a
+    // routine that only speaks up when there is news, nothing_to_report).
+    let routine = match &starter {
+        Started::Routine(run) => Some(run.clone()),
+        _ => None,
+    };
+    let routine_tools =
+        routine.is_some() && resolved.capabilities.supports_function_calling != Some(false);
     // A chat in a project can read the person's log of their work there.
     let log_tool = asks && project.is_some() && project_log::on_for(&s, user.id).await;
     // A chat with the browser on gets the browser tools and its owner's search engine.
@@ -1141,6 +1167,7 @@ async fn run_generation(
     };
     let tool_turn = workspace_turn
         || asks
+        || routine_tools
         || !workers.is_empty()
         || browsing.is_some()
         || toolset.is_some()
@@ -1231,6 +1258,9 @@ async fn run_generation(
         "# Right now\nToday is {}.",
         chrono::Utc::now().format("%A %-d %B %Y")
     )];
+    if let Some(run) = &routine {
+        preamble.push(run.prompt());
+    }
     if let Some(memory) = &memory_turn {
         preamble.push(memory.prompt());
     }
@@ -1286,8 +1316,10 @@ async fn run_generation(
         preamble.push(browser::tools::prompt(engine));
     }
     // People who may have a workspace can be asked to turn one on for this chat.
+    // A routine's run offers nothing for the person to turn on: nobody is there.
+    let offers = asks && routine.is_none();
     let offers_workspace =
-        asks && workspace.is_none() && s.sandboxes.as_ref().is_some_and(|sb| sb.allowed(&user));
+        offers && workspace.is_none() && s.sandboxes.as_ref().is_some_and(|sb| sb.allowed(&user));
     if asks {
         preamble.push(questions::ASK_PROMPT.into());
     }
@@ -1295,7 +1327,7 @@ async fn run_generation(
         preamble.push(questions::WORKSPACE_PROMPT.into());
     }
     // Research can be suggested in a chat that isn't part of a project's research.
-    let offers_research = asks
+    let offers_research = offers
         && research_standing.is_none()
         && s.sandboxes.as_ref().is_some_and(|sb| sb.allowed(&user));
     if offers_research {
@@ -1303,7 +1335,7 @@ async fn run_generation(
     }
     // Administrators can be offered an app, unless the chat's project already has one;
     // the card's button uses that project when they own it.
-    let app_room = match (&project, asks && user.is_admin()) {
+    let app_room = match (&project, offers && user.is_admin()) {
         (_, false) => None,
         (Some(project), true) => apps::room(&s.store.pool, user.id, project.id).await,
         (None, true) => Some(false),
@@ -1313,7 +1345,7 @@ async fn run_generation(
     }
     // Ongoing work can be moved into a project from a saved chat that isn't in one,
     // once per chat.
-    let offers_project = asks
+    let offers_project = offers
         && project.is_none()
         && !questions::project_suggested(&turn.messages)
         && !crate::store::is_temporary(&s.store.pool, user.id, id)
@@ -1408,6 +1440,9 @@ async fn run_generation(
     if log_tool {
         tools.push(project_log::definition());
     }
+    if let Some(run) = routine.as_ref().filter(|_| routine_tools) {
+        tools.extend(run.definitions());
+    }
     if asks {
         tools.push(questions::definition());
     }
@@ -1447,13 +1482,13 @@ async fn run_generation(
         tools.push(notebook::web::definition());
     }
     // People who may use the browser can be asked to turn it on for this chat.
-    let offers_browser = asks && browsing.is_none() && browser_allowed;
+    let offers_browser = offers && browsing.is_none() && browser_allowed;
     if offers_browser {
         tools.push(browser::tools::request_definition());
     }
     // Where devices are offered, the model can ask for one plugged into the
     // person's computer.
-    let offers_device = asks && s.connections.as_ref().is_some_and(|c| c.devices_enabled());
+    let offers_device = offers && s.connections.as_ref().is_some_and(|c| c.devices_enabled());
     if offers_device {
         tools.push(connections::device::request_definition());
     }
@@ -1985,6 +2020,7 @@ async fn run_generation(
                     && c.name != connections::device::REQUEST
                     && c.name != agents::TOOL
                     && c.name != notebook::web::TOOL
+                    && !routines::tools::is_tool(&c.name)
                     && !board::tools::is_tool(&c.name)
                     && !(browsing.is_some() && browser::tools::is_tool(&c.name))
                     && toolset.as_ref().and_then(|t| t.find(&c.name)).is_none()
@@ -2185,8 +2221,27 @@ async fn run_generation(
                         browser::ask(&s.store.pool, user.id, id, generation_id, &call.id, &host)
                             .await
                             .map_err(|_| "The response could not ask for approval".to_string())?;
+                        if let Some(run) = &routine {
+                            let step = routines::run::waiting_step(
+                                &format!(
+                                    "{} on {host}",
+                                    entry["summary"].as_str().unwrap_or("The browser")
+                                ),
+                                None,
+                                None,
+                                false,
+                            );
+                            routines::tools::waiting(&s.store.pool, run, Some(step)).await;
+                        }
                         let decision =
                             connections::wait(&s.store.pool, generation_id, &call.id).await;
+                        if let (
+                            Some(run),
+                            connections::Decision::Allow | connections::Decision::Deny,
+                        ) = (&routine, &decision)
+                        {
+                            routines::tools::waiting(&s.store.pool, run, None).await;
+                        }
                         if decision != connections::Decision::Allow {
                             entry["status"] = json!("declined");
                             entry["detail"] =
@@ -2244,6 +2299,34 @@ async fn run_generation(
                         Err(problem) => problem,
                     };
                     tool_result(&mut payload, &call.id, output);
+                    continue;
+                }
+                if routines::tools::is_tool(&call.name) {
+                    let Some(run) = routine.as_ref().filter(|r| {
+                        routine_tools && (call.name != routines::tools::QUIET_TOOL || r.quiet)
+                    }) else {
+                        tool_result(&mut payload, &call.id, no_such_tool(&call.name));
+                        continue;
+                    };
+                    let mut entry = json!({"id":call.id,"tool":call.name,"summary":"The routine's notes","status":"running","startedAt":chrono::Utc::now()});
+                    record(&mut activity, &entry, true);
+                    emit(&mut tx, "tool", entry.clone());
+                    let began = Instant::now();
+                    let called = routines::tools::call(
+                        &s.store.pool,
+                        user.id,
+                        run,
+                        &call.name,
+                        &call.arguments,
+                    )
+                    .await;
+                    entry["status"] = json!(if called.ok { "completed" } else { "error" });
+                    entry["summary"] = json!(called.summary);
+                    entry["detail"] = json!(called.detail);
+                    entry["durationMs"] = json!(began.elapsed().as_millis() as u64);
+                    record(&mut activity, &entry, false);
+                    emit(&mut tx, "tool", entry);
+                    tool_result(&mut payload, &call.id, called.output);
                     continue;
                 }
                 if call.name == project_log::TOOL {
@@ -2402,8 +2485,19 @@ async fn run_generation(
                         Some(c) => c.auto(id).await,
                         None => false,
                     };
+                    // A routine's grants skip the card as "Allow for this chat" does,
+                    // but never for a change that may destroy or replace what exists.
+                    let replaces = set.replaces(index, &call.arguments);
+                    let routine_granted = match &routine {
+                        Some(run) if !replaces => {
+                            routines::tools::granted(&s.store.pool, run.routine, set.grant(index))
+                                .await
+                        }
+                        _ => false,
+                    };
                     if set.needs_approval(index)
                         && !auto
+                        && !routine_granted
                         && !connections::granted(&s.store.pool, id, set.grant(index)).await
                     {
                         // What the card shows comes from the code that will carry the
@@ -2451,6 +2545,12 @@ async fn run_generation(
                             entry["detail"] =
                                 json!(connections::arguments_preview(&call.arguments));
                             entry["change"] = review;
+                            // In a routine's run, a change that cannot destroy may be
+                            // allowed for the routine from now on.
+                            let for_routine = routine.as_ref().filter(|_| !replaces);
+                            if let Some(run) = for_routine {
+                                entry["routine"] = json!({"id":run.routine,"name":run.name});
+                            }
                             record(&mut activity, &entry, false);
                             emit(&mut tx, "tool", entry.clone());
                             // Saved now so a reloaded page shows the question too.
@@ -2469,11 +2569,29 @@ async fn run_generation(
                                 generation_id,
                                 &call.id,
                                 set.grant(index),
+                                for_routine.map(|run| run.routine),
                             )
                             .await
                             .map_err(|_| "The response could not ask for approval".to_string())?;
+                            if let Some(run) = &routine {
+                                let (connection, tool) = set.grant(index);
+                                let step = routines::run::waiting_step(
+                                    &set.label(index),
+                                    Some(connection),
+                                    Some(tool),
+                                    for_routine.is_some(),
+                                );
+                                routines::tools::waiting(&s.store.pool, run, Some(step)).await;
+                            }
                             let decision =
                                 connections::wait(&s.store.pool, generation_id, &call.id).await;
+                            if let (
+                                Some(run),
+                                connections::Decision::Allow | connections::Decision::Deny,
+                            ) = (&routine, &decision)
+                            {
+                                routines::tools::waiting(&s.store.pool, run, None).await;
+                            }
                             entry["status"] = json!("running");
                             // Answered: the full arguments are not kept with the reply.
                             if let Some(entry) = entry.as_object_mut() {
@@ -2903,7 +3021,12 @@ async fn run_generation(
     // Steps that never finished are shown as stopped, while the lease still allows writes.
     if !activity.is_empty() {
         for entry in &mut activity {
-            if entry["status"] == "running" || entry["status"] == "awaiting" {
+            if routine.is_some() && entry["status"] == "awaiting" {
+                // A routine's run ends where it waited; the step says so.
+                entry["status"] = json!("error");
+                entry["unanswered"] = json!(true);
+                entry["detail"] = json!("The run stopped here for your say");
+            } else if entry["status"] == "running" || entry["status"] == "awaiting" {
                 entry["status"] = json!("error");
                 entry["detail"] = json!("Stopped before this step finished");
             }

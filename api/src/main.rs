@@ -200,6 +200,11 @@ async fn main() -> Result<()> {
         state.clone(),
         state.shutdown.clone(),
     ));
+    // Routines start the runs that are due, while an administrator has them on.
+    tokio::spawn(obleth_chat::routines::run::worker(
+        state.clone(),
+        state.shutdown.clone(),
+    ));
     // Guides for new documents in projects, while a Notebook model is named.
     tokio::spawn(obleth_chat::notebook::worker(
         state.clone(),

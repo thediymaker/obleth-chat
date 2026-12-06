@@ -117,6 +117,7 @@ actions! {
     MEMORY_UPDATE => "memory.update", Settings;
     LOG_UPDATE => "log.update", Settings;
     NOTEBOOK_UPDATE => "notebook.update", Settings;
+    ROUTINES_UPDATE => "routines.update", Settings;
     FEEDBACK_BUTTON => "feedback.button", Settings;
     WORKSPACES_STOP => "workspaces.stop", Settings;
     CONNECTION_CREATE => "connection.create", Connections;

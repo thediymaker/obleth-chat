@@ -69,6 +69,7 @@ fn tool(
         description: description.into(),
         input_schema: json!({"type":"object","properties":properties,"required":required}),
         read_only,
+        additive: false,
     }
 }
 

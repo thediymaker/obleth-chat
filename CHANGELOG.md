@@ -2,6 +2,16 @@
 
 Each release's section is also its GitHub Release notes.
 
+## Unreleased
+
+**Changes**
+
+- **Source check: select a statement in a reply and press Check this.** Chat checks it against the sources the chat already has: its attached files, the knowledge collections it searches (or a notebook chat's ticked sources, web pages kept in the project among them) and its project's research runs. Nothing is fetched from the web. Quoted words are looked up character for character, and a number the statement ties to a run is compared with what the run printed, both by Chat itself. Anything else goes to a model with the passages found, and its reading is kept only when the words it quotes are found in the passage it names. The words get a mark in the reply and the result opens beside them: found in a source, a source says otherwise, not found in this chat's sources (which does not mean false), or matches or does not match a run. Green is used only for what Chat established itself; a model's reading shows in amber with its passage. Results are kept with the chat, shown to anyone it is shared with, and can be checked again or removed by its owner. With no sources at all, the result offers to ask the model to find some. One check runs in a chat at a time, a person may start 200 a day, and each model reading is charged to them under its own usage purpose, Source checks. Administration › System › Source check turns it off (kept results still show), names the model that reads passages (the chat's own model otherwise) and sets the daily number.
+
+**Upgrade notes**
+
+- Migration 103 runs at startup: the source check tables and settings (on as installed), and `check` added to the usage ledger's purposes.
+
 ## v1.10.0
 
 **Changes**

@@ -187,6 +187,7 @@ describe("a routine's page", () => {
     expect(screen.getByLabelText("Notes")).toHaveValue("Told about job 41.");
     expect(screen.getByText("List jobs")).toBeInTheDocument();
     expect(screen.getByText("Europe/Berlin")).toBeInTheDocument();
+    expect(screen.getByText(/If you never open one, its chat is deleted when it leaves this history/)).toBeInTheDocument();
   });
 
   test("a run that waited can be allowed for the routine, and a grant removed", async () => {

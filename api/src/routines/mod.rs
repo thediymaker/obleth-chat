@@ -832,21 +832,51 @@ async fn edit(
     reply(&s, user.id, id).await
 }
 
-/// Deletes the routine with its history and grants. Its runs' chats stay.
+/// The runs whose chat goes with them when they leave the history: quiet runs whose
+/// chat the person never opened. Every other run's chat is an ordinary chat.
+pub(crate) const FORGOTTEN: &str =
+    "status = 'quiet' AND seen_at IS NULL AND conversation_id IS NOT NULL";
+
+/// Deletes the chats of quiet runs that left the history unopened, as Delete in the
+/// chat list does. One whose reply runs again, or that is already gone, is left.
+pub(crate) async fn forget_chats(store: &crate::store::Store, chats: &[(Uuid, Uuid)]) {
+    for (owner, chat) in chats {
+        if let Err(error) = store.delete(*owner, *chat).await {
+            tracing::debug!(chat = %chat, error = %error.1, "a quiet run's chat was kept");
+        }
+    }
+}
+
+/// Deletes the routine with its history and grants, and the chats of its quiet runs
+/// the person never opened. The chats of its other runs stay.
 async fn remove(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     let user = s.auth.require(&headers, true).await?;
-    let done = sqlx::query("DELETE FROM routines WHERE id = $1 AND owner_id = $2")
-        .bind(id)
-        .bind(user.id)
-        .execute(&s.store.pool)
-        .await?;
-    if done.rows_affected() == 0 {
+    let mut tx = s.store.pool.begin().await?;
+    let found: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM routines WHERE id = $1 AND owner_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(user.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if found.is_none() {
         return Err(ApiError::not_found());
     }
+    let chats: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!(
+        "SELECT owner_id, conversation_id FROM routine_runs WHERE routine_id = $1 AND {FORGOTTEN}"
+    ))
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM routines WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    forget_chats(&s.store, &chats).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1004,7 +1034,7 @@ struct Opened {
 /// The person opened a chat: a run of theirs in it is no longer new.
 pub async fn mark_opened(pool: &PgPool, owner: Uuid, chat: Uuid) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(
-        "UPDATE routine_runs SET seen_at = NOW() WHERE conversation_id = $1 AND owner_id = $2 AND seen_at IS NULL AND status <> 'running'",
+        "UPDATE routine_runs SET seen_at = NOW() WHERE conversation_id = $1 AND owner_id = $2 AND seen_at IS NULL",
     )
     .bind(chat)
     .bind(owner)

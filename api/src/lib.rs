@@ -467,6 +467,8 @@ async fn detail(
     let u = s.auth.require(&headers, false).await?;
     let body = serde_json::to_vec(&json!({"conversation":s.store.get(u.id,id).await?}))
         .map_err(|_| ApiError::internal())?;
+    // Opened: a routine's run in this chat is no longer new, and its chat is kept.
+    let _ = routines::mark_opened(&s.store.pool, u.id, id).await;
     let tag = format!("\"{:x}\"", Sha256::digest(&body));
     let response = if shares::unchanged(&headers, &tag) {
         StatusCode::NOT_MODIFIED.into_response()

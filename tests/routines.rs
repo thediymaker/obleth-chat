@@ -943,3 +943,146 @@ async fn a_run_stops_at_its_time_limit_as_stop_does(pool: PgPool) {
         .unwrap();
     assert_eq!(failures, 0, "a stop is not a failure");
 }
+
+/// Runs the routine once: quiet when `quiet`, otherwise it reports. Returns its chat.
+async fn one_run(f: &Fixture, session: &(String, String), id: &str, quiet: bool) -> Uuid {
+    *f.script.lock().unwrap() = if quiet {
+        calls(&[(
+            "call_quiet",
+            "nothing_to_report",
+            json!({"reason":"Nothing new"}),
+        )])
+    } else {
+        json!([])
+    };
+    let run = run_now(f, session, id).await;
+    let (status, summary, chat) = ended(&f.pool, run).await;
+    assert_eq!(
+        status,
+        if quiet { "quiet" } else { "reported" },
+        "{summary}"
+    );
+    chat.unwrap()
+}
+
+/// Whether a chat is still there, waiting a moment for one being deleted.
+async fn kept(pool: &PgPool, chat: Uuid) -> bool {
+    for _ in 0..50 {
+        let there: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversations WHERE id = $1)")
+                .bind(chat)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        if !there {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    true
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_quiet_runs_unopened_chat_goes_when_the_run_leaves_the_history(pool: PgPool) {
+    let f = fixture(pool).await;
+    let admin = login(&f.app).await;
+    turn_on(&f, &admin).await;
+    let id = make(
+        &f,
+        &admin,
+        routine("New papers", "Look for new papers", true),
+    )
+    .await;
+    let unopened = one_run(&f, &admin, &id, true).await;
+    let opened = one_run(&f, &admin, &id, true).await;
+    let (status, _) = call(
+        &f.app,
+        "GET",
+        &format!("/api/conversations/{opened}"),
+        Value::Null,
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let reported = one_run(&f, &admin, &id, false).await;
+    // 199 later runs, so that the next run's ending drops those three off the history.
+    sqlx::query(
+        "INSERT INTO routine_runs (id, routine_id, owner_id, status, started_at, deadline_at, ended_at)
+         SELECT gen_random_uuid(), r.id, r.owner_id, 'reported',
+                (SELECT MAX(started_at) FROM routine_runs WHERE routine_id = r.id) + make_interval(secs => k / 1000000.0),
+                NOW() + INTERVAL '10 minutes', NOW()
+         FROM routines r CROSS JOIN generate_series(1, 199) k WHERE r.id = $1",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let newest = one_run(&f, &admin, &id, true).await;
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM routine_runs WHERE routine_id = $1")
+        .bind(Uuid::parse_str(&id).unwrap())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 200);
+    assert!(
+        !kept(&f.pool, unopened).await,
+        "an unopened quiet run's chat goes with it"
+    );
+    assert!(
+        kept(&f.pool, opened).await,
+        "a chat the person opened stays"
+    );
+    assert!(
+        kept(&f.pool, reported).await,
+        "a report's chat is an ordinary chat"
+    );
+    assert!(
+        kept(&f.pool, newest).await,
+        "a run still in the history keeps its chat"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn deleting_a_routine_deletes_its_quiet_runs_unopened_chats(pool: PgPool) {
+    let f = fixture(pool).await;
+    let admin = login(&f.app).await;
+    turn_on(&f, &admin).await;
+    let id = make(
+        &f,
+        &admin,
+        routine("New papers", "Look for new papers", true),
+    )
+    .await;
+    let unopened = one_run(&f, &admin, &id, true).await;
+    let opened = one_run(&f, &admin, &id, true).await;
+    call(
+        &f.app,
+        "GET",
+        &format!("/api/conversations/{opened}"),
+        Value::Null,
+        &admin,
+    )
+    .await;
+    let reported = one_run(&f, &admin, &id, false).await;
+    let (status, _) = call(
+        &f.app,
+        "DELETE",
+        &format!("/api/routines/{id}"),
+        Value::Null,
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(!kept(&f.pool, unopened).await);
+    assert!(kept(&f.pool, opened).await);
+    assert!(kept(&f.pool, reported).await);
+    let (status, _) = call(
+        &f.app,
+        "DELETE",
+        &format!("/api/routines/{id}"),
+        Value::Null,
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

@@ -459,10 +459,7 @@ pub async fn execute(s: &AppState, gateway: Gateway, run: Uuid) -> Result<(), sq
             let timed_out = watch(s, starting.owner, chat, generation, run).await;
             settle(s, run, timed_out).await
         }
-        Err(not) => {
-            finish(pool, run, &not.ending, not.pause).await?;
-            Ok(())
-        }
+        Err(not) => end(s, run, &not.ending, not.pause).await,
     }
 }
 
@@ -730,17 +727,32 @@ pub async fn settle(s: &AppState, run: Uuid, timed_out: bool) -> Result<(), sqlx
         }
         None => Ending::new(Outcome::Failed, "The run's chat is gone"),
     };
-    finish(pool, run, &ending, None).await
+    end(s, run, &ending, None).await
+}
+
+/// Records a run's ending as `finish` does, then deletes the chats of quiet runs that
+/// left the history unopened.
+pub async fn end(
+    s: &AppState,
+    run: Uuid,
+    ending: &Ending,
+    pause: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let dropped = finish(&s.store.pool, run, ending, pause).await?;
+    super::forget_chats(&s.store, &dropped).await;
+    Ok(())
 }
 
 /// Records a run's ending, counts failures in a row (three pause the routine), and
-/// shows its chat unless the run had nothing to report.
+/// shows its chat unless the run had nothing to report. Keeps the newest KEEP_RUNS
+/// runs; returns the chats, with their owner, of the quiet runs that dropped off
+/// unopened, for the caller to delete.
 pub async fn finish(
     pool: &PgPool,
     run: Uuid,
     ending: &Ending,
     pause: Option<&str>,
-) -> Result<(), sqlx::Error> {
+) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let Some((routine, chat)) = sqlx::query_as::<_, (Uuid, Option<Uuid>)>(
         "UPDATE routine_runs SET status = $2, summary = $3, ended_at = NOW()
@@ -752,7 +764,7 @@ pub async fn finish(
     .fetch_optional(&mut *tx)
     .await?
     else {
-        return Ok(());
+        return Ok(vec![]);
     };
     // Failed runs in a row; a skipped one or a failure Chat caused leaves the count.
     let failures = match (ending.outcome, ending.counts) {
@@ -780,17 +792,21 @@ pub async fn finish(
             .execute(&mut *tx)
             .await?;
     }
-    sqlx::query(
-        "DELETE FROM routine_runs WHERE routine_id = $1 AND status <> 'running' AND id NOT IN
-           (SELECT id FROM routine_runs WHERE routine_id = $1 ORDER BY started_at DESC LIMIT $2)",
-    )
+    let dropped: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!(
+        "WITH gone AS (
+           DELETE FROM routine_runs WHERE routine_id = $1 AND status <> 'running' AND id NOT IN
+             (SELECT id FROM routine_runs WHERE routine_id = $1 ORDER BY started_at DESC LIMIT $2)
+           RETURNING owner_id, conversation_id, status, seen_at)
+         SELECT owner_id, conversation_id FROM gone WHERE {}",
+        super::FORGOTTEN
+    ))
     .bind(routine)
     .bind(KEEP_RUNS)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
     tracing::info!(run = %run, outcome = ending.outcome.name(), "a routine's run ended");
-    Ok(())
+    Ok(dropped)
 }
 
 /// "Run now": a run of the person's routine, started here at once if this replica

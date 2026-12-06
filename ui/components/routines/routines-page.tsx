@@ -67,7 +67,7 @@ function useActions(onDeleted?: () => void) {
   const remove = (r: Routine) =>
     confirm.ask({
       title: `Delete “${r.name}”?`,
-      text: "It stops running, and its notes, history and what it may do without asking are deleted. The chats its runs made stay.",
+      text: "It stops running, and its notes, history and what it may do without asking are deleted, with the chats of runs that had nothing to report and you never opened. Its other chats stay.",
       label: "Delete routine",
       action: async () => {
         await api.request(routinePath(r.id), { method: "DELETE" });
@@ -496,7 +496,10 @@ export function RoutinePage({ id }: { id: string }) {
         </div>
       )}
       <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)]">
-        <Section title="Runs" description="Each run is a chat of its own. Runs with nothing to report stay here and out of your chat list.">
+        <Section
+          title="Runs"
+          description="Each run is a chat of its own. Runs with nothing to report stay here and out of your chat list. If you never open one, its chat is deleted when it leaves this history."
+        >
           {runs.length === 0 ? (
             <Note>It has not run yet.{r.status === "on" && ` The first run is ${nextWords(r.nextSlotAt).toLowerCase()}.`}</Note>
           ) : (

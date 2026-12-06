@@ -895,7 +895,7 @@ function RunCard({ m, work }: { m: Message; work: Work }) {
   );
   return (
     <>
-      <section className="grid gap-3 rounded-lg border bg-card p-3" aria-label="Working">
+      <section className="grid grid-cols-[minmax(0,1fr)] gap-3 rounded-lg border bg-card p-3" aria-label="Working">
         <div className="flex items-center gap-3">
           <LiveDot tone={run.waiting[0] ? "amber" : "signal"} className="size-2.5" />
           <div className="min-w-0 flex-1">
@@ -969,7 +969,7 @@ function ResultCard({ m, s }: { m: Message; s: Stats }) {
   const id = store.route.id;
   const previews = store.capabilities.features?.previews === true;
   return (
-    <section className="grid gap-3 rounded-lg border bg-card p-3" aria-label="What changed">
+    <section className="grid grid-cols-[minmax(0,1fr)] gap-3 rounded-lg border bg-card p-3" aria-label="What changed">
       <div className="flex flex-wrap items-start gap-3">
         <div className="min-w-0 flex-1">
           <span className="text-2xs font-medium tracking-wider text-muted-foreground uppercase">

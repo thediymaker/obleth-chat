@@ -1,8 +1,8 @@
 "use client";
 
-// Settings: the heading and the Personal / MCP servers / Administration tabs over
-// each settings page. Administration is shown only to administrators, and MCP
-// servers only where connections are on.
+// Settings: the heading and the Personal / Connections / Secrets / Administration
+// tabs over each settings page. Administration is shown only to administrators, and
+// Connections and Secrets only where connections are on.
 
 import { KeyRound, Link2, Settings, Shield } from "lucide-react";
 import { Page, PageHeader } from "@/components/app-shell/page";
@@ -14,7 +14,7 @@ import { useSession } from "@/lib/session";
 export function settingsTabs(admin: boolean, connections: boolean): SectionTab[] {
   return [
     { href: "/settings", label: "Personal", icon: Settings },
-    ...(connections ? [{ href: "/settings/mcp", label: "MCP servers", icon: Link2 }] : []),
+    ...(connections ? [{ href: "/settings/mcp", label: "Connections", icon: Link2 }] : []),
     ...(connections ? [{ href: "/settings/secrets", label: "Secrets", icon: KeyRound }] : []),
     ...(admin ? [{ href: "/settings/admin", label: "Administration", icon: Shield, prefix: true }] : []),
   ];

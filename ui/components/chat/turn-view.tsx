@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Pill } from "@/components/manage/kit";
 import { clock } from "@/lib/chat/composer";
 import { steerDraft } from "@/lib/chat/steer-draft";
-import { changeOf, FILE_TOOLS, filterOf, gist, isLive, runState, stagesOf, stats as statsOf, steerPlaceholder, stepMark, stepTime, browsing, TOOL_ICONS, workOf, type Row, type Stats, type Work } from "@/lib/chat/turn";
+import { changeOf, FILE_TOOLS, filterOf, gist, isLive, runState, stagesOf, stats as statsOf, steerPlaceholder, stepMark, stepTime, browsing, TOOL_ICONS, workOf, type ChangeItem, type Row, type Stats, type Work } from "@/lib/chat/turn";
 import type { ActivityEntry, Message } from "@/lib/chat/types";
 import { cn } from "@/lib/utils";
 import { useChatStore } from "./chat-provider";
@@ -20,6 +20,7 @@ import { NamedIcon } from "./icon";
 import { Markdown } from "./markdown-view";
 import { duration, count, compact } from "@/lib/format";
 import { JobCards } from "./job-card";
+import { TransferCards } from "./transfer-card";
 
 const MARK_TONE: Record<string, string> = {
   bad: "text-destructive-foreground",
@@ -590,10 +591,62 @@ function Asked({ name, text }: { name: string; text: string }) {
   );
 }
 
+/** A Globus transfer waiting for approval: from where to where, each item, and what it does to files already there. */
+export function TransferAsk({ c }: { c: ChangeItem }) {
+  const t = c.transfer!;
+  const side = (label: string, s: { id: string; name: string }) => (
+    <div className="grid min-w-0 grid-cols-[2.75rem_minmax(0,1fr)] items-baseline gap-x-2">
+      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dd className="min-w-0">
+        <span className="block text-md font-medium break-words">{s.name}</span>
+        {s.name !== s.id && <span className="block font-mono text-xs break-all text-muted-foreground">{s.id}</span>}
+      </dd>
+    </div>
+  );
+  return (
+    <div className="grid min-w-0 gap-2.5 rounded-md border bg-card px-2.5 py-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-2 text-md">
+        <Pill>{c.verb}</Pill>
+        <span className="min-w-0 break-words">{c.what}</span>
+      </div>
+      <dl className="grid gap-1.5">
+        {side("From", t.from)}
+        {side("To", t.to)}
+      </dl>
+      <div className="grid gap-1">
+        <span className="text-xs text-muted-foreground">{count(t.items.length, "item")}</span>
+        <ul className="grid gap-1.5">
+          {t.items.map((item, i) => (
+            <li key={i} className="grid min-w-0 gap-0.5 rounded-sm bg-muted/50 px-2 py-1.5">
+              <span className="font-mono text-[12px] break-all">{item.from}</span>
+              <span className="flex min-w-0 items-baseline gap-1.5 font-mono text-[12px] break-all text-text-2">
+                <span aria-hidden="true" className="shrink-0 text-muted-foreground">→</span>
+                <span className="min-w-0">{item.to}</span>
+              </span>
+              {item.folder && <span className="text-xs text-muted-foreground">Folder, with everything in it</span>}
+            </li>
+          ))}
+        </ul>
+      </div>
+      {t.notes.length > 0 && (
+        <ul className="grid gap-0.5 text-sm text-text-2">
+          {t.notes.map((note) => (
+            <li key={note} className="flex gap-2">
+              <span aria-hidden="true" className="text-muted-foreground">·</span>
+              <span>{note}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 /** Why a change waits, in the words that fit where it runs. */
 export function changeNote(service?: string): string {
   if (service === "device") return "It changes the device, so it waits for you. Your browser sends it.";
   if (service === "slurm" || service === "kubernetes") return "It changes the cluster, so it waits for you. It runs as your own account.";
+  if (service === "globus") return "It acts on Globus as your own account, so it waits for you.";
   return "It changes something outside Chat, so it waits for you. It runs as your own account.";
 }
 
@@ -620,25 +673,29 @@ function AskCard({ s, now }: { s: ActivityEntry; now: number }) {
       </div>
       {change && change.items.length > 0 && (
         <div className="grid gap-2">
-          {change.items.map((c, i) => (
-            <div key={i} className="rounded-md border bg-card px-2.5 py-2">
-              <div className="flex flex-wrap items-center gap-2 text-md">
-                <Pill tone={c.verb === "Delete" || c.verb === "Cancel" ? "danger" : ""}>{c.verb}</Pill>
-                <span className="break-all font-mono text-[12px]">{c.what}</span>
-                {c.where && <span className="text-sm text-muted-foreground">in {c.where}</span>}
+          {change.items.map((c, i) =>
+            c.transfer ? (
+              <TransferAsk key={i} c={c} />
+            ) : (
+              <div key={i} className="rounded-md border bg-card px-2.5 py-2">
+                <div className="flex flex-wrap items-center gap-2 text-md">
+                  <Pill tone={c.verb === "Delete" || c.verb === "Cancel" ? "danger" : ""}>{c.verb}</Pill>
+                  <span className="break-all font-mono text-[12px]">{c.what}</span>
+                  {c.where && <span className="text-sm text-muted-foreground">in {c.where}</span>}
+                </div>
+                {c.facts.length > 0 && (
+                  <dl className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-0.5 text-sm sm:grid-cols-4">
+                    {c.facts.map(([k, v]) => (
+                      <div key={k}>
+                        <dt className="text-xs text-muted-foreground">{k}</dt>
+                        <dd className="break-all font-mono text-[12px]">{v}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                )}
               </div>
-              {c.facts.length > 0 && (
-                <dl className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-0.5 text-sm sm:grid-cols-4">
-                  {c.facts.map(([k, v]) => (
-                    <div key={k}>
-                      <dt className="text-xs text-muted-foreground">{k}</dt>
-                      <dd className="break-all font-mono text-[12px]">{v}</dd>
-                    </div>
-                  ))}
-                </dl>
-              )}
-            </div>
-          ))}
+            ),
+          )}
         </div>
       )}
       {change ? (
@@ -1011,6 +1068,7 @@ export function TurnBefore({ m }: { m: Message }) {
     <div className="mb-3 grid gap-2">
       {isLive(m) ? <RunCard m={m} work={work} /> : <ResultCard m={m} s={statsOf(work)} />}
       <JobCards m={m} />
+      <TransferCards m={m} />
     </div>
   );
 }

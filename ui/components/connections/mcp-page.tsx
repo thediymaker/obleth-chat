@@ -1,7 +1,8 @@
 "use client";
 
-// Settings › MCP servers: servers that give the model extra tools in chats, the
-// person's own and the ones administrators share with everyone.
+// Settings › Connections: Globus, once an administrator sets it up, and MCP servers,
+// which give the model extra tools in chats: the person's own and the ones
+// administrators share with everyone.
 
 import { Link2, Plus } from "lucide-react";
 import Link from "next/link";
@@ -14,9 +15,10 @@ import { useCapabilities, useFeature } from "@/lib/queries";
 import { useSession } from "@/lib/session";
 import { ConnectionRow, useConnectionManager } from "./connection-dialogs";
 import { kindOf, useConnections } from "./connections";
+import { GlobusSection } from "./globus-section";
 
 export function McpServersPage() {
-  usePageChrome("Settings › MCP servers");
+  usePageChrome("Settings › Connections");
   const { isAdmin } = useSession();
   const capabilities = useCapabilities();
   const enabled = !!capabilities.data?.features?.connections;
@@ -35,6 +37,7 @@ export function McpServersPage() {
     );
   return (
     <div>
+      <GlobusSection />
       {manager.element}
       <SectionHeading
         title="MCP servers"

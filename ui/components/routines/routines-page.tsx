@@ -141,7 +141,7 @@ function RoutineRow({ r, limits, onEdit, actions }: { r: Routine; limits: Routin
   const soon = renewable(r, limits);
   const last = r.lastRun;
   return (
-    <article className="grid gap-3 rounded-lg border bg-card p-4 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_auto] sm:items-start sm:gap-5">
+    <article className="grid gap-3 rounded-lg border bg-card p-4 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_21rem] lg:items-start lg:gap-5">
       <div className="grid min-w-0 gap-1">
         <Link href={routineHref(r.id)} className="min-w-0 text-md font-semibold [overflow-wrap:anywhere] hover:underline">
           {r.name}
@@ -187,15 +187,20 @@ function RoutineRow({ r, limits, onEdit, actions }: { r: Routine; limits: Routin
           <span className="text-faint">Has not run yet</span>
         )}
       </div>
-      <div className="flex flex-wrap items-center gap-2 sm:justify-end">
-        <Pill tone={state.tone}>{state.label}</Pill>
+      <div className="flex flex-wrap items-center gap-2">
+        {/* A slot as wide as the widest state, so the end dates line up. */}
+        <span className="w-16 shrink-0">
+          <Pill tone={state.tone}>{state.label}</Pill>
+        </span>
         <span className={cn("text-sm whitespace-nowrap", soon && r.status !== "ended" ? "text-amber" : "text-muted-foreground")}>{endWords(r)}</span>
         {soon && (
           <Button size="sm" variant="outline" onClick={() => actions.act(r, "renew")}>
             <RotateCcw /> Renew
           </Button>
         )}
-        <ActionsMenu r={r} onEdit={onEdit} act={actions.act} remove={actions.remove} label={`Options for ${r.name}`} />
+        <span className="ml-auto">
+          <ActionsMenu r={r} onEdit={onEdit} act={actions.act} remove={actions.remove} label={`Options for ${r.name}`} />
+        </span>
       </div>
     </article>
   );

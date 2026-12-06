@@ -641,7 +641,8 @@ pub fn claims(reply: &str, keys: &[String]) -> Vec<Claim> {
     out
 }
 
-fn shown(v: f64) -> String {
+/// A printed value as it is shown: up to six decimals, without trailing zeros.
+pub fn shown(v: f64) -> String {
     let s = format!("{v:.6}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s.is_empty() || s == "-" {
@@ -649,6 +650,100 @@ fn shown(v: f64) -> String {
     } else {
         s.into()
     }
+}
+
+/// One value a statement gives a run, compared with what the run printed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Compared {
+    /// The name the value is printed under.
+    pub name: String,
+    /// The number as the statement wrote it.
+    pub written: String,
+    /// What each run the value may belong to printed under that name.
+    pub printed: Vec<(i32, f64)>,
+    /// Whether the written number rounds to what one of them printed.
+    pub matches: bool,
+    /// What is wrong, when something is.
+    pub problem: Option<String>,
+}
+
+/// How one value of a statement compares with the runs: None when it isn't checked (a
+/// plan or guess, or only runs still running).
+fn compare_value(
+    claim: &Claim,
+    value: &Value_,
+    runs: &BTreeMap<i32, Facts>,
+    metric: &str,
+) -> Option<Compared> {
+    let key = value.name.as_deref().unwrap_or(metric);
+    let candidates: Vec<i32> = match value.run {
+        Some(r) => vec![r],
+        None => claim.runs.clone(),
+    };
+    // A running run's values change as it goes, so they aren't checked.
+    let known: Vec<i32> = candidates
+        .into_iter()
+        .filter(|r| runs.get(r).is_some_and(|f| f.status != "running"))
+        .collect();
+    if known.is_empty() {
+        return None;
+    }
+    let printed: Vec<(i32, f64)> = known
+        .iter()
+        .filter_map(|r| Some((*r, *runs[r].values.get(key)?)))
+        .collect();
+    let mut compared = Compared {
+        name: key.to_owned(),
+        written: value.number.written.clone(),
+        printed: printed.clone(),
+        matches: false,
+        problem: None,
+    };
+    if printed.is_empty() {
+        compared.problem = Some(match known.as_slice() {
+            [r] => match runs[r].status.as_str() {
+                "failed" => format!("Run {r} printed no {key}: it failed."),
+                "cancelled" | "lost" => {
+                    format!("Run {r} printed no {key}: it was {}.", runs[r].status)
+                }
+                _ => format!("Run {r} printed no {key}."),
+            },
+            more => format!(
+                "None of runs {} printed {key}.",
+                more.iter()
+                    .map(|r| r.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        });
+        return Some(compared);
+    }
+    compared.matches = printed.iter().any(|(_, a)| value.number.matches(*a));
+    // With several runs in the statement, a value one of them didn't print may be its.
+    if compared.matches || printed.len() < known.len() {
+        return Some(compared);
+    }
+    let mut what = printed
+        .iter()
+        .map(|(r, a)| format!("run {r} printed {key}={}", shown(*a)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    what[..1].make_ascii_uppercase();
+    compared.problem = Some(format!("{what}, not {}.", value.number.written));
+    Some(compared)
+}
+
+/// The values a statement gives its runs, each compared with what the runs printed.
+/// A plan, a target or a guess isn't a result, so its numbers aren't compared.
+pub fn compare(claim: &Claim, runs: &BTreeMap<i32, Facts>, metric: &str) -> Vec<Compared> {
+    if claim.words.iter().any(|w| HEDGES.contains(&w.as_str())) {
+        return vec![];
+    }
+    claim
+        .values
+        .iter()
+        .filter_map(|value| compare_value(claim, value, runs, metric))
+        .collect()
 }
 
 /// What code can say about a statement: its problems, and whether a value of it was checked.
@@ -659,81 +754,20 @@ pub fn verify(claim: &Claim, runs: &BTreeMap<i32, Facts>, metric: &str) -> (Vec<
             problems.push(format!("There is no run {r}."));
         }
     }
-    // A plan, a target or a guess isn't a result, so its numbers aren't checked.
-    let hedged = claim.words.iter().any(|w| HEDGES.contains(&w.as_str()));
     let mut checked = false;
-    for value in claim.values.iter().filter(|_| !hedged) {
-        let key = value.name.as_deref().unwrap_or(metric);
-        let candidates: Vec<i32> = match value.run {
-            Some(r) => vec![r],
-            None => claim.runs.clone(),
-        };
-        // A running run's values change as it goes, so they aren't checked.
-        let known: Vec<i32> = candidates
-            .into_iter()
-            .filter(|r| runs.get(r).is_some_and(|f| f.status != "running"))
-            .collect();
-        if known.is_empty() {
-            continue;
-        }
-        let printed: Vec<(i32, f64)> = known
-            .iter()
-            .filter_map(|r| Some((*r, *runs[r].values.get(key)?)))
-            .collect();
-        if printed.is_empty() {
-            problems.push(match known.as_slice() {
-                [r] => match runs[r].status.as_str() {
-                    "failed" => format!("Run {r} printed no {key}: it failed."),
-                    "cancelled" | "lost" => {
-                        format!("Run {r} printed no {key}: it was {}.", runs[r].status)
-                    }
-                    _ => format!("Run {r} printed no {key}."),
-                },
-                more => format!(
-                    "None of runs {} printed {key}.",
-                    more.iter()
-                        .map(|r| r.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            });
-            continue;
-        }
-        checked = true;
-        // With several runs in the statement, a value one of them didn't print may be its.
-        if printed.iter().any(|(_, a)| value.number.matches(*a)) || printed.len() < known.len() {
-            continue;
-        }
-        let mut what = printed
-            .iter()
-            .map(|(r, a)| format!("run {r} printed {key}={}", shown(*a)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        what[..1].make_ascii_uppercase();
-        problems.push(format!("{what}, not {}.", value.number.written));
+    for compared in compare(claim, runs, metric) {
+        checked |= !compared.printed.is_empty();
+        problems.extend(compared.problem);
     }
     (problems, checked)
 }
 
-/// Whether a statement makes a comparison or gives a cause only a decision can check.
-fn judgment(claim: &Claim, checked: bool) -> bool {
-    let has = |list: &[&str]| claim.words.iter().any(|w| list.contains(&w.as_str()));
-    has(&CAUSES) || (!checked && has(&COMPARISONS))
-}
-
-/// Checks a research reply when it cites runs. Records the problems for the next turn and
-/// returns the step to show under the reply; None when the reply cites no run.
-pub async fn check(
+/// What a research's runs printed, by run number, with the research metric's name in
+/// lower case and every value name the runs printed. None when they can't be read.
+pub async fn facts(
     pool: &PgPool,
-    ask: Option<Asker<'_>>,
     research: &Research,
-    reply: &str,
-) -> Option<Value> {
-    if !reply.to_lowercase().contains("run") {
-        save(pool, research, None).await;
-        return None;
-    }
-    let (began, started) = (std::time::Instant::now(), chrono::Utc::now());
+) -> Option<(BTreeMap<i32, Facts>, String, Vec<String>)> {
     let rows = sqlx::query("SELECT r.number, r.status, r.metric, r.metrics, e.title, p.title AS parent FROM research_runs r JOIN experiments e ON e.id=r.experiment_id LEFT JOIN experiments p ON p.id=e.parent_id WHERE r.research_id=$1 ORDER BY r.number")
         .bind(research.id)
         .fetch_all(pool)
@@ -769,6 +803,29 @@ pub async fn check(
         .collect();
     keys.sort();
     keys.dedup();
+    Some((runs, metric, keys))
+}
+
+/// Whether a statement makes a comparison or gives a cause only a decision can check.
+fn judgment(claim: &Claim, checked: bool) -> bool {
+    let has = |list: &[&str]| claim.words.iter().any(|w| list.contains(&w.as_str()));
+    has(&CAUSES) || (!checked && has(&COMPARISONS))
+}
+
+/// Checks a research reply when it cites runs. Records the problems for the next turn and
+/// returns the step to show under the reply; None when the reply cites no run.
+pub async fn check(
+    pool: &PgPool,
+    ask: Option<Asker<'_>>,
+    research: &Research,
+    reply: &str,
+) -> Option<Value> {
+    if !reply.to_lowercase().contains("run") {
+        save(pool, research, None).await;
+        return None;
+    }
+    let (began, started) = (std::time::Instant::now(), chrono::Utc::now());
+    let (runs, metric, keys) = facts(pool, research).await?;
     let claims = claims(reply, &keys);
     if claims.is_empty() {
         save(pool, research, None).await;

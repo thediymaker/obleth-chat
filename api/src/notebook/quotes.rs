@@ -74,14 +74,25 @@ impl Index {
 }
 
 /// The fewest characters a quotation must have to count: shorter ones match anywhere.
-const MIN_QUOTE: usize = 12;
+pub(crate) const MIN_QUOTE: usize = 12;
 
 /// Text as it is compared: lower case, one kind of quote mark, apostrophe and dash,
 /// no soft hyphens, common ligatures spelled out, and single spaces.
 pub fn normalize(text: &str) -> String {
+    normalize_mapped(text).0
+}
+
+/// `normalize`, with where each byte of the result came from in `text`: the byte
+/// offset of the character it was made from.
+pub fn normalize_mapped(text: &str) -> (String, Vec<usize>) {
     let mut out = String::with_capacity(text.len());
-    let mut space = false;
-    for c in text.chars() {
+    let mut from = Vec::with_capacity(text.len());
+    let mut space: Option<usize> = None;
+    let push = |out: &mut String, from: &mut Vec<usize>, piece: &str, at: usize| {
+        out.push_str(piece);
+        from.extend(std::iter::repeat_n(at, piece.len()));
+    };
+    for (at, c) in text.char_indices() {
         let mapped: &str = match c {
             '‘' | '’' | '‚' | '‛' | '′' | '`' | '´' => "'",
             '“' | '”' | '„' | '‟' | '″' | '«' | '»' => "\"",
@@ -93,41 +104,42 @@ pub fn normalize(text: &str) -> String {
             'ﬃ' => "ffi",
             'ﬄ' => "ffl",
             c if c.is_whitespace() => {
-                space = !out.is_empty();
+                if !out.is_empty() && space.is_none() {
+                    space = Some(at);
+                }
                 continue;
             }
             _ => {
-                if space {
-                    out.push(' ');
-                    space = false;
+                if let Some(space_at) = space.take() {
+                    push(&mut out, &mut from, " ", space_at);
                 }
-                out.extend(c.to_lowercase());
+                let lower: String = c.to_lowercase().collect();
+                push(&mut out, &mut from, &lower, at);
                 continue;
             }
         };
         if mapped.is_empty() {
             continue;
         }
-        if space {
-            out.push(' ');
-            space = false;
+        if let Some(space_at) = space.take() {
+            push(&mut out, &mut from, " ", space_at);
         }
-        out.push_str(mapped);
+        push(&mut out, &mut from, mapped, at);
     }
-    out
+    (out, from)
 }
 
 /// A quotation as the model wrote it.
 #[derive(Debug, PartialEq)]
-struct Marked<'a> {
-    whole: std::ops::Range<usize>,
-    source: Option<usize>,
-    quotation: &'a str,
+pub(crate) struct Marked<'a> {
+    pub whole: std::ops::Range<usize>,
+    pub source: Option<usize>,
+    pub quotation: &'a str,
 }
 
 /// Every [[S<n> "words"]] in the text, in order. `source` is the zero-based index of
 /// S<n>, None when the id is not a number.
-fn marked(text: &str) -> Vec<Marked<'_>> {
+pub(crate) fn marked(text: &str) -> Vec<Marked<'_>> {
     let mut out = vec![];
     let mut from = 0;
     while let Some(open) = text.get(from..).and_then(|t| t.find("[[")) {
@@ -313,6 +325,20 @@ mod tests {
             (twice.body.as_str(), twice.citations.len()),
             ("A [1] B [1]", 1)
         );
+    }
+
+    #[test]
+    fn normalized_text_knows_where_each_part_came_from() {
+        let text = "  The  ‘Knee’\n— ﬁts";
+        let (normal, from) = normalize_mapped(text);
+        assert_eq!(normal, normalize(text));
+        assert_eq!(normal, "the 'knee' - fits");
+        assert_eq!(from.len(), normal.len());
+        // Each part points at the character it was made from.
+        let at = |needle: &str| from[normal.find(needle).unwrap()];
+        assert_eq!(&text[at("knee")..at("knee") + 4], "Knee");
+        assert_eq!(&text[at("fits")..at("fits") + 3], "ﬁ");
+        assert_eq!(&text[at("-")..at("-") + 3], "—");
     }
 
     #[test]

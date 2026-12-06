@@ -2,6 +2,18 @@
 
 Each release's section is also its GitHub Release notes.
 
+## Unreleased
+
+**Changes**
+
+- **Globus transfers from a chat.** An administrator sets up Globus once, under Settings › Connections, with the client ID and secret of a confidential web app registered with Globus; the page shows the redirect address to register. Each person then connects their own Globus account there, and in a chat the model can find collections, list a folder, start a transfer, follow it, wait for it and cancel it, as that person. Starting or cancelling a transfer asks for Allow, with the card saying from where, to where, which paths and with which options. A transfer started in a chat shows as a card in the reply that keeps its status up to date, every ten seconds at first and then less often, until the transfer ends, with a link to the task on Globus. When Globus asks for consent to a collection or for a fresh sign-in, a card sends the person through Globus and back. Globus's tokens and the app's secret are kept encrypted with the connection tokens and are never shown to the model or the page. Until an administrator sets it up, nobody sees anything about Globus.
+- **The settings tab for connections is called Connections.** It was MCP servers; it is at the same address and also holds Globus.
+
+**Upgrade notes**
+
+- Migration 104 runs at startup: Globus as a connection kind, and two tables, for sign-ins under way and for transfers started from chats.
+- To offer Globus, register an app at app.globus.org (Settings › Developers) as a confidential web app with the redirect address shown under Settings › Connections, which is `OBLETH_CHAT_ORIGIN` followed by `/api/globus/callback`. Globus takes only an https address, or http on localhost.
+
 ## v1.10.0
 
 **Changes**

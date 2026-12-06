@@ -55,7 +55,7 @@ obleth-chat runs on your own servers in front of [obleth](https://github.com/the
     </td>
     <td width="50%" valign="top">
       <h3>Connections</h3>
-      MCP servers, Slurm clusters and Kubernetes clusters become tools, acting as your own account. Anything that changes state waits for you to Allow or Deny it.
+      MCP servers, Slurm clusters, Kubernetes clusters and Globus become tools, acting as your own account. Anything that changes state waits for you to Allow or Deny it.
       <br><a href="https://www.obleth.com/docs/chat/connections">Connections →</a>
     </td>
   </tr>

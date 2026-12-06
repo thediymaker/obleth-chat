@@ -33,6 +33,7 @@ const STAGES: Record<string, Stages> = {
   kubernetes: { name: "Kubernetes", icon: "cube", look: "Inspect", ask: "Approve", act: "Apply", check: "Verify", rail: ["Inspect", "Approve", "Apply", "Verify"] },
   slurm: { name: "Slurm", icon: "server", look: "Inspect", ask: "Submit", act: "Submit", check: "Watch", rail: ["Inspect", "Submit", "Watch", "Results"] },
   mcp: { name: "", icon: "link", look: "Inspect", ask: "Approve", act: "Act", check: "Check", rail: ["Inspect", "Approve", "Act", "Check"] },
+  globus: { name: "Globus", icon: "globe", look: "Look", ask: "Approve", act: "Transfer", check: "Watch", rail: ["Look", "Approve", "Transfer", "Watch"] },
 };
 export const stagesOf = (e: ActivityEntry) => STAGES[e.service as string] || STAGES.mcp!;
 export const browsing = (e: ActivityEntry) => String(e.tool || "").startsWith("browser_");
@@ -133,6 +134,14 @@ export interface ChangeItem {
   what: string;
   where?: string;
   facts: [string, string][];
+  /** A Globus transfer: from where to where, each item, and its options in words. */
+  transfer?: TransferChange;
+}
+export interface TransferChange {
+  from: { id: string; name: string };
+  to: { id: string; name: string };
+  items: { from: string; to: string; folder: boolean }[];
+  notes: string[];
 }
 export interface AskedArgument {
   name: string;
@@ -158,8 +167,21 @@ export function changeOf(s: ActivityEntry): { items: ChangeItem[]; arguments: As
       facts: list(i.facts)
         .filter((f) => Array.isArray(f) && f.length === 2)
         .map((f) => [String(f[0]), String(f[1])] as [string, string]),
+      ...(i.transfer && typeof i.transfer === "object" ? { transfer: transferOf(i.transfer) } : {}),
     })),
     arguments: list(change.arguments).map((a) => ({ name: text(a.name), text: text(a.text) })),
+  };
+}
+
+/** A transfer as the server read it for the Allow card. */
+function transferOf(t: any): TransferChange {
+  const text = (v: unknown) => (typeof v === "string" ? v : "");
+  const side = (v: any) => ({ id: text(v?.id), name: text(v?.name) || text(v?.id) });
+  return {
+    from: side(t.from),
+    to: side(t.to),
+    items: (Array.isArray(t.items) ? t.items : []).filter((i: any) => i && typeof i === "object").map((i: any) => ({ from: text(i.from), to: text(i.to), folder: i.folder === true })),
+    notes: (Array.isArray(t.notes) ? t.notes : []).filter((n: unknown): n is string => typeof n === "string"),
   };
 }
 

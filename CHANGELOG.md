@@ -7,10 +7,18 @@ Each release's section is also its GitHub Release notes.
 **Changes**
 
 - **Source check: select a statement in a reply and press Check this.** Chat checks it against the sources the chat already has: its attached files, the knowledge collections it searches (or a notebook chat's ticked sources, web pages kept in the project among them) and its project's research runs. Nothing is fetched from the web. Quoted words are looked up character for character, and a number the statement ties to a run is compared with what the run printed, both by Chat itself. Anything else goes to a model with the passages found, and its reading is kept only when the words it quotes are found in the passage it names. The words get a mark in the reply and the result opens beside them: found in a source, a source says otherwise, not found in this chat's sources (which does not mean false), or matches or does not match a run. Green is used only for what Chat established itself; a model's reading shows in amber with its passage. Results are kept with the chat, shown to anyone it is shared with, and can be checked again or removed by its owner. With no sources at all, the result offers to ask the model to find some. One check runs in a chat at a time, a person may start 200 a day, and each model reading is charged to them under its own usage purpose, Source checks. Administration › System › Source check turns it off (kept results still show), names the model that reads passages (the chat's own model otherwise) and sets the daily number.
+- **Globus transfers from a chat.** An administrator sets up Globus once, under Settings › Connections, with the client ID and secret of a confidential web app registered with Globus; the page shows the redirect address to register. Each person then connects their own Globus account there, and in a chat the model can find collections, list a folder, start a transfer, follow it, wait for it and cancel it, as that person. Starting or cancelling a transfer asks for Allow, with the card saying from where, to where, which paths and with which options. A transfer started in a chat shows as a card in the reply that keeps its status up to date, every ten seconds at first and then less often, until the transfer ends, with a link to the task on Globus. When Globus asks for consent to a collection or for a fresh sign-in, a card sends the person through Globus and back. Globus's tokens and the app's secret are kept encrypted with the connection tokens and are never shown to the model or the page. Until an administrator sets it up, nobody sees anything about Globus.
+- **The settings tab for connections is called Connections.** It was MCP servers; it is at the same address and also holds Globus.
+
+**Fixes**
+
+- **A long argument no longer widens a reply on a phone.** An approval card with a long unbroken line, such as a path in a job script or a transfer, made the steps panel wider than the screen, so the reply could be dragged sideways and its right edge was cut off. The panel now keeps to the reply's width and the argument scrolls inside it.
 
 **Upgrade notes**
 
 - Migration 103 runs at startup: the source check tables and settings (on as installed), and `check` added to the usage ledger's purposes.
+- Migration 104 runs at startup: Globus as a connection kind, and two tables, for sign-ins under way and for transfers started from chats.
+- To offer Globus, register an app at app.globus.org (Settings › Developers) as a confidential web app with the redirect address shown under Settings › Connections, which is `OBLETH_CHAT_ORIGIN` followed by `/api/globus/callback`. Globus takes only an https address, or http on localhost.
 
 ## v1.10.0
 

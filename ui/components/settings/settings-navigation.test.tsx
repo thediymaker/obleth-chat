@@ -20,10 +20,10 @@ test("old administration links land on the same tab, and groups keep their id", 
   expect(adminLocation(["models", "x"])).toEqual({ section: "models", groupId: "" });
 });
 
-test("ordinary Settings navigation omits Administration, and MCP servers needs connections", () => {
+test("ordinary Settings navigation omits Administration, and Connections needs connections", () => {
   expect(settingsTabs(false, false).map((t) => t.label)).toEqual(["Personal"]);
   expect(settingsTabs(true, false).map((t) => t.href)).toEqual(["/settings", "/settings/admin"]);
-  expect(settingsTabs(false, true).map((t) => t.label)).toEqual(["Personal", "MCP servers", "Secrets"]);
+  expect(settingsTabs(false, true).map((t) => t.label)).toEqual(["Personal", "Connections", "Secrets"]);
 });
 
 test("the Administration tabs are the shared section tabs, one link per section", () => {

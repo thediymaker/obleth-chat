@@ -574,8 +574,15 @@ async fn a_run_that_reaches_its_time_limit_leaves_the_card_in_needs_you(pool: Pg
     .await
     .unwrap();
     assert_eq!(running, 1);
-    // Working on its own shows on the card.
-    let working = card(&f, &me, project, id).await;
+    // Working on its own shows on the card, once the run has linked its chat.
+    let mut working = card(&f, &me, project, id).await;
+    for _ in 0..100 {
+        if working["card"]["pickup"]["running"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        working = card(&f, &me, project, id).await;
+    }
     assert_eq!(working["card"]["pickup"]["running"], true);
     tokio::time::sleep(Duration::from_millis(500)).await;
     sqlx::query("UPDATE routine_runs SET deadline_at = NOW() WHERE id = $1")

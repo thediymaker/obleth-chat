@@ -22,7 +22,7 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 /// The signal a process gets for writing a file past its size limit.
 const SIGXFSZ: i32 = 25;
 
-fn failed(what: &str, detail: &str) -> ApiError {
+pub(crate) fn failed(what: &str, detail: &str) -> ApiError {
     tracing::warn!(what, detail, "git failed");
     ApiError::new(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -32,6 +32,8 @@ fn failed(what: &str, detail: &str) -> ApiError {
 
 pub struct Output {
     pub ok: bool,
+    /// The exit code, when git exited rather than being stopped.
+    pub code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: String,
     /// It stopped because a file it was writing passed the limit it ran under.
@@ -42,7 +44,7 @@ impl Output {
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
     }
-    fn check(self, what: &str) -> Result<Self, ApiError> {
+    pub(crate) fn check(self, what: &str) -> Result<Self, ApiError> {
         if self.ok {
             Ok(self)
         } else {
@@ -151,6 +153,7 @@ impl Repo {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         Ok(Output {
             ok: output.status.success(),
+            code: output.status.code(),
             too_big: file_bytes.is_some()
                 && !output.status.success()
                 && (output.status.signal() == Some(SIGXFSZ)

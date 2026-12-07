@@ -34,6 +34,7 @@ pub mod models;
 pub mod notebook;
 pub mod operations;
 pub mod paging;
+pub mod paper;
 pub mod pause;
 pub mod project_log;
 pub mod projects;
@@ -124,6 +125,8 @@ pub struct AppState {
     pub decisions: decisions::Decisions,
     /// Routine runs going on this replica.
     pub routines: routines::Running,
+    /// What builds papers in people's workspaces (OBLETH_CHAT_PAPER_BUILD).
+    pub paper_build: config::PaperBuild,
 }
 impl AppState {
     pub fn new(auth: Auth, pool: PgPool, gateway: Option<Gateway>, max_streams: usize) -> Self {
@@ -145,6 +148,7 @@ impl AppState {
             knowledge: None,
             wakeups: connections::wakeups::Wakeups::default(),
             routines: routines::Running::default(),
+            paper_build: config::PaperBuild::default(),
         }
     }
 }
@@ -184,6 +188,7 @@ pub fn router(state: AppState, branding_dir: PathBuf) -> Router {
     let batches = batches::router(state.clone());
     let scratch = scratch::router(state.clone());
     let checks = check::router(state.clone());
+    let papers = paper::router(state.clone());
     let metrics = state.metrics.clone();
     let sandboxes = state.sandboxes.clone();
     let ui_url = state.ui_url.clone();
@@ -256,6 +261,7 @@ pub fn router(state: AppState, branding_dir: PathBuf) -> Router {
         .merge(batches)
         .merge(scratch)
         .merge(checks)
+        .merge(papers)
         .fallback_service(web(branding_dir, ui_url, sandboxes.as_ref()))
         .layer(DefaultBodyLimit::max(128 * 1024))
         .layer(middleware::from_fn(error::envelope))
@@ -387,6 +393,12 @@ async fn capabilities(State(s): State<AppState>, headers: HeaderMap) -> Json<Val
     value["features"]["batches"] = json!(s.gateway.is_some());
     value["features"]["sourceCheck"] = json!(check::available(&s).await);
     let user = s.auth.require(&headers, false).await.ok();
+    // Papers in projects: anyone signed in writes them; building needs a workspace.
+    value["features"]["paper"] = json!(user.is_some());
+    value["features"]["paperBuild"] = json!(match (&s.sandboxes, &user) {
+        (Some(sb), Some(user)) => sb.allowed(user),
+        _ => false,
+    });
     // The project log: on this server, and on for this person.
     let log = project_log::available(&s).await;
     value["features"]["log"] = json!(log);

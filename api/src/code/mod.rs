@@ -9,6 +9,7 @@ pub mod history;
 pub mod import;
 pub mod repo;
 pub mod workspace;
+pub mod write;
 
 use crate::{auth::Identity, error::ApiError, sandbox::Sandbox, sandbox::Sandboxes, AppState};
 use axum::{

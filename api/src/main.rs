@@ -62,6 +62,7 @@ async fn main() -> Result<()> {
     state.decisions = obleth_chat::decisions::Decisions::new(pool.clone(), secret_key.clone());
     state.admin_gateway_url = config.admin_gateway_url;
     state.ui_url = config.ui_url;
+    state.paper_build = config.paper_build;
     // One bucket holds Knowledge documents and, when set, every other file's bytes.
     let objects = obleth_chat::knowledge::ObjectStore::from_env()?;
     if objects.is_some() {

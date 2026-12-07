@@ -1,0 +1,822 @@
+"use client";
+
+// A project's Paper tab: a LaTeX paper kept in the project's code, written here and
+// built to a PDF in the person's own workspace. Files and the outline on the left, the
+// editor with comments in its margin in the middle, the PDF on the right, and above
+// them a status strip with the build, Build, Save and Export. On a phone one pane
+// shows at a time. Each person's unsaved text is kept on the server as they type;
+// Save puts it on main. Others' saves, drafts and builds arrive by polling.
+
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { AlertTriangle, ChevronDown, CircleAlert, Download, Ellipsis, FilePlus2, FileText, Hammer, Image as ImageIcon, Loader2, MessageSquare, Pencil, Plus, Save, ScrollText, Trash2, Upload } from "lucide-react";
+import Link from "next/link";
+import dynamic from "next/dynamic";
+import { useRouter } from "next/navigation";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
+import { EmptyState, ErrorBox, Loading } from "@/components/app-shell/page";
+import { useChatStore } from "@/components/chat/chat-provider";
+import { FormActions, FormDialog, FormError, messageOf, TextField, useConfirm, useSubmit } from "@/components/manage/kit";
+import { Button } from "@/components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { chatDraft } from "@/lib/chat/chat-draft";
+import { cn } from "@/lib/utils";
+import {
+  addComment,
+  buildPaper,
+  changeComment,
+  type Comment,
+  type Conflict,
+  deleteComment,
+  discardDraft,
+  fetchFile,
+  FIGURE_TYPES,
+  type FileDetail,
+  LIMITS,
+  type Paper,
+  paperKeys,
+  pdfUrl,
+  type Problem,
+  putDraft,
+  refreshPaper,
+  removePaper,
+  renamePaper,
+  savePaper,
+  uploadFigure,
+  useComments,
+  usePaperDetail,
+  usePapers,
+  usePaperState,
+} from "./api";
+import { CommentsPanel, type NewAnchor } from "./comments";
+import { SaveDialog, StartPaperDialog } from "./dialogs";
+import type { EditorHandle, EditorMark, Selection } from "./editor";
+import { askPrompt, buildLine, commentAnchor, hasMarkers, inFolder, othersHere, outline, problemsIn, saveMessage, sortedFiles, type Thread, threadsOf } from "./model";
+
+// Both libraries load with this tab only.
+const PaperEditor = dynamic(() => import("./editor").then((m) => m.PaperEditor), { ssr: false, loading: () => <Loading compact label="Opening the editor…" /> });
+const PdfView = dynamic(() => import("./pdf-view").then((m) => m.PdfView), { ssr: false, loading: () => <Loading compact label="Opening the PDF…" /> });
+
+/** How long typing pauses before the text is kept on the server. */
+const KEEP_AFTER = 800;
+
+/** The open file as the editor has it. */
+interface Open {
+  path: string;
+  /** Main when this text began. */
+  base: string;
+  /** The text at `base`; typing back to it drops the draft. */
+  baseText: string;
+  text: string;
+  /** Changes when the editor's text is replaced from outside. */
+  key: string;
+  /** Kept on the server as a draft. */
+  draft: boolean;
+  /** Typed since it was last kept. */
+  dirty: boolean;
+  /** The file cannot be edited here: a figure, too large, or not text. */
+  locked: string | null;
+}
+
+function fromDetail(f: FileDetail, mainSha: string): Open {
+  const mainText = f.main?.content ?? "";
+  const locked = f.kind === "figure" ? "Figures are not edited here." : f.main?.tooLarge ? "This file is over 500,000 bytes, too large to edit here." : f.main?.binary ? "This file is not text." : null;
+  if (f.draft) {
+    const baseText = f.draft.base === f.main?.sha ? mainText : (f.base?.content ?? "");
+    return { path: f.path, base: f.draft.base, baseText, text: f.draft.content, key: `${f.path}@draft@${f.draft.updatedAt}`, draft: true, dirty: false, locked };
+  }
+  const base = f.main?.sha || mainSha;
+  return { path: f.path, base, baseText: mainText, text: mainText, key: `${f.path}@${base}`, draft: false, dirty: false, locked };
+}
+
+export function ProjectPaper({ projectId }: { projectId: string }) {
+  const { data, error, isPending, refetch } = usePapers(projectId);
+  const [chosen, setChosen] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
+  const client = useQueryClient();
+  if (isPending) return <Loading />;
+  if (error || !data) return <ErrorBox error={error} onRetry={() => refetch()} />;
+  const papers = data.papers;
+  const paper = papers.find((p) => p.id === chosen) ?? papers[0];
+  const started = (made: Paper) => {
+    client.invalidateQueries({ queryKey: paperKeys.list(projectId) });
+    setChosen(made.id);
+    toast(`Started “${made.title}”`);
+  };
+  const dialog = <StartPaperDialog open={starting} onOpenChange={setStarting} projectId={projectId} onStarted={started} />;
+  if (!paper) {
+    return (
+      <>
+        <EmptyState
+          icon={ScrollText}
+          title="No paper yet"
+          text="Write a LaTeX paper here, with everyone in the project. Its files live in the project's code, where the project's chats can read and edit them too. Build it to a PDF in your workspace, and discuss it in comments in the margin."
+          action={
+            <Button onClick={() => setStarting(true)}>
+              <Plus /> Start a paper
+            </Button>
+          }
+        />
+        {dialog}
+      </>
+    );
+  }
+  return (
+    <>
+      <PaperWorkspace
+        key={paper.id}
+        projectId={projectId}
+        paper={paper}
+        papers={papers}
+        choose={setChosen}
+        start={() => setStarting(true)}
+        canStart={papers.length < data.limit}
+      />
+      {dialog}
+    </>
+  );
+}
+
+type Pane = "write" | "pdf" | "comments";
+
+function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: { projectId: string; paper: Paper; papers: Paper[]; choose: (id: string) => void; start: () => void; canStart: boolean }) {
+  const client = useQueryClient();
+  const router = useRouter();
+  const store = useChatStore();
+  const { ask, element: confirm } = useConfirm();
+  const state = usePaperState(projectId, paper.id);
+  const st = state.data;
+  const mainSha = st?.main?.sha ?? null;
+  const detail = usePaperDetail(projectId, paper.id, mainSha);
+  const comments = useComments(projectId, paper.id);
+  const [path, setPath] = useState(paper.mainPath);
+  const [open, setOpen] = useState<Open | null>(null);
+  const [selection, setSelection] = useState<Selection | null>(null);
+  const [draftComment, setDraftComment] = useState<NewAnchor | null>(null);
+  const [active, setActive] = useState<string | null>(null);
+  const [pane, setPane] = useState<Pane>("write");
+  const [saving, setSaving] = useState(false);
+  const [conflicts, setConflicts] = useState<{ main: string; list: Conflict[] } | null>(null);
+  const [renaming, setRenaming] = useState(false);
+  const [naming, setNaming] = useState(false);
+  const [showProblems, setShowProblems] = useState(false);
+  const [pdfOf, setPdfOf] = useState<"mine" | "main" | null>(null);
+  const [keeping, setKeeping] = useState<"idle" | "busy" | "error">("idle");
+  const handle = useRef<EditorHandle | null>(null);
+  const pendingJump = useRef<{ path: string; line: number } | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const figureInput = useRef<HTMLInputElement>(null);
+
+  // The open file, read again when main moves unless the person has a draft of it.
+  const fileAt = open?.path === path && open.draft ? "draft" : mainSha ?? "";
+  const file = useQuery({
+    queryKey: [...paperKeys.file(projectId, paper.id, path), fileAt],
+    queryFn: () => fetchFile(projectId, paper.id, path),
+    enabled: !!mainSha,
+    staleTime: Infinity,
+  });
+  useEffect(() => {
+    const f = file.data;
+    if (!f || f.path !== path || !mainSha) return;
+    setOpen((previous) => {
+      if (previous && previous.path === f.path && previous.dirty) return previous;
+      const next = fromDetail(f, mainSha);
+      // The same text saved on main keeps the editor as it is, cursor and all.
+      if (previous && previous.path === next.path && previous.text === next.text) return { ...next, key: previous.key };
+      return next;
+    });
+  }, [file.data, path, mainSha]);
+
+  // A line to go to once its file is open.
+  useEffect(() => {
+    const jump = pendingJump.current;
+    if (!open || !jump || jump.path !== open.path) return;
+    pendingJump.current = null;
+    const go = () => handle.current?.jump(jump.line);
+    if (handle.current) setTimeout(go, 0);
+    else setTimeout(go, 300);
+  }, [open?.key, open?.path]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** Keeps the open file's text on the server: a draft, or none once it is back to where it began. */
+  const keep = useCallback(async () => {
+    const current = openRef.current;
+    if (!current || !current.dirty) return;
+    setKeeping("busy");
+    try {
+      if (current.text === current.baseText) {
+        if (current.draft) await discardDraft(projectId, paper.id, current.path);
+        setOpen((o) => (o && o.path === current.path && o.text === current.text ? { ...o, draft: false, dirty: false } : o));
+      } else {
+        await putDraft(projectId, paper.id, { path: current.path, base: current.base, content: current.text });
+        setOpen((o) => (o && o.path === current.path && o.text === current.text ? { ...o, draft: true, dirty: false } : o));
+      }
+      setKeeping("idle");
+      client.invalidateQueries({ queryKey: paperKeys.state(projectId, paper.id) });
+    } catch (e) {
+      setKeeping("error");
+      toast(messageOf(e));
+    }
+  }, [client, projectId, paper.id]);
+
+  const flush = useCallback(async () => {
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = null;
+    await keep();
+  }, [keep]);
+
+  // Whatever is typed is kept before the tab goes.
+  useEffect(() => () => void flush(), [flush]);
+
+  function onChange(text: string) {
+    setOpen((o) => (o ? { ...o, text, dirty: true } : o));
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(() => void keep(), KEEP_AFTER);
+  }
+
+  async function goTo(target: string, line?: number) {
+    if (target !== path) {
+      await flush();
+      setSelection(null);
+      setDraftComment(null);
+      setPath(target);
+    }
+    if (line) {
+      if (target === open?.path) handle.current?.jump(line);
+      else pendingJump.current = { path: target, line };
+    }
+    setPane("write");
+  }
+
+  const myDrafts = useMemo(() => {
+    const paths = new Set((st?.drafts || []).map((d) => d.path));
+    if (open?.dirty && open.text !== open.baseText) paths.add(open.path);
+    if (open && !open.dirty && !open.draft) paths.delete(open.path);
+    return [...paths].sort();
+  }, [st?.drafts, open]);
+  const existing = useMemo(() => new Set((detail.data?.files || []).map((f) => f.path)), [detail.data?.files]);
+
+  async function save(message?: string) {
+    await flush();
+    const result = await savePaper(projectId, paper.id, message ? { message } : {});
+    afterSave(result);
+  }
+
+  function afterSave(result: Awaited<ReturnType<typeof savePaper>>) {
+    if (result.state === "conflict") {
+      setConflicts({ main: result.main, list: result.conflicts });
+      return;
+    }
+    setSaving(false);
+    setConflicts(null);
+    setOpen((o) => (o ? { ...o, draft: false } : o));
+    refreshPaper(client, projectId, paper.id);
+    toast(result.state === "saved" ? (result.saved.length === 1 ? `Saved ${result.saved[0]}` : `Saved ${result.saved.length} files`) : "Nothing new to save");
+  }
+
+  async function saveNow() {
+    try {
+      await save();
+    } catch (e) {
+      toast(messageOf(e));
+    }
+  }
+
+  async function build() {
+    try {
+      await flush();
+      const next = await buildPaper(projectId, paper.id);
+      client.setQueryData(paperKeys.state(projectId, paper.id), (old: typeof st) => (old ? { ...old, ...next } : old));
+      client.invalidateQueries({ queryKey: paperKeys.state(projectId, paper.id) });
+    } catch (e) {
+      toast(messageOf(e));
+    }
+  }
+
+  // The texts the outline reads: the main file and what it brings in, with the open
+  // file as it is typed.
+  const known: Record<string, string | undefined> = {};
+  const outlineFiles = useQueries({
+    queries: [paper.mainPath, ...(detail.data?.files || []).filter((f) => f.kind === "text" && f.path.endsWith(".tex")).map((f) => f.path)]
+      .filter((p, i, all) => all.indexOf(p) === i && p !== open?.path)
+      .slice(0, 30)
+      .map((p) => ({
+        queryKey: [...paperKeys.file(projectId, paper.id, p), "outline", mainSha ?? ""],
+        queryFn: () => fetchFile(projectId, paper.id, p),
+        enabled: !!mainSha,
+        staleTime: 30_000,
+      })),
+  });
+  for (const q of outlineFiles) if (q.data) known[q.data.path] = q.data.draft?.content ?? q.data.main?.content ?? undefined;
+  if (open) known[open.path] = open.text;
+  const sections = outline(known, paper.mainPath, paper.folder);
+
+  const allComments = comments.data?.comments || [];
+  const { placed, changed } = open ? threadsOf(allComments, open.path, open.text) : { placed: [] as Thread[], changed: [] as Thread[] };
+  const marks: EditorMark[] = placed.filter((t) => !t.first.resolvedAt || t.first.id === active).map((t) => ({ id: t.first.id, from: t.range![0], to: t.range![1], active: t.first.id === active }));
+  const last = st?.build ?? null;
+  const problems = last?.problems || [];
+  const fileProblems = open ? problemsIn(problems, open.path).map((p) => ({ line: p.line!, severity: p.severity, message: p.message })) : [];
+  const files = sortedFiles(
+    [...(detail.data?.files || []), ...myDrafts.filter((p) => !existing.has(p)).map((p) => ({ path: p, size: null, kind: "text" as const }))],
+    paper.mainPath,
+  );
+  const others = open ? othersHere(st?.others || [], open.path) : null;
+  const moved = !!(open?.draft && mainSha && open.base !== mainSha);
+  const busy = last?.status === "running" || last?.status === "waiting";
+  const hasMine = !!last?.pdf;
+  const hasMain = !!st?.mainPdf;
+  const showing: "mine" | "main" | null = pdfOf === "main" && hasMain ? "main" : pdfOf === "mine" && hasMine ? "mine" : hasMine ? "mine" : hasMain ? "main" : null;
+  const pdfVersion = showing === "mine" ? last?.pdfAt || "" : st?.mainPdf?.builtAt || "";
+  const commentCount = placed.filter((t) => !t.first.resolvedAt).length + changed.filter((t) => !t.first.resolvedAt).length;
+
+  const commentActions = {
+    add: async (anchor: NewAnchor, body: string) => {
+      const made = await addComment(projectId, paper.id, { ...anchor, body });
+      setDraftComment(null);
+      setActive(made.comment.id);
+      client.invalidateQueries({ queryKey: paperKeys.comments(projectId, paper.id) });
+    },
+    reply: async (first: Comment, body: string) => {
+      await addComment(projectId, paper.id, { parentId: first.id, body });
+      client.invalidateQueries({ queryKey: paperKeys.comments(projectId, paper.id) });
+    },
+    resolve: async (first: Comment, resolved: boolean) => {
+      try {
+        await changeComment(projectId, paper.id, first.id, { resolved });
+        client.invalidateQueries({ queryKey: paperKeys.comments(projectId, paper.id) });
+      } catch (e) {
+        toast(messageOf(e));
+      }
+    },
+    edit: async (comment: Comment, body: string) => {
+      await changeComment(projectId, paper.id, comment.id, { body });
+      client.invalidateQueries({ queryKey: paperKeys.comments(projectId, paper.id) });
+    },
+    remove: async (comment: Comment) =>
+      ask({
+        title: comment.parentId ? "Delete this reply?" : "Delete this comment?",
+        text: comment.parentId ? "The reply goes for everyone." : "The comment and its replies go for everyone.",
+        label: "Delete",
+        action: async () => {
+          await deleteComment(projectId, paper.id, comment.id);
+          client.invalidateQueries({ queryKey: paperKeys.comments(projectId, paper.id) });
+        },
+      }),
+  };
+
+  function focusThread(thread: Thread) {
+    setActive(thread.first.id);
+    if (thread.range) {
+      setPane("write");
+      setTimeout(() => handle.current?.select(thread.range![0], thread.range![1]), 0);
+    }
+  }
+
+  function commentOnSelection() {
+    if (!open || !selection) return;
+    setDraftComment({ path: open.path, ...commentAnchor(open.text, selection.from, selection.to) });
+    setPane("comments");
+  }
+
+  function askAssistant() {
+    if (!open || !selection) return;
+    store.newChat();
+    chatDraft.setProject(projectId);
+    store.starter(askPrompt(open.path, selection.fromLine, selection.toLine, selection.text), false);
+    router.push("/");
+  }
+
+  async function addFigure(fileList: FileList | null) {
+    const chosen = fileList?.[0];
+    if (!chosen) return;
+    const ext = chosen.name.split(".").pop()?.toLowerCase() || "";
+    if (!FIGURE_TYPES.includes(ext)) return toast("A figure is a PNG, JPEG, PDF, SVG or EPS file");
+    if (chosen.size > LIMITS.figure) return toast("A figure may be up to 10 MB");
+    const name = chosen.name.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+/, "");
+    const target = paper.folder ? `${paper.folder}/figures/${name}` : `figures/${name}`;
+    try {
+      await uploadFigure(projectId, paper.id, target, chosen);
+      toast(`Added ${inFolder(target, paper.folder)}. Use it with \\includegraphics{${inFolder(target, paper.folder)}}`);
+      refreshPaper(client, projectId, paper.id);
+    } catch (e) {
+      toast(messageOf(e));
+    }
+  }
+
+  if (state.error && !st) return <ErrorBox error={state.error} onRetry={() => state.refetch()} />;
+
+  const editorPane = (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      {/* The open file, who else is on it, and what the selection can do. */}
+      <div className="flex min-h-9 min-w-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-line-soft px-2 py-1">
+        <span className="min-w-0 flex-1 truncate font-mono text-xs text-text-2" title={open?.path || path}>
+          {inFolder(open?.path || path, paper.folder)}
+          {open?.dirty || open?.draft ? <span className="ml-1.5 font-sans text-faint">· {keeping === "busy" ? "keeping…" : keeping === "error" ? "not kept" : "unsaved"}</span> : null}
+        </span>
+        {selection && open && !open.locked && (
+          <span className="flex shrink-0 gap-1">
+            <Button size="sm" variant="outline" className="h-7 px-2" onClick={commentOnSelection}>
+              <MessageSquare /> Comment
+            </Button>
+            <Button size="sm" variant="outline" className="h-7 px-2" onClick={askAssistant}>
+              Ask the assistant
+            </Button>
+          </span>
+        )}
+      </div>
+      {(others || moved || (open && hasMarkers(open.text)) || open?.locked) && (
+        <div className="grid gap-0.5 border-b border-line-soft bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground">
+          {others && <p className="truncate">{others}</p>}
+          {moved && <p>Main has moved since you began this file. Save will combine your changes with what was saved.</p>}
+          {open && hasMarkers(open.text) && <p>Keep the text you want between the &lt;&lt;&lt;&lt;&lt;&lt;&lt; and &gt;&gt;&gt;&gt;&gt;&gt;&gt; lines, remove those lines, then Save.</p>}
+          {open?.locked && <p>{open.locked}</p>}
+        </div>
+      )}
+      <div className="min-h-0 flex-1">
+        {open && open.path === path ? (
+          <PaperEditor
+            docKey={open.key}
+            value={open.text}
+            readOnly={!!open.locked}
+            label={`Text of ${open.path}`}
+            problems={fileProblems}
+            marks={marks}
+            onChange={onChange}
+            onSave={() => void saveNow()}
+            onSelect={setSelection}
+            onMark={(id) => setActive(id)}
+            handle={handle}
+          />
+        ) : file.error ? (
+          <ErrorBox error={file.error} compact onRetry={() => file.refetch()} />
+        ) : (
+          <Loading compact />
+        )}
+      </div>
+    </div>
+  );
+
+  const commentsPanel = (
+    <CommentsPanel
+      placed={placed}
+      changed={changed}
+      draft={draftComment}
+      actions={commentActions}
+      active={active}
+      focus={focusThread}
+      cancelDraft={() => setDraftComment(null)}
+      fileName={inFolder(open?.path || path, paper.folder)}
+      className="p-2"
+    />
+  );
+
+  const leftColumn = (
+    <nav aria-label="Files and outline" className="flex min-h-0 min-w-0 flex-col gap-3 overflow-y-auto p-2">
+      <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-0.5">
+        <h3 className="px-1.5 text-2xs font-medium tracking-wider text-muted-foreground uppercase">Files</h3>
+        <ul className="grid grid-cols-[minmax(0,1fr)]">
+          {files.map((f) => (
+            <li key={f.path}>
+              <button
+                type="button"
+                onClick={() => f.kind !== "figure" && void goTo(f.path)}
+                disabled={f.kind === "figure"}
+                aria-current={f.path === path ? "true" : undefined}
+                title={f.path}
+                className={cn(
+                  "flex w-full min-w-0 items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-xs enabled:hover:bg-accent",
+                  f.path === path && "bg-secondary",
+                  f.kind === "figure" && "text-muted-foreground",
+                )}
+              >
+                {f.kind === "figure" ? <ImageIcon className="size-3.5 shrink-0" /> : <FileText className="size-3.5 shrink-0 text-muted-foreground" />}
+                <span className="min-w-0 flex-1 truncate font-mono">{inFolder(f.path, paper.folder)}</span>
+                {myDrafts.includes(f.path) && <span className="size-1.5 shrink-0 rounded-full bg-amber" aria-label="unsaved changes" />}
+              </button>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-0.5">
+        <h3 className="px-1.5 text-2xs font-medium tracking-wider text-muted-foreground uppercase">Outline</h3>
+        {sections.length ? (
+          <ul className="grid grid-cols-[minmax(0,1fr)]">
+            {sections.map((s, i) => (
+              <li key={`${s.path}:${s.line}:${i}`}>
+                <button
+                  type="button"
+                  onClick={() => void goTo(s.path, s.line)}
+                  className={cn("w-full min-w-0 truncate rounded-md py-1 pr-1.5 text-left text-xs hover:bg-accent", s.level === 1 ? "pl-1.5 text-text-2" : s.level === 2 ? "pl-4 text-muted-foreground" : "pl-6 text-muted-foreground")}
+                  title={s.title}
+                >
+                  {s.title}
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="px-1.5 text-xs text-muted-foreground">No sections yet.</p>
+        )}
+      </div>
+    </nav>
+  );
+
+  const pdfPane =
+    showing && st ? (
+      <div className="flex min-h-0 flex-1 flex-col">
+        <div className="flex min-w-0 items-center gap-2 border-b border-line-soft px-2 py-1 text-xs text-muted-foreground">
+          <span className="min-w-0 flex-1 truncate">
+            {showing === "mine"
+              ? last?.drafts
+                ? "Your last build, with your unsaved changes"
+                : "Your last build"
+              : `Main, built by ${st.mainPdf?.builtBy || "someone"}${mainSha && st.mainPdf?.mainSha !== mainSha ? " before the latest save" : ""}`}
+          </span>
+          {hasMine && hasMain && (
+            <span className="flex shrink-0 rounded-md border p-0.5">
+              {(["mine", "main"] as const).map((which) => (
+                <button key={which} type="button" onClick={() => setPdfOf(which)} aria-pressed={showing === which} className={cn("rounded px-1.5 py-0.5", showing === which && "bg-secondary text-foreground")}>
+                  {which === "mine" ? "Yours" : "Main"}
+                </button>
+              ))}
+            </span>
+          )}
+        </div>
+        <PdfView url={pdfUrl(projectId, paper.id, showing)} version={`${showing}:${pdfVersion}`} label="The paper's PDF" className="min-h-0 flex-1" />
+      </div>
+    ) : (
+      <div className="grid flex-1 place-items-center p-6 text-center text-md text-muted-foreground">
+        <p className="max-w-xs">{st?.canBuild.ok ? "No PDF yet. Build the paper to see it here." : "No PDF yet. Someone with a workspace can build it, and the PDF of main shows here for everyone."}</p>
+      </div>
+    );
+
+  return (
+    <div className="grid gap-2">
+      {/* The status strip: the paper, its build, and what can be done. Room is left
+          under the build line for a line of checks. */}
+      <div className="grid gap-1.5 rounded-lg border bg-card px-2.5 py-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+          <div className="flex min-w-0 flex-1 basis-64 flex-wrap items-center gap-x-2 gap-y-0.5">
+            {papers.length > 1 ? (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="ghost" size="sm" className="min-w-0 max-w-full justify-start px-1.5 font-medium">
+                    <span className="truncate">{paper.title}</span>
+                    <ChevronDown className="shrink-0" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start" className="max-w-[min(28rem,90vw)]">
+                  <DropdownMenuLabel>Papers</DropdownMenuLabel>
+                  {papers.map((p) => (
+                    <DropdownMenuItem key={p.id} onSelect={() => choose(p.id)} className="min-w-0">
+                      <span className="min-w-0 flex-1 truncate">{p.title}</span>
+                      <span className="shrink-0 font-mono text-xs text-muted-foreground">{p.folder || "/"}</span>
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : (
+              <span className="min-w-0 truncate px-1.5 text-md font-medium" title={paper.title}>
+                {paper.title}
+              </span>
+            )}
+            <span className="flex min-w-0 items-center gap-1.5 px-1.5 text-xs text-muted-foreground" role="status">
+              {busy ? <Loader2 className="size-3.5 shrink-0 animate-spin" /> : last?.status === "failed" ? <CircleAlert className="size-3.5 shrink-0 text-destructive-foreground" /> : null}
+              <span className="truncate">{buildLine(last, Date.now(), st?.runningOther)}</span>
+            </span>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            <Button size="sm" variant="outline" onClick={() => void build()} disabled={!st?.canBuild.ok || busy} title={st?.canBuild.ok ? "Build the PDF in your workspace" : st?.canBuild.reason || undefined}>
+              <Hammer /> Build
+            </Button>
+            <Button size="sm" onClick={() => setSaving(true)} disabled={!myDrafts.length}>
+              <Save /> Save{myDrafts.length ? ` (${myDrafts.length})` : ""}
+            </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button size="sm" variant="outline">
+                  <Download /> Export <ChevronDown />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem asChild disabled={!showing}>
+                  <a href={showing ? pdfUrl(projectId, paper.id, showing, true) : undefined} download>
+                    <Download /> Download PDF
+                  </a>
+                </DropdownMenuItem>
+                <DropdownMenuItem asChild>
+                  <Link href={`/projects/${encodeURIComponent(projectId)}/code`}>
+                    <FileText /> Source, with the project's code
+                  </Link>
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button size="icon" variant="ghost" className="size-8" aria-label="More for this paper">
+                  <Ellipsis />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem onSelect={() => setNaming(true)}>
+                  <FilePlus2 /> New file
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => figureInput.current?.click()}>
+                  <Upload /> Upload a figure
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => setRenaming(true)}>
+                  <Pencil /> Rename
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onSelect={start} disabled={!canStart}>
+                  <Plus /> Start another paper
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  onSelect={() =>
+                    ask({
+                      title: "Remove this paper from the list?",
+                      text: "Its files stay in the project's code. Its comments, drafts and builds go.",
+                      label: "Remove",
+                      action: async () => {
+                        await removePaper(projectId, paper.id);
+                        client.invalidateQueries({ queryKey: paperKeys.list(projectId) });
+                        toast(`Removed “${paper.title}” from the list`);
+                      },
+                    })
+                  }
+                >
+                  <Trash2 /> Remove from the list
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <input ref={figureInput} type="file" className="hidden" accept={FIGURE_TYPES.map((t) => `.${t}`).join(",")} onChange={(e) => void addFigure(e.target.files).finally(() => (e.target.value = ""))} />
+          </div>
+        </div>
+        {!st?.canBuild.ok && st?.canBuild.reason && <p className="px-1.5 text-xs text-muted-foreground">{st.canBuild.reason}</p>}
+        {last?.status === "failed" && last.error && !problems.length && <p className="px-1.5 text-xs text-destructive-foreground">{last.error}</p>}
+        {problems.length > 0 && (
+          <div className="grid gap-1">
+            <button type="button" onClick={() => setShowProblems((v) => !v)} aria-expanded={showProblems} className="flex w-fit items-center gap-1 px-1.5 text-xs text-muted-foreground hover:text-foreground">
+              <AlertTriangle className="size-3.5" /> {problemSummary(problems)}
+              <ChevronDown className={cn("size-3.5 transition-transform", showProblems && "rotate-180")} />
+            </button>
+            {showProblems && (
+              <ul className="grid max-h-48 grid-cols-[minmax(0,1fr)] overflow-y-auto">
+                {problems.map((p, i) => (
+                  <li key={i}>
+                    <button
+                      type="button"
+                      disabled={!p.path || !p.line}
+                      onClick={() => p.path && p.line && void goTo(p.path, p.line)}
+                      className="flex w-full min-w-0 items-baseline gap-2 rounded-md px-1.5 py-0.5 text-left text-xs enabled:hover:bg-accent"
+                    >
+                      <span className={cn("shrink-0 font-medium", p.severity === "error" ? "text-destructive-foreground" : "text-amber")}>{p.severity === "error" ? "Error" : "Warning"}</span>
+                      <span className="max-w-[40%] shrink-0 truncate font-mono text-muted-foreground">
+                        {p.path ? inFolder(p.path, paper.folder) : p.file || ""}
+                        {p.line ? `:${p.line}` : ""}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate" title={p.message}>
+                        {p.message}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* One pane at a time on a phone or a narrow window. */}
+      <div role="tablist" aria-label="Show" className="flex rounded-lg border bg-card p-0.5 xl:hidden">
+        {(
+          [
+            ["write", "Write"],
+            ["pdf", "PDF"],
+            ["comments", commentCount ? `Comments (${commentCount})` : "Comments"],
+          ] as const
+        ).map(([id, label]) => (
+          <button key={id} type="button" role="tab" aria-selected={pane === id} onClick={() => setPane(id)} className={cn("flex-1 rounded-md px-2 py-1.5 text-md", pane === id ? "bg-secondary font-medium" : "text-muted-foreground")}>
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {/* Wide: the text with its comments beside the PDF, and the files and outline to
+          the left once there is room for them. */}
+      <div className="grid h-[calc(100dvh-13rem)] min-h-[480px] grid-cols-1 overflow-hidden rounded-lg border bg-card xl:h-[calc(100dvh-15rem)] xl:min-h-[560px] xl:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)] 2xl:grid-cols-[11rem_minmax(0,1.4fr)_minmax(0,1fr)]">
+        <div className="hidden min-h-0 border-r border-line-soft 2xl:flex 2xl:flex-col">{leftColumn}</div>
+        <div className={cn("min-h-0 min-w-0 flex-col xl:flex xl:border-r xl:border-line-soft", pane === "write" ? "flex" : "hidden")}>
+          {/* Narrower, the files and outline fold above the text. */}
+          <details className="shrink-0 border-b border-line-soft 2xl:hidden">
+            <summary className="cursor-pointer px-2.5 py-1.5 text-xs text-muted-foreground">Files and outline</summary>
+            <div className="max-h-64 overflow-y-auto">{leftColumn}</div>
+          </details>
+          <div className="flex min-h-0 min-w-0 flex-1">
+            {editorPane}
+            <div className="hidden w-56 shrink-0 border-l border-line-soft xl:flex xl:min-h-0 xl:flex-col">{commentsPanel}</div>
+          </div>
+        </div>
+        <div className={cn("min-h-0 min-w-0 flex-col xl:flex", pane === "pdf" ? "flex" : "hidden")}>{pdfPane}</div>
+        <div className={cn("min-h-0 min-w-0 flex-col xl:hidden", pane === "comments" ? "flex" : "hidden")}>{commentsPanel}</div>
+      </div>
+
+      <SaveDialog
+        open={saving}
+        onOpenChange={(o) => {
+          setSaving(o);
+          if (!o) setConflicts(null);
+        }}
+        paths={myDrafts}
+        placeholder={saveMessage(myDrafts, existing)}
+        onSave={async (message) => {
+          await flush();
+          afterSave(await savePaper(projectId, paper.id, message ? { message } : {}));
+        }}
+        conflicts={conflicts?.list ?? null}
+        onChoose={async (choices) => afterSave(await savePaper(projectId, paper.id, { choices }))}
+        onEdit={async (c) => {
+          await putDraft(projectId, paper.id, { path: c.path, base: conflicts!.main, content: c.merged! });
+          setConflicts(null);
+          setSaving(false);
+          client.removeQueries({ queryKey: paperKeys.file(projectId, paper.id, c.path) });
+          setOpen(null);
+          setPath(c.path);
+          refreshPaper(client, projectId, paper.id);
+        }}
+      />
+      <NameDialog
+        open={renaming}
+        onOpenChange={setRenaming}
+        title="Rename the paper"
+        label="Title"
+        initial={paper.title}
+        maxLength={LIMITS.title}
+        submit={async (title) => {
+          await renamePaper(projectId, paper.id, title);
+          client.invalidateQueries({ queryKey: paperKeys.list(projectId) });
+        }}
+      />
+      <NameDialog
+        open={naming}
+        onOpenChange={setNaming}
+        title="New file"
+        label={paper.folder ? `Name, in ${paper.folder}/` : "Name"}
+        initial="sections/"
+        maxLength={300}
+        submit={async (name) => {
+          const clean = name.replace(/^\/+/, "");
+          const target = paper.folder ? `${paper.folder}/${clean}` : clean;
+          await goTo(target);
+        }}
+      />
+      {confirm}
+    </div>
+  );
+}
+
+function problemSummary(problems: Problem[]) {
+  const errors = problems.filter((p) => p.severity === "error").length;
+  const warnings = problems.length - errors;
+  return [errors ? `${errors} error${errors === 1 ? "" : "s"}` : "", warnings ? `${warnings} warning${warnings === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ");
+}
+
+function NameDialog({
+  open,
+  onOpenChange,
+  title,
+  label,
+  initial,
+  maxLength,
+  submit,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  title: string;
+  label: string;
+  initial: string;
+  maxLength: number;
+  submit: (value: string) => Promise<unknown>;
+}) {
+  const { busy, error, onSubmit } = useSubmit(async (data) => {
+    const value = String(data.get("paper-name") || "").trim();
+    if (!value) return;
+    await submit(value);
+    onOpenChange(false);
+  });
+  return (
+    <FormDialog open={open} onOpenChange={onOpenChange} title={title}>
+      <form onSubmit={onSubmit} className="grid gap-4">
+        <TextField id="paper-name" label={label} defaultValue={initial} maxLength={maxLength} required autoFocus />
+        <FormError message={error} />
+        <FormActions>
+          <Button type="submit" disabled={busy}>
+            {title === "New file" ? "Open" : "Save"}
+          </Button>
+        </FormActions>
+      </form>
+    </FormDialog>
+  );
+}

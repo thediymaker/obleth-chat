@@ -77,7 +77,7 @@ pub fn command(build: PaperBuild) -> &'static str {
 /// made: its exit code, Tectonic's output, the log, BibTeX's notes and the PDF.
 fn script(build: PaperBuild) -> String {
     format!(
-        r#"rm -rf src out home && mkdir -p src out home || exit 90
+        r#"rm -rf src out home && mkdir -p src out home {CACHE} || exit 90
 tar -x -C src --no-same-owner --no-same-permissions -f - || exit 91
 find src -type l -exec rm -f {{}} +
 cd src || exit 90

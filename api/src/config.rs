@@ -37,6 +37,27 @@ pub struct Config {
     pub max_files: u32,
     /// OBLETH_CHAT_KNOWLEDGE_USER_MB: one person's knowledge documents in all.
     pub knowledge_quota_mb: u32,
+    /// OBLETH_CHAT_PAPER_BUILD: what builds a paper's PDF in a person's workspace.
+    pub paper_build: PaperBuild,
+}
+/// OBLETH_CHAT_PAPER_BUILD: `tectonic` (the default), which the workspace image
+/// carries and which fetches the packages a paper uses on its first build; or
+/// `latexmk`, for a site whose own workspace image carries TeX Live. Both run without
+/// shell escape.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PaperBuild {
+    #[default]
+    Tectonic,
+    Latexmk,
+}
+impl PaperBuild {
+    pub fn from_env() -> Result<Self> {
+        Ok(env::choice(
+            "OBLETH_CHAT_PAPER_BUILD",
+            &[("tectonic", Self::Tectonic), ("latexmk", Self::Latexmk)],
+        )?
+        .unwrap_or_default())
+    }
 }
 /// OBLETH_CHAT_GATEWAY_AUTH: `sign` (the default) sends a token Chat signs with
 /// its gateway signing key; `forward` sends the access token the identity provider
@@ -171,6 +192,7 @@ impl Config {
             max_files: env::number("OBLETH_CHAT_MAX_FILES", 1..=1_000_000)?.unwrap_or(500),
             knowledge_quota_mb: env::number("OBLETH_CHAT_KNOWLEDGE_USER_MB", 1..=10_000_000)?
                 .unwrap_or(2048),
+            paper_build: PaperBuild::from_env()?,
         })
     }
 }

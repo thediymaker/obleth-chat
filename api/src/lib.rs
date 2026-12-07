@@ -1144,6 +1144,9 @@ async fn run_generation(
     };
     let routine_tools =
         routine.is_some() && resolved.capabilities.supports_function_calling != Some(false);
+    // A board pickup's run asks the person only through the card (board_update), so
+    // its question lands on the board where they answer it.
+    let ask_tool = asks && !routine.as_ref().is_some_and(|r| r.card.is_some());
     // A chat in a project can read the person's log of their work there.
     let log_tool = asks && project.is_some() && project_log::on_for(&s, user.id).await;
     // A chat with the browser on gets the browser tools and its owner's search engine.
@@ -1326,7 +1329,7 @@ async fn run_generation(
     let offers = asks && routine.is_none();
     let offers_workspace =
         offers && workspace.is_none() && s.sandboxes.as_ref().is_some_and(|sb| sb.allowed(&user));
-    if asks {
+    if ask_tool {
         preamble.push(questions::ASK_PROMPT.into());
     }
     if offers_workspace {
@@ -1449,7 +1452,7 @@ async fn run_generation(
     if let Some(run) = routine.as_ref().filter(|_| routine_tools) {
         tools.extend(run.definitions());
     }
-    if asks {
+    if ask_tool {
         tools.push(questions::definition());
     }
     if offers_workspace {
@@ -2293,7 +2296,7 @@ async fn run_generation(
                 }
                 if call.name == questions::TOOL {
                     let output = match questions::parse(&call.arguments) {
-                        Ok(list) if !asked && asks => {
+                        Ok(list) if !asked && ask_tool => {
                             asked = true;
                             let entry = questions::entry(&call.id, list);
                             record(&mut activity, &entry, true);
@@ -2309,7 +2312,9 @@ async fn run_generation(
                 }
                 if routines::tools::is_tool(&call.name) {
                     let Some(run) = routine.as_ref().filter(|r| {
-                        routine_tools && (call.name != routines::tools::QUIET_TOOL || r.quiet)
+                        routine_tools
+                            && r.card.is_none()
+                            && (call.name != routines::tools::QUIET_TOOL || r.quiet)
                     }) else {
                         tool_result(&mut payload, &call.id, no_such_tool(&call.name));
                         continue;

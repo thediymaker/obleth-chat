@@ -11,9 +11,14 @@
 //! report (decided by the nothing_to_report call, never by the reply's text), needs
 //! the person, failed, stopped at the time limit, or skipped when Chat cannot reach
 //! the models for them until they sign in again.
+//!
+//! A board pickup's slot does not start a run itself: it puts the top cards of Up
+//! next in the queue, and the tick then starts queued cards, one run at a time for
+//! each board (pickup.rs).
 
+use super::pickup;
 use super::schedule;
-use super::tools::{one_line, Run};
+use super::tools::{one_line, Run, RunCard};
 use super::{settings, Routine, FAILURES_TO_PAUSE, KEEP_RUNS};
 use crate::auth::grants::SIGN_IN_AGAIN;
 use crate::background::identity_of;
@@ -86,7 +91,7 @@ pub struct Ending {
 }
 
 impl Ending {
-    fn new(outcome: Outcome, summary: impl Into<String>) -> Self {
+    pub(super) fn new(outcome: Outcome, summary: impl Into<String>) -> Self {
         Self {
             outcome,
             summary: one_line(&summary.into(), 300),
@@ -216,7 +221,7 @@ impl Running {
     }
 
     /// A place for a run already claimed.
-    fn take(&self) -> Place {
+    pub(super) fn take(&self) -> Place {
         self.0.fetch_add(1, Ordering::SeqCst);
         Place(self.0.clone())
     }
@@ -261,7 +266,12 @@ pub async fn tick(s: &AppState) -> Result<Vec<Uuid>, sqlx::Error> {
     if room == 0 || s.shutdown.is_cancelled() {
         return Ok(vec![]);
     }
-    let runs = claim(pool, room as i64).await?;
+    let mut runs = claim(pool, room as i64).await?;
+    // Then the cards waiting for a board's pickup, in the room that is left.
+    let left = room.saturating_sub(runs.len());
+    if left > 0 {
+        runs.extend(pickup::claim_cards(pool, left as i64, settings.idle_days, None).await?);
+    }
     for run in &runs {
         start(s, gateway.clone(), *run, s.routines.take());
     }
@@ -302,11 +312,14 @@ async fn orphans(pool: &PgPool) -> Result<Vec<Uuid>, sqlx::Error> {
 
 /// Claims up to `limit` due routines: each moves to its next slot after now and gets
 /// a run, unless one of its runs is still going (Run now), when the slot is passed
-/// over. Rows another replica holds are skipped. Returns the new runs.
+/// over. A board's pickup gets no run here: its slot queues cards of Up next, which
+/// `pickup::claim_cards` starts. Rows another replica holds are skipped. Returns the
+/// new runs.
 pub async fn claim(pool: &PgPool, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let rows = sqlx::query(
         "SELECT r.id, r.owner_id, r.schedule, r.at_time, r.weekday, r.every_hours, r.time_zone, r.minutes,
+                r.kind, r.project_id, r.cards_per_slot,
                 EXISTS (SELECT 1 FROM routine_runs x WHERE x.routine_id = r.id AND x.status = 'running') AS going
          FROM routines r JOIN users u ON u.id = r.owner_id AND u.enabled
          WHERE r.status = 'on' AND r.next_run_at <= NOW() AND r.ends_at > NOW()
@@ -330,6 +343,17 @@ pub async fn claim(pool: &PgPool, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> 
             .bind(next)
             .execute(&mut *tx)
             .await?;
+        if row.get::<String, _>("kind") == "board" {
+            pickup::queue_slot(
+                &mut tx,
+                id,
+                row.get("owner_id"),
+                row.get("project_id"),
+                row.get("cards_per_slot"),
+            )
+            .await?;
+            continue;
+        }
         if row.get::<bool, _>("going") {
             tracing::info!(routine = %id, "a routine's slot came while its run was still going");
             continue;
@@ -370,26 +394,27 @@ pub fn start(s: &AppState, gateway: Gateway, run: Uuid, place: Place) {
 // One run.
 
 /// A run as it starts: its routine's settings at that moment.
-struct Starting {
-    run: Run,
-    owner: Uuid,
-    prompt: String,
-    model: String,
-    project: Option<Uuid>,
-    collections: Vec<Uuid>,
-    connections_off: Vec<Uuid>,
-    workspace: bool,
-    browser: bool,
+pub(super) struct Starting {
+    pub(super) run: Run,
+    pub(super) owner: Uuid,
+    pub(super) prompt: String,
+    pub(super) model: String,
+    pub(super) project: Option<Uuid>,
+    pub(super) collections: Vec<Uuid>,
+    pub(super) connections_off: Vec<Uuid>,
+    pub(super) workspace: bool,
+    pub(super) browser: bool,
 }
 
 async fn load(pool: &PgPool, run: Uuid) -> Result<Option<Starting>, sqlx::Error> {
     let Some(row) = sqlx::query(
         "SELECT x.id AS run, r.id, r.owner_id, r.name, r.prompt, r.model, r.project_id,
                 r.collection_ids, r.connections_off, r.workspace, r.browser, r.quiet, r.time_zone,
-                r.notes,
+                r.notes, x.by_hand, x.card_id, k.title AS card_title,
                 l.status AS last_status,
                 to_char(l.started_at AT TIME ZONE r.time_zone, 'FMDay FMDD FMMonth YYYY \"at\" HH24:MI') AS last_local
          FROM routine_runs x JOIN routines r ON r.id = x.routine_id
+         LEFT JOIN project_cards k ON k.id = x.card_id
          LEFT JOIN LATERAL (SELECT started_at, status FROM routine_runs p
                             WHERE p.routine_id = r.id AND p.id <> x.id AND p.status <> 'running'
                             ORDER BY p.started_at DESC LIMIT 1) l ON TRUE
@@ -414,6 +439,15 @@ async fn load(pool: &PgPool, run: Uuid) -> Result<Option<Starting>, sqlx::Error>
             last,
             quiet: row.get("quiet"),
             zone: row.get("time_zone"),
+            card: row
+                .get::<Option<Uuid>, _>("card_id")
+                .zip(row.get::<Option<String>, _>("card_title"))
+                .map(|(id, title)| RunCard {
+                    id,
+                    title,
+                    handed: row.get("by_hand"),
+                    instructions: row.get("prompt"),
+                }),
         },
         owner: row.get("owner_id"),
         prompt: row.get("prompt"),
@@ -427,9 +461,9 @@ async fn load(pool: &PgPool, run: Uuid) -> Result<Option<Starting>, sqlx::Error>
 }
 
 /// Why a run did not start, and whether to pause its routine for it.
-struct NotStarted {
-    ending: Ending,
-    pause: Option<&'static str>,
+pub(super) struct NotStarted {
+    pub(super) ending: Ending,
+    pub(super) pause: Option<&'static str>,
 }
 
 impl From<Ending> for NotStarted {
@@ -454,12 +488,22 @@ pub async fn execute(s: &AppState, gateway: Gateway, run: Uuid) -> Result<(), sq
     let Some(starting) = load(pool, run).await? else {
         return Ok(());
     };
-    match begin(s, gateway, &starting).await {
+    let begun = if starting.run.card.is_some() {
+        pickup::begin(s, gateway, &starting).await
+    } else {
+        begin(s, gateway, &starting).await
+    };
+    match begun {
         Ok((chat, generation)) => {
             let timed_out = watch(s, starting.owner, chat, generation, run).await;
             settle(s, run, timed_out).await
         }
-        Err(not) => end(s, run, &not.ending, not.pause).await,
+        Err(not) => {
+            if starting.run.card.is_some() {
+                pickup::not_started(pool, run, &not.ending).await;
+            }
+            end(s, run, &not.ending, not.pause).await
+        }
     }
 }
 
@@ -568,7 +612,7 @@ async fn begin(s: &AppState, gateway: Gateway, st: &Starting) -> Result<(Uuid, U
 
 /// A turn that could not start: skipped when the person must sign in again or Chat
 /// is full, failed otherwise.
-fn not_started(error: &ApiError) -> Ending {
+pub(super) fn not_started(error: &ApiError) -> Ending {
     if error.code() == Some(code::SIGN_IN_AGAIN) {
         return Ending {
             counts: false,
@@ -587,7 +631,7 @@ fn not_started(error: &ApiError) -> Ending {
 /// Gives the run's chat what the routine chose, as a new chat gets from the
 /// composer's choices: its project, collections, browser, the connections it does
 /// not use, and a workspace, which starts with the project's code.
-async fn prepare(
+pub(super) async fn prepare(
     s: &AppState,
     user: &crate::auth::Identity,
     chat: Uuid,
@@ -674,7 +718,7 @@ async fn watch(s: &AppState, owner: Uuid, chat: Uuid, generation: Uuid, run: Uui
 pub async fn settle(s: &AppState, run: Uuid, timed_out: bool) -> Result<(), sqlx::Error> {
     let pool = &s.store.pool;
     let Some(row) = sqlx::query(
-        "SELECT x.owner_id, x.conversation_id, x.quiet_reason, x.waiting, r.minutes
+        "SELECT x.owner_id, x.conversation_id, x.quiet_reason, x.waiting, x.card_id, r.minutes
          FROM routine_runs x JOIN routines r ON r.id = x.routine_id WHERE x.id = $1 AND x.status = 'running'",
     )
     .bind(run)
@@ -726,6 +770,27 @@ pub async fn settle(s: &AppState, run: Uuid, timed_out: bool) -> Result<(), sqlx
             })
         }
         None => Ending::new(Outcome::Failed, "The run's chat is gone"),
+    };
+    // A pickup run's card is left in a column that says how the run went.
+    let ending = match row.get::<Option<Uuid>, _>("card_id") {
+        Some(card) => {
+            pickup::settle_card(
+                pool,
+                run,
+                card,
+                ending,
+                pickup::Turn {
+                    waiting: waiting
+                        .as_ref()
+                        .map(|w| w["label"].as_str().unwrap_or("a tool").to_owned()),
+                    timed_out,
+                    minutes: row.get("minutes"),
+                    started: chat.is_some(),
+                },
+            )
+            .await
+        }
+        None => ending,
     };
     end(s, run, &ending, None).await
 }
@@ -810,14 +875,18 @@ pub async fn finish(
 }
 
 /// "Run now": a run of the person's routine, started here at once if this replica
-/// has room. Returns the run.
-pub async fn run_now(s: &AppState, owner: Uuid, routine: Uuid) -> Result<Uuid, ApiError> {
+/// has room. Returns the run; for a board's pickup, the run of the first card it
+/// took, if one could start at once.
+pub async fn run_now(s: &AppState, owner: Uuid, routine: Uuid) -> Result<Option<Uuid>, ApiError> {
     let gateway = s
         .gateway
         .clone()
         .ok_or_else(crate::gateway::not_configured)?;
     let pool = &s.store.pool;
     let settings = settings(pool).await?;
+    if super::one(pool, owner, routine).await?.kind == "board" {
+        return pickup::pick_up_now(s, owner, routine).await;
+    }
     let Some(place) = s.routines.try_take(settings.at_once as usize) else {
         return Err(ApiError::too_many(
             "Chat is running as many routines as it may at once. Try again in a minute.",
@@ -859,7 +928,7 @@ pub async fn run_now(s: &AppState, owner: Uuid, routine: Uuid) -> Result<Uuid, A
         .await?;
     tx.commit().await?;
     start(s, gateway, run, place);
-    Ok(run)
+    Ok(Some(run))
 }
 
 /// What the run's step that waits for the person shows on the routine's page.

@@ -2,7 +2,8 @@
 
 // The dialog that makes or changes a routine: what to do, when, what each run's chat
 // starts with (as a new chat's choices), when it ends, and whether it only speaks up
-// when there is something to report.
+// when there is something to report. Its parts (the schedule, the model, what each run
+// can use, the time limit and end date) are shared with a board's pickup dialog.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
@@ -14,7 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import { useCapabilities, useModels, usePreferences, useProjects } from "@/lib/queries";
-import { browserZone, dayFromToday, HOURS, refreshRoutines, routinePath, scheduleWords, WEEKDAYS, type Routine, type RoutineBody, type RoutineDetail, type RoutineLimits, type ScheduleKind } from "./api";
+import { browserZone, dayFromToday, HOURS, refreshRoutines, routinePath, scheduleWords, WEEKDAYS, type Routine, type RoutineBody, type RoutineDetail, type RoutineLimits, type Schedule, type ScheduleKind } from "./api";
 
 const KIND_OPTIONS: [ScheduleKind, string][] = [
   ["daily", "Every day"],
@@ -32,9 +33,19 @@ function useConnections(on: boolean) {
   });
 }
 
+/** The schedule the form says. */
+export function scheduleOf(form: FormData): Schedule {
+  const kind = String(form.get("routine-kind") || "daily") as ScheduleKind;
+  return {
+    kind,
+    time: String(form.get("routine-time") || "08:00"),
+    weekday: kind === "weekly" ? Number(form.get("routine-weekday") || 1) : null,
+    everyHours: kind === "hours" ? Number(form.get("routine-every") || 4) : null,
+  };
+}
+
 /** What the form says, as the body the server takes. */
 export function routineBody(form: FormData, off: string[], collectionIds: string[], zone: string): RoutineBody {
-  const kind = String(form.get("routine-kind") || "daily") as ScheduleKind;
   const projectId = String(form.get("routine-project") || "");
   return {
     name: String(form.get("routine-name") || "").trim(),
@@ -45,12 +56,7 @@ export function routineBody(form: FormData, off: string[], collectionIds: string
     connectionsOff: off,
     workspace: form.get("routine-workspace") === "on",
     browser: form.get("routine-browser") === "on",
-    schedule: {
-      kind,
-      time: String(form.get("routine-time") || "08:00"),
-      weekday: kind === "weekly" ? Number(form.get("routine-weekday") || 1) : null,
-      everyHours: kind === "hours" ? Number(form.get("routine-every") || 4) : null,
-    },
+    schedule: scheduleOf(form),
     timeZone: zone,
     quiet: form.get("routine-quiet") === "on",
     minutes: Number(form.get("routine-minutes") || 10),
@@ -58,26 +64,115 @@ export function routineBody(form: FormData, off: string[], collectionIds: string
   };
 }
 
-export function RoutineDialog({ open, onOpenChange, routine, limits, onSaved }: { open: boolean; onOpenChange: (open: boolean) => void; routine?: Routine | null; limits: RoutineLimits; onSaved?: (id: string) => void }) {
-  const client = useQueryClient();
-  const features = useCapabilities().data?.features ?? {};
-  const models = (useModels().data ?? []).filter((m) => m.id);
-  const preferences = (usePreferences().data as { preferences?: { defaultModel?: string } } | undefined)?.preferences;
-  const projects = useProjects().data?.projects ?? [];
-  const collections = useCollections(!!features.knowledge).data?.collections ?? [];
-  const connections = useConnections(!!features.connections && open).data ?? [];
-  const [kind, setKind] = useState<ScheduleKind>(routine?.schedule.kind ?? "weekdays");
-  const [time, setTime] = useState(routine?.schedule.time ?? "08:00");
-  const [weekday, setWeekday] = useState(String(routine?.schedule.weekday ?? 1));
-  const [every, setEvery] = useState(String(routine?.schedule.everyHours ?? Math.max(limits.minHours, 4)));
-  const [off, setOff] = useState<string[]>(routine?.connectionsOff ?? []);
-  const [picked, setPicked] = useState<string[]>(routine?.collectionIds ?? []);
+/** When it runs: how often, at what time, and the day or the gap. */
+export function ScheduleFields({ schedule, limits }: { schedule?: Schedule; limits: RoutineLimits }) {
+  const [kind, setKind] = useState<ScheduleKind>(schedule?.kind ?? "weekdays");
+  const [time, setTime] = useState(schedule?.time ?? "08:00");
+  const [weekday, setWeekday] = useState(String(schedule?.weekday ?? 1));
+  const [every, setEvery] = useState(String(schedule?.everyHours ?? Math.max(limits.minHours, 4)));
   // A routine keeps the zone it was made in until it is saved from another one.
   const zone = browserZone();
   const hours = HOURS.filter((h) => h >= limits.minHours);
-  const model = routine?.model ?? (models.some((m) => m.id === preferences?.defaultModel) ? preferences!.defaultModel! : (models[0]?.id ?? "auto"));
+  const preview = scheduleWords({ kind, time, weekday: Number(weekday), everyHours: Number(every) });
+  return (
+    <Columns>
+      <SelectField id="routine-kind" label="When" options={KIND_OPTIONS} value={kind} onChange={(e) => setKind(e.target.value as ScheduleKind)} />
+      <Field id="routine-time" label={kind === "hours" ? "Starting at" : "At"} help={`${preview}, in ${zone}.`}>
+        <Input id="routine-time" name="routine-time" type="time" required value={time} onChange={(e) => setTime(e.target.value)} />
+      </Field>
+      {kind === "weekly" && <SelectField id="routine-weekday" label="Day" options={WEEKDAYS.map((d, i) => [String(i + 1), d] as const)} value={weekday} onChange={(e) => setWeekday(e.target.value)} />}
+      {kind === "hours" && (
+        <SelectField
+          id="routine-every"
+          label="Every"
+          options={hours.map((h) => [String(h), h === 1 ? "1 hour" : `${h} hours`] as const)}
+          value={hours.includes(Number(every) as (typeof HOURS)[number]) ? every : String(hours[0] ?? 12)}
+          onChange={(e) => setEvery(e.target.value)}
+        />
+      )}
+    </Columns>
+  );
+}
+
+/** The model each run uses: the routine's, else the person's default. */
+export function ModelField({ value }: { value?: string }) {
+  const models = (useModels().data ?? []).filter((m) => m.id);
+  const preferences = (usePreferences().data as { preferences?: { defaultModel?: string } } | undefined)?.preferences;
+  const model = value ?? (models.some((m) => m.id === preferences?.defaultModel) ? preferences!.defaultModel! : (models[0]?.id ?? "auto"));
+  // Picked again once the models and the person's default have loaded.
+  return <SelectField key={model} id="routine-model" label="Model" options={models.map((m) => [m.id, m.name || m.id] as const)} defaultValue={model} />;
+}
+
+/** Which connections are off and which collections are on, as the form keeps them. */
+export function useUses(routine?: Pick<Routine, "connectionsOff" | "collectionIds"> | null) {
+  const [off, setOff] = useState<string[]>(routine?.connectionsOff ?? []);
+  const [picked, setPicked] = useState<string[]>(routine?.collectionIds ?? []);
+  return { off, setOff, picked, setPicked };
+}
+
+/** What each run can use: connections, a workspace, the browser and knowledge collections. */
+export function UsesFields({ open, routine, uses }: { open: boolean; routine?: Pick<Routine, "workspace" | "browser"> | null; uses: ReturnType<typeof useUses> }) {
+  const features = useCapabilities().data?.features ?? {};
+  const collections = useCollections(!!features.knowledge).data?.collections ?? [];
+  const connections = useConnections(!!features.connections && open).data ?? [];
+  const { off, setOff, picked, setPicked } = uses;
+  if (!(connections.length > 0 || features.workspaces || features.browser || (features.knowledge && collections.length > 0))) return null;
+  return (
+    <fieldset className="grid gap-2.5 rounded-md border p-3">
+      <legend className="px-1 text-md font-medium">What each run can use</legend>
+      {connections.map((c) => (
+        <CheckField
+          key={c.id}
+          id={`routine-connection-${c.id}`}
+          label={c.name}
+          description={KINDS[c.kind as keyof typeof KINDS]?.label}
+          checked={!off.includes(c.id)}
+          onCheckedChange={(on) => setOff((old) => (on ? old.filter((x) => x !== c.id) : [...old, c.id]))}
+        />
+      ))}
+      {features.workspaces && <CheckField id="routine-workspace" label="Workspace" description="A workspace of its own, started for each run." defaultChecked={routine?.workspace ?? false} />}
+      {features.browser && <CheckField id="routine-browser" label="Browser" description="For pages that need a real browser." defaultChecked={routine?.browser ?? false} />}
+      {features.knowledge &&
+        collections.map((c) => (
+          <CheckField
+            key={c.id}
+            id={`routine-collection-${c.id}`}
+            label={c.name}
+            description="Knowledge collection"
+            checked={picked.includes(c.id)}
+            onCheckedChange={(on) => setPicked((old) => (on ? [...old, c.id] : old.filter((x) => x !== c.id)))}
+          />
+        ))}
+    </fieldset>
+  );
+}
+
+/** Each run's time limit and the last day it runs. */
+export function LimitFields({ routine, limits }: { routine?: Pick<Routine, "minutes" | "endsOn"> | null; limits: RoutineLimits }) {
+  return (
+    <Columns>
+      <TextField id="routine-minutes" label="Time limit" type="number" min={1} max={limits.maxMinutes} required defaultValue={routine?.minutes ?? limits.defaultMinutes} help={`Minutes, up to ${limits.maxMinutes}. A run still going then is stopped.`} />
+      <TextField
+        id="routine-ends"
+        label="Ends on"
+        type="date"
+        required
+        min={dayFromToday(0)}
+        max={dayFromToday(limits.maxDays)}
+        defaultValue={routine?.endsOn ?? dayFromToday(limits.defaultDays)}
+        help={`Up to ${limits.maxDays} days away. You can renew it near the end.`}
+      />
+    </Columns>
+  );
+}
+
+export function RoutineDialog({ open, onOpenChange, routine, limits, onSaved }: { open: boolean; onOpenChange: (open: boolean) => void; routine?: Routine | null; limits: RoutineLimits; onSaved?: (id: string) => void }) {
+  const client = useQueryClient();
+  const projects = useProjects().data?.projects ?? [];
+  const uses = useUses(routine);
+  const zone = browserZone();
   const { busy, error, onSubmit } = useSubmit(async (form) => {
-    const body = routineBody(form, off, picked, zone);
+    const body = routineBody(form, uses.off, uses.picked, zone);
     const saved = routine
       ? await api.request<RoutineDetail>(routinePath(routine.id), { method: "PUT", body })
       : await api.request<RoutineDetail>("/api/routines", { method: "POST", body });
@@ -87,7 +182,6 @@ export function RoutineDialog({ open, onOpenChange, routine, limits, onSaved }: 
     onOpenChange(false);
     onSaved?.(saved.routine.id);
   });
-  const preview = scheduleWords({ kind, time, weekday: Number(weekday), everyHours: Number(every) });
   return (
     <FormDialog open={open} onOpenChange={onOpenChange} wide title={routine ? "Edit routine" : "New routine"} description="Chat runs it for you on its schedule, in a new chat each time, as you.">
       <form onSubmit={onSubmit} className="grid gap-4">
@@ -102,69 +196,14 @@ export function RoutineDialog({ open, onOpenChange, routine, limits, onSaved }: 
           placeholder="Check my Slurm queue and tell me if a job failed since yesterday, with its error."
           help="Written as you would write a message. Nobody is there to answer questions while it runs."
         />
-        <Columns>
-          <SelectField id="routine-kind" label="When" options={KIND_OPTIONS} value={kind} onChange={(e) => setKind(e.target.value as ScheduleKind)} />
-          <Field id="routine-time" label={kind === "hours" ? "Starting at" : "At"} help={`${preview}, in ${zone}.`}>
-            <Input id="routine-time" name="routine-time" type="time" required value={time} onChange={(e) => setTime(e.target.value)} />
-          </Field>
-          {kind === "weekly" && <SelectField id="routine-weekday" label="Day" options={WEEKDAYS.map((d, i) => [String(i + 1), d] as const)} value={weekday} onChange={(e) => setWeekday(e.target.value)} />}
-          {kind === "hours" && (
-            <SelectField
-              id="routine-every"
-              label="Every"
-              options={hours.map((h) => [String(h), h === 1 ? "1 hour" : `${h} hours`] as const)}
-              value={hours.includes(Number(every) as (typeof HOURS)[number]) ? every : String(hours[0] ?? 12)}
-              onChange={(e) => setEvery(e.target.value)}
-            />
-          )}
-        </Columns>
+        <ScheduleFields schedule={routine?.schedule} limits={limits} />
         <CheckField id="routine-quiet" label="Only tell me when there is something to report" defaultChecked={routine?.quiet ?? false} description="A run with nothing new is kept in the routine's history, but it does not show in your chats or in the count." />
         <Columns>
-          {/* Picked again once the models and the person's default have loaded. */}
-          <SelectField key={model} id="routine-model" label="Model" options={models.map((m) => [m.id, m.name || m.id] as const)} defaultValue={model} />
+          <ModelField value={routine?.model} />
           <SelectField id="routine-project" label="Project" options={[["", "No project"] as const, ...projects.map((p) => [p.id, p.name] as const)]} defaultValue={routine?.projectId ?? ""} help="Each run's chat goes in it, with what a project chat gets." />
         </Columns>
-        {(connections.length > 0 || features.workspaces || features.browser || (features.knowledge && collections.length > 0)) && (
-          <fieldset className="grid gap-2.5 rounded-md border p-3">
-            <legend className="px-1 text-md font-medium">What each run can use</legend>
-            {connections.map((c) => (
-              <CheckField
-                key={c.id}
-                id={`routine-connection-${c.id}`}
-                label={c.name}
-                description={KINDS[c.kind as keyof typeof KINDS]?.label}
-                checked={!off.includes(c.id)}
-                onCheckedChange={(on) => setOff((old) => (on ? old.filter((x) => x !== c.id) : [...old, c.id]))}
-              />
-            ))}
-            {features.workspaces && <CheckField id="routine-workspace" label="Workspace" description="A workspace of its own, started for each run." defaultChecked={routine?.workspace ?? false} />}
-            {features.browser && <CheckField id="routine-browser" label="Browser" description="For pages that need a real browser." defaultChecked={routine?.browser ?? false} />}
-            {features.knowledge &&
-              collections.map((c) => (
-                <CheckField
-                  key={c.id}
-                  id={`routine-collection-${c.id}`}
-                  label={c.name}
-                  description="Knowledge collection"
-                  checked={picked.includes(c.id)}
-                  onCheckedChange={(on) => setPicked((old) => (on ? [...old, c.id] : old.filter((x) => x !== c.id)))}
-                />
-              ))}
-          </fieldset>
-        )}
-        <Columns>
-          <TextField id="routine-minutes" label="Time limit" type="number" min={1} max={limits.maxMinutes} required defaultValue={routine?.minutes ?? limits.defaultMinutes} help={`Minutes, up to ${limits.maxMinutes}. A run still going then is stopped.`} />
-          <TextField
-            id="routine-ends"
-            label="Ends on"
-            type="date"
-            required
-            min={dayFromToday(0)}
-            max={dayFromToday(limits.maxDays)}
-            defaultValue={routine?.endsOn ?? dayFromToday(limits.defaultDays)}
-            help={`Up to ${limits.maxDays} days away. You can renew it near the end.`}
-          />
-        </Columns>
+        <UsesFields open={open} routine={routine} uses={uses} />
+        <LimitFields routine={routine} limits={limits} />
         <FormError message={error} />
         <FormActions>
           <Button type="submit" disabled={busy}>

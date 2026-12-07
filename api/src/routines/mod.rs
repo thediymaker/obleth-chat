@@ -19,7 +19,12 @@
 //! turned-off account's never run. An administrator turns routines on (off as
 //! installed) and sets the numbers. run.rs runs them; tools.rs is what a run adds
 //! to its turn; schedule.rs says when they run.
+//!
+//! A routine of kind `board` is a board's pickup (pickup.rs): its runs work the cards
+//! of one project's board, one at a time, that the person hands over or that its
+//! scheduled slots take from Up next. It has every limit above.
 
+pub mod pickup;
 pub mod run;
 pub mod schedule;
 pub mod tools;
@@ -117,6 +122,7 @@ pub async fn touch(pool: &PgPool, user: Uuid) {
 const COLUMNS: &str = "r.id, r.name, r.prompt, r.model, r.project_id, r.collection_ids, r.connections_off,
     r.workspace, r.browser, r.schedule, r.at_time, r.weekday, r.every_hours, r.time_zone, r.quiet, r.minutes,
     r.notes, r.notes_at, r.status, r.paused_reason, r.ends_at, r.next_run_at, r.last_run_at, r.failures, r.created_at,
+    r.kind, r.cards_per_slot,
     (r.ends_at AT TIME ZONE r.time_zone - INTERVAL '1 microsecond')::date AS ends_on";
 
 #[derive(Clone, Debug)]
@@ -145,6 +151,9 @@ pub struct Routine {
     pub last_run_at: Option<DateTime<Utc>>,
     pub failures: i32,
     pub created_at: DateTime<Utc>,
+    /// prompt, or board for a board's pickup.
+    pub kind: String,
+    pub cards_per_slot: i32,
 }
 
 impl Routine {
@@ -182,6 +191,8 @@ impl Routine {
             last_run_at: row.get("last_run_at"),
             failures: row.get("failures"),
             created_at: row.get("created_at"),
+            kind: row.get("kind"),
+            cards_per_slot: row.get("cards_per_slot"),
         }
     }
 
@@ -219,6 +230,8 @@ impl Routine {
             "lastRunAt": self.last_run_at,
             "failures": self.failures,
             "createdAt": self.created_at,
+            "kind": self.kind,
+            "cardsPerSlot": self.cards_per_slot,
         })
     }
 }
@@ -329,12 +342,25 @@ pub struct Checked {
     pub quiet: bool,
     pub minutes: i32,
     pub ends_at: DateTime<Utc>,
+    /// A board's pickup, and how many cards of Up next each slot takes.
+    pub board: bool,
+    pub cards_per_slot: i32,
 }
 
 /// The parts of a routine checked without the database.
 pub fn check_text(
     input: &RoutineInput,
     settings: &Settings,
+) -> Result<(String, String, Schedule, i32), ApiError> {
+    check_text_for(input, settings, false)
+}
+
+/// As `check_text`, for a board's pickup when `board`: its prompt, the standing
+/// instructions for the board's cards, may be empty.
+pub fn check_text_for(
+    input: &RoutineInput,
+    settings: &Settings,
+    board: bool,
 ) -> Result<(String, String, Schedule, i32), ApiError> {
     let name = tools::one_line(&input.name, usize::MAX);
     if name.is_empty() || name.chars().count() > NAME_CHARS {
@@ -343,7 +369,12 @@ pub fn check_text(
         ));
     }
     let prompt = input.prompt.trim().to_owned();
-    if prompt.is_empty() || prompt.chars().count() > PROMPT_CHARS {
+    if board && prompt.chars().count() > PROMPT_CHARS {
+        return Err(ApiError::bad(
+            "Standing instructions are up to 8,000 characters",
+        ));
+    }
+    if !board && (prompt.is_empty() || prompt.chars().count() > PROMPT_CHARS) {
         return Err(ApiError::bad("Say what to do in 1 to 8,000 characters"));
     }
     let kind = Kind::parse(&input.schedule.kind)
@@ -377,8 +408,19 @@ pub async fn check(
     input: &RoutineInput,
     settings: &Settings,
 ) -> Result<Checked, ApiError> {
+    check_for(s, user, input, settings, false).await
+}
+
+/// As `check`, for a board's pickup when `board`.
+pub async fn check_for(
+    s: &AppState,
+    user: &Identity,
+    input: &RoutineInput,
+    settings: &Settings,
+    board: bool,
+) -> Result<Checked, ApiError> {
     let pool = &s.store.pool;
-    let (name, prompt, schedule, minutes) = check_text(input, settings)?;
+    let (name, prompt, schedule, minutes) = check_text_for(input, settings, board)?;
     let zone = input.time_zone.trim().to_owned();
     if !crate::project_log::known_zone(pool, &zone).await? {
         return Err(ApiError::bad("That is not a time zone this server knows"));
@@ -464,8 +506,10 @@ pub async fn check(
         ends_at: end_of(pool, ends_on, &zone).await?,
         schedule,
         zone,
-        quiet: input.quiet,
+        quiet: input.quiet && !board,
         minutes,
+        board,
+        cards_per_slot: 1,
     })
 }
 
@@ -514,8 +558,9 @@ pub async fn create(
     let next = schedule::next_run(&mut *tx, &c.schedule, &c.zone, id, Utc::now()).await?;
     sqlx::query(
         "INSERT INTO routines (id, owner_id, name, prompt, model, project_id, collection_ids, connections_off,
-           workspace, browser, schedule, at_time, weekday, every_hours, time_zone, quiet, minutes, ends_at, next_run_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+           workspace, browser, schedule, at_time, weekday, every_hours, time_zone, quiet, minutes, ends_at, next_run_at,
+           kind, cards_per_slot)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
     )
     .bind(id)
     .bind(owner)
@@ -536,8 +581,16 @@ pub async fn create(
     .bind(c.minutes)
     .bind(c.ends_at)
     .bind(next)
+    .bind(if c.board { "board" } else { "prompt" })
+    .bind(c.cards_per_slot)
     .execute(&mut *tx)
-    .await?;
+    .await
+    .map_err(|e| match &e {
+        sqlx::Error::Database(d) if d.constraint() == Some("routines_owner_id_board_idx") => {
+            ApiError::conflict("You already pick up this board's cards")
+        }
+        _ => e.into(),
+    })?;
     tx.commit().await?;
     Ok(id)
 }
@@ -550,7 +603,7 @@ pub async fn update(pool: &PgPool, owner: Uuid, id: Uuid, c: &Checked) -> Result
     let done = sqlx::query(
         "UPDATE routines SET name = $3, prompt = $4, model = $5, project_id = $6, collection_ids = $7,
            connections_off = $8, workspace = $9, browser = $10, schedule = $11, at_time = $12, weekday = $13,
-           every_hours = $14, time_zone = $15, quiet = $16, minutes = $17, ends_at = $18,
+           every_hours = $14, time_zone = $15, quiet = $16, minutes = $17, ends_at = $18, cards_per_slot = $20,
            status = CASE WHEN status = 'ended' AND $18 > NOW() THEN 'on' ELSE status END,
            next_run_at = CASE WHEN status = 'paused' THEN next_run_at WHEN $18 > NOW() THEN $19 END,
            updated_at = NOW()
@@ -575,6 +628,7 @@ pub async fn update(pool: &PgPool, owner: Uuid, id: Uuid, c: &Checked) -> Result
     .bind(c.minutes)
     .bind(c.ends_at)
     .bind(next)
+    .bind(c.cards_per_slot)
     .execute(&mut *tx)
     .await?;
     if done.rows_affected() == 0 {
@@ -674,11 +728,12 @@ pub fn router(state: AppState) -> Router {
             post(add_grant).delete(remove_grant),
         )
         .route("/api/admin/routines", get(admin_read).put(admin_save))
-        .with_state(state)
+        .with_state(state.clone())
+        .merge(pickup::router(state))
 }
 
 /// The person, when routines run on this server.
-async fn person(
+pub(super) async fn person(
     s: &AppState,
     headers: &HeaderMap,
     mutation: bool,
@@ -692,7 +747,7 @@ async fn person(
 }
 
 /// What the page needs to offer: the limits that apply to the person.
-fn limits(settings: &Settings) -> Value {
+pub(super) fn limits(settings: &Settings) -> Value {
     json!({
         "minHours": settings.min_hours,
         "maxDays": settings.max_days,
@@ -727,7 +782,7 @@ async fn make(
 }
 
 /// The routine with its project, grants and newest runs.
-async fn reply(s: &AppState, owner: Uuid, id: Uuid) -> Result<Json<Value>, ApiError> {
+pub(super) async fn reply(s: &AppState, owner: Uuid, id: Uuid) -> Result<Json<Value>, ApiError> {
     let pool = &s.store.pool;
     let routine = list_for(pool, owner)
         .await?
@@ -770,8 +825,9 @@ async fn run_page(
     let page = page.page(RUNS_SHOWN);
     let rows = sqlx::query(
         "SELECT x.id, x.status, x.summary, x.quiet_reason, x.waiting, x.by_hand, x.started_at, x.ended_at,
-                x.seen_at IS NOT NULL AS seen, c.id AS chat
+                x.seen_at IS NOT NULL AS seen, c.id AS chat, k.id AS card, k.title AS card_title
          FROM routine_runs x LEFT JOIN conversations c ON c.id = x.conversation_id AND c.owner_id = x.owner_id
+         LEFT JOIN project_cards k ON k.id = x.card_id
          WHERE x.routine_id = $1 AND x.owner_id = $2 ORDER BY x.started_at DESC LIMIT $3 OFFSET $4",
     )
     .bind(id)
@@ -788,7 +844,8 @@ async fn run_page(
                     "summary": r.get::<String, _>("summary"), "waiting": r.get::<Option<Value>, _>("waiting"),
                     "byHand": r.get::<bool, _>("by_hand"), "startedAt": r.get::<DateTime<Utc>, _>("started_at"),
                     "endedAt": r.get::<Option<DateTime<Utc>>, _>("ended_at"), "seen": r.get::<bool, _>("seen"),
-                    "conversationId": r.get::<Option<Uuid>, _>("chat")})
+                    "conversationId": r.get::<Option<Uuid>, _>("chat"),
+                    "card": r.get::<Option<Uuid>, _>("card").map(|id| json!({"id": id, "title": r.get::<String, _>("card_title")}))})
             })
             .collect(),
         more,
@@ -825,7 +882,9 @@ async fn edit(
     Json(body): Json<RoutineInput>,
 ) -> Result<Json<Value>, ApiError> {
     let (user, settings) = person(&s, &headers, true).await?;
-    one(&s.store.pool, user.id, id).await?;
+    if one(&s.store.pool, user.id, id).await?.kind == "board" {
+        return Err(ApiError::conflict("Change a board's pickup from its board"));
+    }
     let checked = check(&s, &user, &body, &settings).await?;
     update(&s.store.pool, user.id, id, &checked).await?;
     touch(&s.store.pool, user.id).await;
@@ -871,12 +930,23 @@ async fn remove(
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
+    // A card a run of the routine works now is not left in Now with nobody on it.
+    let working: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT card_id, conversation_id FROM routine_runs
+         WHERE routine_id = $1 AND status = 'running' AND card_id IS NOT NULL AND conversation_id IS NOT NULL",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
     sqlx::query("DELETE FROM routines WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
     forget_chats(&s.store, &chats).await;
+    for (card, chat) in working {
+        pickup::turned_off(&s.store.pool, user.id, card, chat).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

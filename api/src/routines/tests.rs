@@ -669,6 +669,8 @@ async fn a_person_has_at_most_so_many_routines() {
         quiet: true,
         minutes,
         ends_at: Utc::now() + Duration::days(30),
+        board: false,
+        cards_per_slot: 1,
     };
     create(pool, ana, &checked, &settings).await.unwrap();
     create(pool, ana, &checked, &settings).await.unwrap();
@@ -770,5 +772,447 @@ async fn routines_are_off_as_installed_and_the_switch_stops_the_worker() {
             .await
             .unwrap();
     assert_eq!(outcomes, ["failed", "failed"], "the gateway never answered");
+    db.close().await;
+}
+
+// ---------------------------------------------------------------------------------
+// A board's pickup.
+
+/// A project of `owner`'s with a board pickup of theirs, due now, taking `cards` cards
+/// each slot.
+async fn board_pickup(pool: &PgPool, owner: Uuid, cards: i32) -> (Uuid, Uuid) {
+    let project = Uuid::new_v4();
+    sqlx::query("INSERT INTO projects (id, owner_id, name) VALUES ($1, $2, 'Lantern Keep')")
+        .bind(project)
+        .bind(owner)
+        .execute(pool)
+        .await
+        .unwrap();
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO routines (id, owner_id, name, prompt, model, project_id, schedule, at_time, time_zone, ends_at,
+           next_run_at, kind, cards_per_slot)
+         VALUES ($1, $2, 'Board pickup: Lantern Keep', '', 'm', $3, 'daily', '08:00', 'Europe/Berlin',
+           NOW() + INTERVAL '30 days', NOW() - INTERVAL '1 minute', 'board', $4)",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(project)
+    .bind(cards)
+    .execute(pool)
+    .await
+    .unwrap();
+    (project, id)
+}
+
+async fn new_card(pool: &PgPool, project: Uuid, actor: crate::board::Actor, title: &str) -> Uuid {
+    crate::board::make(
+        pool,
+        project,
+        actor,
+        crate::board::NewCard {
+            title: title.into(),
+            status: Some("next".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn queued(pool: &PgPool, routine: Uuid) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT title FROM project_cards WHERE queued_for = $1 ORDER BY queued_at, position",
+    )
+    .bind(routine)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_pickup_slot_takes_only_cards_a_person_put_in_up_next_one_at_a_time() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let ana = person(pool, "ana").await;
+    let (project, id) = board_pickup(pool, ana, 2).await;
+    use crate::board::Actor;
+    // The assistant's card is on top of Up next; a person put the other two there.
+    new_card(
+        pool,
+        project,
+        Actor::assistant(ana),
+        "Fetch the page it found",
+    )
+    .await;
+    new_card(pool, project, Actor::person(ana), "Plot the sweep").await;
+    new_card(pool, project, Actor::person(ana), "Write the caption").await;
+    new_card(pool, project, Actor::person(ana), "Check the units").await;
+    let next_by: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT title, next_by FROM project_cards ORDER BY position")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(next_by[0].1.as_deref(), Some("assistant"), "{next_by:?}");
+    // The slot queues two cards a person put there, and starts no run itself.
+    assert!(run::claim(pool, 10).await.unwrap().is_empty());
+    assert_eq!(
+        queued(pool, id).await,
+        ["Plot the sweep", "Write the caption"]
+    );
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM routine_runs")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(runs, 0);
+    // One card at a time: the first starts, the second waits for it.
+    let started = pickup::claim_cards(pool, 4, 14, None).await.unwrap();
+    assert_eq!(started.len(), 1);
+    assert_eq!(queued(pool, id).await, ["Write the caption"]);
+    let (card, by_hand): (Uuid, bool) =
+        sqlx::query_as("SELECT card_id, by_hand FROM routine_runs WHERE id = $1")
+            .bind(started[0])
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let title: String = sqlx::query_scalar("SELECT title FROM project_cards WHERE id = $1")
+        .bind(card)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!((title.as_str(), by_hand), ("Plot the sweep", false));
+    assert!(pickup::claim_cards(pool, 4, 14, None)
+        .await
+        .unwrap()
+        .is_empty());
+    run::finish(
+        pool,
+        started[0],
+        &Ending {
+            outcome: Outcome::Reported,
+            summary: "Done".into(),
+            counts: false,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pickup::claim_cards(pool, 4, 14, None).await.unwrap().len(),
+        1
+    );
+    // A person moving the assistant's card out and back puts it in Up next themselves.
+    let assistant_card: Uuid =
+        sqlx::query_scalar("SELECT id FROM project_cards WHERE title = 'Fetch the page it found'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    for status in ["idea", "next"] {
+        crate::board::change(
+            pool,
+            project,
+            assistant_card,
+            Actor::person(ana),
+            crate::board::Change {
+                status: Some(status.into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let by: Option<String> = sqlx::query_scalar("SELECT next_by FROM project_cards WHERE id = $1")
+        .bind(assistant_card)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(by.as_deref(), Some("person"));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_pickup_slot_with_nothing_to_take_makes_no_run() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let ana = person(pool, "ana").await;
+    let (project, id) = board_pickup(pool, ana, 3).await;
+    new_card(
+        pool,
+        project,
+        crate::board::Actor::assistant(ana),
+        "From a page",
+    )
+    .await;
+    assert!(run::claim(pool, 10).await.unwrap().is_empty());
+    assert!(queued(pool, id).await.is_empty());
+    assert!(pickup::claim_cards(pool, 4, 14, None)
+        .await
+        .unwrap()
+        .is_empty());
+    let (runs, next): (i64, DateTime<Utc>) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM routine_runs), next_run_at FROM routines WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(runs, 0);
+    assert!(next > Utc::now(), "it moved on to its next slot");
+    // Cards of a routine that has ended, or is paused for failures, wait; one paused
+    // by its person runs what was handed over.
+    let card = new_card(pool, project, crate::board::Actor::person(ana), "Plot").await;
+    sqlx::query("UPDATE project_cards SET queued_for = $1, queued_at = NOW(), queued_hand = TRUE WHERE id = $2")
+        .bind(id)
+        .bind(card)
+        .execute(pool)
+        .await
+        .unwrap();
+    for (status, reason, runs) in [
+        ("paused", Some("failures"), 0),
+        ("ended", None, 0),
+        ("paused", Some("person"), 1),
+    ] {
+        sqlx::query("UPDATE routines SET status = $2, paused_reason = $3 WHERE id = $1")
+            .bind(id)
+            .bind(status)
+            .bind(reason)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            pickup::claim_cards(pool, 4, 14, None).await.unwrap().len(),
+            runs,
+            "{status} {reason:?}"
+        );
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_card_does_not_wait_for_a_pickup_that_has_ended() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let ana = person(pool, "ana").await;
+    let (project, id) = board_pickup(pool, ana, 1).await;
+    let card = new_card(pool, project, crate::board::Actor::person(ana), "Plot").await;
+    sqlx::query("UPDATE project_cards SET queued_for = $1, queued_at = NOW(), queued_hand = TRUE WHERE id = $2")
+        .bind(id)
+        .bind(card)
+        .execute(pool)
+        .await
+        .unwrap();
+    run::tidy(pool, 14).await.unwrap();
+    assert_eq!(
+        queued(pool, id).await,
+        vec!["Plot"],
+        "it waits while the pickup goes"
+    );
+    sqlx::query("UPDATE routines SET ends_at = NOW() - INTERVAL '1 minute' WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    run::tidy(pool, 14).await.unwrap();
+    assert!(queued(pool, id).await.is_empty());
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_board_pickup_goes_with_its_project() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let ana = person(pool, "ana").await;
+    let (project, id) = board_pickup(pool, ana, 1).await;
+    // A prompt routine in the same project stays, without it.
+    let other = routine(pool, ana, Utc::now() + Duration::hours(1)).await;
+    sqlx::query("UPDATE routines SET project_id = $2 WHERE id = $1")
+        .bind(other)
+        .bind(project)
+        .execute(pool)
+        .await
+        .unwrap();
+    // A second pickup for the same board is refused.
+    let twice = sqlx::query(
+        "INSERT INTO routines (id, owner_id, name, prompt, model, project_id, schedule, at_time, time_zone, ends_at, kind)
+         VALUES ($1, $2, 'x', '', 'm', $3, 'daily', '08:00', 'UTC', NOW() + INTERVAL '1 day', 'board')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(ana)
+    .bind(project)
+    .execute(pool)
+    .await;
+    assert!(twice.is_err());
+    sqlx::query("DELETE FROM projects WHERE id = $1")
+        .bind(project)
+        .execute(pool)
+        .await
+        .unwrap();
+    let left: Vec<(Uuid, Option<Uuid>)> =
+        sqlx::query_as("SELECT id, project_id FROM routines ORDER BY created_at")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(left, [(other, None)]);
+    let _ = id;
+    db.close().await;
+}
+
+#[tokio::test]
+async fn migration_105_says_who_put_each_card_in_up_next() {
+    let Some(db) = Database::before(105).await else {
+        return;
+    };
+    let pool = &db.pool;
+    let ana = person(pool, "ana").await;
+    let project = Uuid::new_v4();
+    sqlx::query("INSERT INTO projects (id, owner_id, name) VALUES ($1, $2, 'Lantern Keep')")
+        .bind(project)
+        .bind(ana)
+        .execute(pool)
+        .await
+        .unwrap();
+    // The assistant made the first and a person moved it to Up next; the second has
+    // no history left; the third is an idea.
+    let mut ids = vec![];
+    for (title, status, made_by) in [
+        ("Moved by a person", "next", "assistant"),
+        ("No history", "next", "assistant"),
+        ("An idea", "idea", "person"),
+    ] {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO project_cards (id, project_id, title, status, made_by) VALUES ($1, $2, $3, $4, $5)")
+            .bind(id)
+            .bind(project)
+            .bind(title)
+            .bind(status)
+            .bind(made_by)
+            .execute(pool)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    sqlx::query(
+        "INSERT INTO project_card_events (id, card_id, action, actor, from_status, to_status)
+         VALUES ($1, $2, 'made', 'assistant', NULL, 'idea'), ($3, $2, 'moved', 'person', 'idea', 'next')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(ids[0])
+    .bind(Uuid::new_v4())
+    .execute(pool)
+    .await
+    .unwrap();
+    db.migrate().await.unwrap();
+    let by: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT next_by FROM project_cards WHERE id = ANY($1) ORDER BY title")
+            .bind(&ids)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    // Ordered by title: An idea, Moved by a person, No history.
+    assert_eq!(by, [None, Some("person".into()), Some("assistant".into())]);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_pickup_run_that_never_started_puts_its_card_back() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let ana = person(pool, "ana").await;
+    let (project, id) = board_pickup(pool, ana, 1).await;
+    use crate::board::Actor;
+    new_card(pool, project, Actor::person(ana), "First").await;
+    let card = new_card(pool, project, Actor::person(ana), "Second").await;
+    new_card(pool, project, Actor::person(ana), "Third").await;
+    let chat = Uuid::new_v4();
+    sqlx::query("INSERT INTO conversations (id, owner_id, title, model, project_id) VALUES ($1, $2, 'Second', 'm', $3)")
+        .bind(chat)
+        .bind(ana)
+        .bind(project)
+        .execute(pool)
+        .await
+        .unwrap();
+    // The run took the card as its turn was to start.
+    let mut tx = pool.begin().await.unwrap();
+    let was = crate::board::where_is(&mut tx, card)
+        .await
+        .unwrap()
+        .unwrap();
+    crate::board::change_in(
+        &mut tx,
+        project,
+        card,
+        Actor::assistant(ana),
+        crate::board::Change {
+            chat_id: Some(chat),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let run = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO routine_runs (id, routine_id, owner_id, conversation_id, card_id, card_from, deadline_at)
+         VALUES ($1, $2, $3, $4, $5, $6, NOW() + INTERVAL '10 minutes')",
+    )
+    .bind(run)
+    .bind(id)
+    .bind(ana)
+    .bind(chat)
+    .bind(card)
+    .bind(serde_json::to_value(&was).unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    let skipped = Ending {
+        counts: false,
+        outcome: Outcome::Skipped,
+        summary: "You need to sign in".into(),
+    };
+    pickup::not_started(pool, run, &skipped).await;
+    let back: (String, i32, Option<String>, Option<Uuid>, String) = sqlx::query_as(
+        "SELECT status, position, worker, chat_id, progress FROM project_cards WHERE id = $1",
+    )
+    .bind(card)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        back,
+        (
+            "next".into(),
+            1,
+            None,
+            None,
+            "The assistant did not start. You need to sign in.".into()
+        )
+    );
+    let last: (String, String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT action, actor, from_status, to_status FROM project_card_events WHERE card_id = $1
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(card)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        last,
+        (
+            "moved".into(),
+            "assistant".into(),
+            Some("doing".into()),
+            Some("next".into())
+        )
+    );
     db.close().await;
 }

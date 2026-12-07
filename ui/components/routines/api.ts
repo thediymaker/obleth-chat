@@ -1,7 +1,9 @@
 "use client";
 
 // Routines: prompts Chat runs for the person on a schedule while they are away. Each
-// run is a chat Chat starts on its own. Endpoints in api/src/routines/mod.rs.
+// run is a chat Chat starts on its own. A routine of kind "board" is a board's pickup:
+// its runs work the project's cards (api/src/routines/pickup.rs). Endpoints in
+// api/src/routines/mod.rs.
 
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
@@ -20,8 +22,13 @@ export interface Schedule {
 export type RoutineStatus = "on" | "paused" | "ended";
 export type PausedReason = "person" | "idle" | "failures" | "project";
 export type RunStatus = "running" | "reported" | "quiet" | "needs" | "failed" | "stopped" | "skipped";
+export type RoutineKind = "prompt" | "board";
 export interface Routine {
   id: string;
+  /** "board" for a board's pickup, whose prompt is the standing instructions for its cards. */
+  kind: RoutineKind;
+  /** How many cards of Up next a board's scheduled slot takes. */
+  cardsPerSlot: number;
   name: string;
   prompt: string;
   model: string;
@@ -72,6 +79,8 @@ export interface RoutineRun {
   endedAt: string | null;
   seen: boolean;
   conversationId: string | null;
+  /** The card a board pickup's run worked. */
+  card?: { id: string; title: string } | null;
 }
 export interface RoutineGrant {
   connectionId: string;
@@ -264,4 +273,63 @@ export interface RoutineBody {
   quiet: boolean;
   minutes: number;
   endsOn: string;
+}
+
+// ---- A board's pickup ----
+
+/** The person's pickup for one board, and whether routines run here at all. */
+export interface Pickup {
+  available: boolean;
+  routine: Routine | null;
+  grants?: RoutineGrant[];
+  runs?: RoutineRun[];
+  limits?: RoutineLimits;
+}
+
+/** The body a board's pickup is saved with. Its name comes from the project. */
+export interface PickupBody {
+  prompt: string;
+  model: string;
+  collectionIds: string[];
+  connectionsOff: string[];
+  workspace: boolean;
+  browser: boolean;
+  schedule: Schedule;
+  timeZone: string;
+  minutes: number;
+  endsOn: string;
+  cardsPerSlot: number;
+}
+
+export const pickupKey = (projectId: string) => ["routines", "pickup", projectId] as const;
+export const pickupPath = (projectId: string) => `/api/projects/${encodeURIComponent(projectId)}/pickup`;
+
+/** The person's pickup for the board; nothing is asked while routines are off. */
+export function usePickup(projectId: string) {
+  const on = useFeature("routines");
+  return useQuery({
+    queryKey: pickupKey(projectId),
+    queryFn: () => api.request<Pickup>(pickupPath(projectId)),
+    enabled: on && !!projectId,
+    refetchInterval: (query) => (query.state.data?.routine?.running ? 10_000 : 60_000),
+  });
+}
+
+/** Most cards a pickup slot takes (api/src/routines/pickup.rs). */
+export const MAX_CARDS_PER_SLOT = 5;
+
+/** The pickup's state as the board's header says it. */
+export function pickupWords(r: Routine | null, limits?: Pick<RoutineLimits, "idleDays">): { label: string; detail: string; tone: "" | "accent" | "amber" | "danger" } {
+  if (!r) return { label: "Off", detail: "", tone: "" };
+  if (r.status === "ended") return { label: "Ended", detail: dayWords(r.endsOn), tone: "" };
+  if (r.status === "paused") {
+    const why: Record<PausedReason, string> = {
+      person: "You paused it; cards you hand over still run",
+      idle: `You have not used Chat for ${limits?.idleDays ?? 14} days`,
+      failures: "Three runs in a row failed",
+      project: "You can no longer open this project",
+    };
+    return { label: "Paused", detail: why[r.pausedReason ?? "person"], tone: "amber" };
+  }
+  return { label: "On", detail: r.running ? "Working a card now" : `Next: ${nextWords(r.nextSlotAt)}`, tone: "accent" };
 }

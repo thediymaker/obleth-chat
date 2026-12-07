@@ -275,7 +275,7 @@ export function Answer({ card, actions }: { card: Card; actions: CardActions }) 
     <div className="grid gap-2">
       <p className="text-sm [overflow-wrap:anywhere] text-foreground">{card.question}</p>
       {pickedUp && <p className="text-xs text-muted-foreground">Your answer sends it back to the assistant, in the same chat.</p>}
-      {card.options.length > 0 ? (
+      {card.options.length > 0 && (
         <div className="flex flex-wrap gap-1.5" role="group" aria-label={`Answers to: ${card.question}`}>
           {card.options.map((o, i) => (
             <Button key={o} size="sm" variant={i === 0 ? "default" : "outline"} disabled={busy} onClick={() => answer(o)}>
@@ -283,7 +283,9 @@ export function Answer({ card, actions }: { card: Card; actions: CardActions }) 
             </Button>
           ))}
         </div>
-      ) : (
+      )}
+      {/* The assistant reads the answer, so its own words may say more than the buttons. */}
+      {(card.options.length === 0 || pickedUp) && (
         <form
           className="flex gap-1.5"
           onSubmit={(e) => {
@@ -291,7 +293,7 @@ export function Answer({ card, actions }: { card: Card; actions: CardActions }) 
             void answer(text);
           }}
         >
-          <Input aria-label={`Your answer to: ${card.question}`} placeholder="Your answer" value={text} maxLength={500} onChange={(e) => setText(e.target.value)} className="h-8" />
+          <Input aria-label={`Your answer to: ${card.question}`} placeholder={card.options.length > 0 ? "Or say it in your own words" : "Your answer"} value={text} maxLength={500} onChange={(e) => setText(e.target.value)} className="h-8" />
           <Button size="sm" type="submit" disabled={busy || !text.trim()}>
             Answer
           </Button>

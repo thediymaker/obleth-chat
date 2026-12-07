@@ -993,6 +993,37 @@ async fn a_pickup_slot_with_nothing_to_take_makes_no_run() {
 }
 
 #[tokio::test]
+async fn a_card_does_not_wait_for_a_pickup_that_has_ended() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let ana = person(pool, "ana").await;
+    let (project, id) = board_pickup(pool, ana, 1).await;
+    let card = new_card(pool, project, crate::board::Actor::person(ana), "Plot").await;
+    sqlx::query("UPDATE project_cards SET queued_for = $1, queued_at = NOW(), queued_hand = TRUE WHERE id = $2")
+        .bind(id)
+        .bind(card)
+        .execute(pool)
+        .await
+        .unwrap();
+    run::tidy(pool, 14).await.unwrap();
+    assert_eq!(
+        queued(pool, id).await,
+        vec!["Plot"],
+        "it waits while the pickup goes"
+    );
+    sqlx::query("UPDATE routines SET ends_at = NOW() - INTERVAL '1 minute' WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    run::tidy(pool, 14).await.unwrap();
+    assert!(queued(pool, id).await.is_empty());
+    db.close().await;
+}
+
+#[tokio::test]
 async fn a_board_pickup_goes_with_its_project() {
     let Some(db) = Database::new().await else {
         return;

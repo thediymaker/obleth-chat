@@ -410,7 +410,9 @@ pub(super) async fn begin(
             let answer: String = now.get("answer");
             let answered: Option<chrono::DateTime<chrono::Utc>> = now.get("answered_at");
             let last: Option<chrono::DateTime<chrono::Utc>> = now.get("last_end");
-            let fresh = !answer.is_empty() && answered.is_some_and(|a| last.is_none_or(|l| a > l));
+            let fresh = !answer.is_empty()
+                && answer != GO_ON
+                && answered.is_some_and(|a| last.is_none_or(|l| a > l));
             let content = if fresh {
                 format!("Go on with the card. My answer: {answer}")
             } else {
@@ -676,7 +678,11 @@ pub fn card_ending(generic: Ending, turn: &Turn, card: &CardNow) -> (Ending, Car
     }
 }
 
-/// Moves a card to Needs you with `line` as what it asks, as the assistant.
+/// The one answer offered under a line that says why the assistant stopped.
+pub const GO_ON: &str = "Go on";
+
+/// Moves a card to Needs you with `line` as why the assistant stopped, as the
+/// assistant, with Go on as the answer to pick.
 async fn ask(
     tx: &mut PgConnection,
     project: Uuid,
@@ -691,7 +697,7 @@ async fn ask(
         Actor::assistant(owner),
         Change {
             question: Some(one_line(line, board::MAX_QUESTION)),
-            options: Some(vec![]),
+            options: Some(vec![GO_ON.into()]),
             ..Default::default()
         },
     )

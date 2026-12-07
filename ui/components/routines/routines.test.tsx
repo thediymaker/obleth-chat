@@ -23,6 +23,8 @@ const limits: RoutineLimits = { minHours: 4, maxDays: 90, defaultDays: 30, maxMi
 function routine(over: Partial<Routine> = {}): Routine {
   return {
     id: "r1",
+    kind: "prompt",
+    cardsPerSlot: 1,
     name: "Morning queue check",
     prompt: "Check my queue.",
     model: "m1",

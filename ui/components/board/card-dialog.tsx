@@ -3,7 +3,7 @@
 // A card, open: its title, kind and notes to edit, its steps, the question it asks,
 // what it is linked to and its history, with the card's actions at the foot.
 
-import { ArrowDown, ArrowUp, Check, Hand, MessageSquare, Plus, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Check, Forward, Hand, MessageSquare, Plus, Undo2, X } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
 import { ErrorBox, Eyebrow, Loading } from "@/components/app-shell/page";
@@ -17,7 +17,7 @@ import { ago, when } from "@/lib/format";
 import { useUser } from "@/lib/session";
 import { cn } from "@/lib/utils";
 import { type Card, type CardStatus, type HistoryEvent, type Step, COLUMN_NAMES, LIMITS, alive, useCard } from "./api";
-import { Answer, type CardActions, StepMark, WhoMark } from "./card-parts";
+import { Answer, type CardActions, QueuedMark, StepMark, WhoMark, handable } from "./card-parts";
 
 export function CardDialog({ projectId, cardId, onClose, actions, onDelete }: { projectId: string; cardId: string | null; onClose: () => void; actions: CardActions; onDelete: (card: Card) => void }) {
   const { data, error, isPending, refetch } = useCard(projectId, cardId);
@@ -90,13 +90,14 @@ function OpenCard({ card, history, actions, onDelete, onClose }: { card: Card; h
                 <span className="signal-pulse absolute inset-0 rounded-full bg-signal" />
                 <span className="absolute inset-0 rounded-full bg-signal" />
               </span>
-              {card.chat?.waiting ? "Waiting in its chat" : "In progress"}
+              {card.chat?.waiting ? "Waiting in its chat" : card.pickup && actions.pickup?.on ? "Working on its own" : "In progress"}
             </span>
           ) : (
             <Pill className="tracking-normal normal-case">{card.status === "suggested" ? "Suggested" : COLUMN_NAMES[card.status]}</Pill>
           )}
+          {actions.pickup?.on && <QueuedMark card={card} className="tracking-normal normal-case" />}
         </div>
-        <DialogTitle className="text-xl leading-snug">{card.title}</DialogTitle>
+        <DialogTitle className="text-xl leading-snug [overflow-wrap:anywhere]">{card.title}</DialogTitle>
         <DialogDescription>
           {provenance(card, user.id)}
           {worker && card.status === "doing" && ` ${worker} ${worker === "You" ? "are" : "is"} on it.`}
@@ -131,9 +132,12 @@ function OpenCard({ card, history, actions, onDelete, onClose }: { card: Card; h
             <LinkRow label="Chat">
               {card.chat ? (
                 card.chat.mine ? (
-                  <Link href={`/chat/${encodeURIComponent(card.chat.id)}`} className="hover:underline" onClick={onClose}>
-                    {card.chat.title || "Its chat"}
-                  </Link>
+                  <>
+                    <Link href={`/chat/${encodeURIComponent(card.chat.id)}`} className="hover:underline" onClick={onClose}>
+                      {card.chat.title || "Its chat"}
+                    </Link>
+                    {card.pickup && actions.pickup?.on && <span className="text-muted-foreground"> · picked up on its own</span>}
+                  </>
                 ) : (
                   <span className="text-muted-foreground">{card.workerUser?.name ? `${card.workerUser.name}’s chat` : "Someone else’s chat"}</span>
                 )
@@ -191,6 +195,16 @@ function OpenCard({ card, history, actions, onDelete, onClose }: { card: Card; h
         {card.status !== "done" && (
           <>
             {!(card.status === "doing" && card.worker === "assistant" && card.chat?.mine) && <Button onClick={() => actions.start(card)}>Start with the assistant</Button>}
+            {actions.pickup?.on && handable(card) && (
+              <Button variant="outline" onClick={() => actions.hand(card)}>
+                <Forward /> Hand to the assistant
+              </Button>
+            )}
+            {actions.pickup?.on && card.queued?.mine && (
+              <Button variant="outline" onClick={() => actions.takeBack(card)}>
+                <Undo2 /> Take back
+              </Button>
+            )}
             {!(card.status === "doing" && card.worker === "person" && card.workerUser?.id === user.id) && (
               <Button variant="outline" onClick={() => actions.take(card)}>
                 <Hand /> I’m on it

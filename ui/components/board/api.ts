@@ -47,6 +47,12 @@ export interface Card {
   updatedAt: string;
   startedAt: string | null;
   doneAt: string | null;
+  /** Who put it in Up next last; a scheduled pickup takes only what a person put there. */
+  nextBy?: "person" | "assistant" | null;
+  /** Waiting for the assistant of someone's pickup for this board, and whether it is mine. */
+  queued?: { mine: boolean; at: string } | null;
+  /** Its chat came from a pickup run: the assistant works it on its own. */
+  pickup?: { running: boolean } | null;
 }
 export interface Board {
   /** The open columns in order, then the latest done cards. */
@@ -103,7 +109,7 @@ export const cardPath = (projectId: string, cardId: string) => `${boardPath(proj
 export const alive = (card: Card) => card.status === "doing" && card.worker === "assistant" && !!card.chat?.working;
 
 /** Read closely while something on the board is alive, now and then otherwise. */
-export const boardRefetch = (board: Board | undefined) => (board?.cards.some((c) => c.chat?.working) ? 5_000 : 20_000);
+export const boardRefetch = (board: Board | undefined) => (board?.cards.some((c) => c.chat?.working || c.queued || c.pickup?.running) ? 5_000 : 20_000);
 
 export function useBoard(projectId: string) {
   return useQuery({
@@ -142,6 +148,16 @@ export async function createCard(projectId: string, body: { title: string; kind?
 
 export async function changeCard(projectId: string, cardId: string, body: CardChange) {
   return (await api.request<{ card: Card }>(cardPath(projectId, cardId), { method: "PATCH", body })).card;
+}
+
+/** Hands the card to the person's pickup for the board: the assistant works it on its own. */
+export async function handCard(projectId: string, cardId: string) {
+  return (await api.request<{ card: Card }>(`${cardPath(projectId, cardId)}/hand`, { method: "POST" })).card;
+}
+
+/** Takes a waiting card back from the assistant. */
+export async function takeBackCard(projectId: string, cardId: string) {
+  return (await api.request<{ card: Card }>(`${cardPath(projectId, cardId)}/take-back`, { method: "POST" })).card;
 }
 
 export function deleteCard(projectId: string, cardId: string) {

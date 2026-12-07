@@ -187,6 +187,22 @@ impl Sandbox {
     }
 }
 
+/// A person's workspace pod on its own, for work that belongs to none of their chats.
+#[derive(Clone, Debug)]
+pub struct OwnPod {
+    pub id: Uuid,
+    pub owner_id: Uuid,
+    pub slug: String,
+    /// Size of the whole workspace volume when last measured.
+    pub disk_bytes: Option<i64>,
+}
+
+impl OwnPod {
+    pub fn name(&self) -> String {
+        pod_name(&self.slug)
+    }
+}
+
 pub(crate) fn pod_name(slug: &str) -> String {
     format!("sbx-{slug}")
 }
@@ -335,6 +351,12 @@ impl Sandboxes {
     pub fn full(&self, sandbox: &Sandbox) -> bool {
         sandbox
             .disk_bytes
+            .is_some_and(|used| used as u64 > self.inner.config.disk_limit)
+    }
+
+    /// Whether the person's workspace holds more than its storage size.
+    pub fn pod_full(&self, pod: &OwnPod) -> bool {
+        pod.disk_bytes
             .is_some_and(|used| used as u64 > self.inner.config.disk_limit)
     }
 
@@ -582,26 +604,84 @@ impl Sandboxes {
     /// Returns a running sandbox with a current pod address, creating or replacing
     /// the owner's pod as needed. The volume keeps /workspace across pod restarts.
     pub async fn ensure_running(&self, sandbox: &Sandbox) -> Result<Sandbox, String> {
-        let result = self.start(sandbox).await;
+        self.run_pod(sandbox.pod_id, &sandbox.pod_slug).await?;
+        self.by_id(sandbox.id)
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| "The workspace was deleted".to_string())
+    }
+
+    /// The person's own pod, running, for work of theirs that belongs to no chat, such
+    /// as building a paper: their pod record is made when they never had one, and the
+    /// pod is started or replaced as for a chat. It counts as use, so the idle stop
+    /// waits. Work in it keeps to a folder that is no chat's.
+    pub async fn own_pod(&self, owner: Uuid) -> Result<OwnPod, ApiError> {
+        let pool = &self.inner.pool;
+        sqlx::query("INSERT INTO sandbox_pods(id,owner_id,slug) VALUES($1,$2,$3) ON CONFLICT (owner_id) DO NOTHING")
+            .bind(Uuid::new_v4())
+            .bind(owner)
+            .bind(new_slug())
+            .execute(pool)
+            .await?;
+        let (id, slug): (Uuid, String) =
+            sqlx::query_as("SELECT id,slug FROM sandbox_pods WHERE owner_id=$1")
+                .bind(owner)
+                .fetch_one(pool)
+                .await?;
+        self.run_pod(id, &slug).await.map_err(ApiError::upstream)?;
+        let disk_bytes: Option<i64> =
+            sqlx::query_scalar("SELECT disk_bytes FROM sandbox_pods WHERE id=$1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await?
+                .flatten();
+        Ok(OwnPod {
+            id,
+            owner_id: owner,
+            slug,
+            disk_bytes,
+        })
+    }
+
+    /// Marks the person's pod used now, for work that runs a while.
+    pub async fn touch_pod(&self, pod: &OwnPod) {
+        let _ = sqlx::query("UPDATE sandbox_pods SET last_used_at=NOW() WHERE id=$1")
+            .bind(pod.id)
+            .execute(&self.inner.pool)
+            .await;
+    }
+
+    /// Runs `argv` in the person's pod, keeping up to `limit` bytes per stream.
+    pub async fn exec_pod(
+        &self,
+        pod: &OwnPod,
+        argv: &[&str],
+        stdin: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<kube::ExecOutput> {
+        self.inner
+            .kube
+            .exec_limited(&pod.name(), argv, stdin, limit)
+            .await
+    }
+
+    /// Starts the pod of record `pod` when it is not running, and records the outcome.
+    async fn run_pod(&self, pod: Uuid, slug: &str) -> Result<(), String> {
+        let result = self.start(pod, slug).await;
         let pool = &self.inner.pool;
         match result {
             Ok((ip, created)) => {
                 let _ = sqlx::query("UPDATE sandbox_pods SET status='running',pod_ip=$2,error_message=NULL,last_used_at=NOW() WHERE id=$1")
-                    .bind(sandbox.pod_id).bind(&ip).execute(pool).await;
-                let current = self
-                    .by_id(sandbox.id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .ok_or_else(|| "The workspace was deleted".to_string())?;
+                    .bind(pod).bind(&ip).execute(pool).await;
                 if created {
-                    self.prune(&current).await;
+                    self.prune(pod, slug).await;
                 }
-                Ok(current)
+                Ok(())
             }
             Err(error) => {
                 let message: String = format!("{error:#}").chars().take(500).collect();
-                tracing::warn!(sandbox=%sandbox.id, "workspace did not start: {message}");
+                tracing::warn!(pod=%pod, "workspace did not start: {message}");
                 let message = if message.contains("exceeded quota") || message.contains(SLOTS_FULL)
                 {
                     "All workspace slots are in use right now. Try again in a few minutes.".into()
@@ -611,7 +691,7 @@ impl Sandboxes {
                 let _ = sqlx::query(
                     "UPDATE sandbox_pods SET status='error',error_message=$2 WHERE id=$1",
                 )
-                .bind(sandbox.pod_id)
+                .bind(pod)
                 .bind(&message)
                 .execute(pool)
                 .await;
@@ -621,10 +701,10 @@ impl Sandboxes {
     }
 
     /// Removes project folders whose conversation was deleted while the pod was away.
-    async fn prune(&self, sandbox: &Sandbox) {
+    async fn prune(&self, pod: Uuid, slug: &str) {
         let known: Vec<String> =
             match sqlx::query_scalar("SELECT slug FROM sandboxes WHERE pod_id=$1")
-                .bind(sandbox.pod_id)
+                .bind(pod)
                 .fetch_all(&self.inner.pool)
                 .await
             {
@@ -638,7 +718,9 @@ impl Sandboxes {
             case \" $1 \" in *\" $d \"*) ;; *) rm -rf -- \"$r\";; esac; done";
         let known = known.join(" ");
         if let Err(error) = self
-            .exec(sandbox, &["sh", "-c", script, "sh", &known], None)
+            .inner
+            .kube
+            .exec(&pod_name(slug), &["sh", "-c", script, "sh", &known], None)
             .await
         {
             tracing::warn!("could not prune workspace folders: {error:#}");
@@ -646,9 +728,9 @@ impl Sandboxes {
     }
 
     /// Returns the pod address, and whether this call created the pod.
-    async fn start(&self, sandbox: &Sandbox) -> Result<(String, bool)> {
+    async fn start(&self, pod: Uuid, slug: &str) -> Result<(String, bool)> {
         let kube = &self.inner.kube;
-        let name = sandbox.pod_name();
+        let name = pod_name(slug);
         if let Some(pod) = kube.get("pods", &name).await? {
             match pod_state(&pod) {
                 PodState::Ready(ip) => return Ok((ip, false)),
@@ -660,19 +742,16 @@ impl Sandboxes {
             }
         }
         sqlx::query("UPDATE sandbox_pods SET status='starting',error_message=NULL,starting_since=NOW() WHERE id=$1")
-            .bind(sandbox.pod_id)
+            .bind(pod)
             .execute(&self.inner.pool)
             .await?;
-        kube.create(
-            "persistentvolumeclaims",
-            &self.volume_manifest(&sandbox.pod_slug),
-        )
-        .await?;
+        kube.create("persistentvolumeclaims", &self.volume_manifest(slug))
+            .await?;
         create_pod(
             &self.inner.pool,
             kube,
             self.inner.config.slots,
-            &self.pod_manifest(&sandbox.pod_slug),
+            &self.pod_manifest(slug),
         )
         .await?;
         for _ in 0..180 {

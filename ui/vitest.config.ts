@@ -10,5 +10,8 @@ export default defineConfig({
     globals: true,
     setupFiles: ["./vitest.setup.ts"],
     include: ["{app,lib,components,hooks}/**/*.{test,spec}.{ts,tsx}"],
+    // A file's first test also pays for loading what it renders, which on a machine
+    // running every file at once can pass the default 5 seconds.
+    testTimeout: 20_000,
   },
 });

@@ -126,15 +126,37 @@ test("Check this sends the words, where they are, and opens the check on them", 
   expect(within(result).getByRole("status").textContent).toBe("Checking…");
 });
 
-test("Check this is not offered where the person may not check", async () => {
+test("Check this is not offered where the person may not check, and Copy is there all the same", async () => {
   view([], { features: [] });
   await select("the knee is at 320");
-  expect(screen.queryByRole("toolbar")).toBeNull();
+  const bar = screen.getByRole("toolbar", { name: "Selected text" });
+  expect(within(bar).getByRole("button", { name: "Copy" })).toBeTruthy();
+  expect(within(bar).getByRole("button", { name: "Ask about this" })).toBeTruthy();
+  expect(within(bar).queryByRole("button", { name: "Check this" })).toBeNull();
   cleanup();
   view([], { features: ["knowledge"] });
   await select("the knee is at 320");
   expect(screen.queryByRole("button", { name: "Check this" })).toBeNull();
   expect(screen.getByRole("button", { name: "Save" })).toBeTruthy();
+});
+
+test("a selection too long to check keeps Check this, turned off, with the reason, and Copy", async () => {
+  const long = `${"The knee is at 320 for the small model, and latency keeps rising after it. ".repeat(30)}`;
+  view([], { content: long });
+  const prose = document.querySelector("[data-answer] .chat-prose")!;
+  const range = document.createRange();
+  range.selectNodeContents(prose);
+  window.getSelection()!.removeAllRanges();
+  window.getSelection()!.addRange(range);
+  await act(async () => {
+    fireEvent.mouseUp(document);
+    await new Promise((r) => setTimeout(r, 5));
+  });
+  const bar = screen.getByRole("toolbar", { name: "Selected text" });
+  const check = within(bar).getByRole("button", { name: "Check this" });
+  expect((check as HTMLButtonElement).disabled).toBe(true);
+  expect(within(bar).getByText(/^Check up to 2,000 characters at a time; this selection has 2,\d{3}\.$/)).toBeTruthy();
+  expect(within(bar).getByRole("button", { name: "Copy" })).toBeTruthy();
 });
 
 test("a kept result goes back on the same words after the chat is opened again", async () => {

@@ -136,4 +136,12 @@ describe("how a result reads", () => {
     expect(headline(check({ status: "failed", outcome: null, error: "The model did not answer" }))).toBe("The check did not finish");
     expect(explanation(check({ status: "failed", outcome: null, error: "The model did not answer" }))).toBe("The model did not answer");
   });
+
+  it("says how quoted words are matched, without claiming character for character", () => {
+    for (const outcome of ["quote_found", "quote_missing"] as const) {
+      const words = explanation(check({ outcome }));
+      expect(words).toContain("ignoring case, spacing and the styles of quotation marks, apostrophes and dashes");
+      expect(words).not.toContain("character for character");
+    }
+  });
 });

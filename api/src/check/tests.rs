@@ -670,7 +670,7 @@ async fn one_check_runs_in_a_chat_at_a_time_and_a_day_has_a_limit() {
             .unwrap_err(),
     );
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert!(why.starts_with("You have run 3 checks today"), "{why}");
+    assert!(why.starts_with("You have started 3 checks today"), "{why}");
     // Removing one does not give its place back.
     remove(pool, ana, chat_a, first_id).await.unwrap();
     assert_eq!(
@@ -845,6 +845,41 @@ async fn the_owner_checks_readers_of_a_shared_chat_see_and_others_get_nothing() 
         .as_array()
         .unwrap()
         .is_empty());
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_chat_with_more_checks_than_are_listed_shows_the_newest_in_time_order() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let ana = person(pool, "ana").await;
+    let (chat, _, reply) = chat_of(pool, ana).await;
+    let total = LISTED + 5;
+    sqlx::query(
+        "INSERT INTO source_checks (id, owner_id, conversation_id, message_id, statement, status, outcome, run_id, created_at)
+         SELECT gen_random_uuid(), $1, $2, $3, 'Check ' || n, 'done', 'not_found', gen_random_uuid(),
+                NOW() - make_interval(mins => ($4 - n)::int)
+         FROM generate_series(1, $4) n",
+    )
+    .bind(ana)
+    .bind(chat)
+    .bind(reply)
+    .bind(total)
+    .execute(pool)
+    .await
+    .unwrap();
+    let listed = list(pool, ana, chat).await.unwrap();
+    let statements: Vec<&str> = listed["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["statement"].as_str().unwrap())
+        .collect();
+    assert_eq!(statements.len() as i64, LISTED);
+    assert_eq!(statements.first(), Some(&"Check 6"));
+    assert_eq!(statements.last(), Some(&format!("Check {total}").as_str()));
     db.close().await;
 }
 

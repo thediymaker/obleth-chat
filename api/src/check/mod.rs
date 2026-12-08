@@ -80,7 +80,7 @@ pub async fn save_settings(
 ) -> Result<Settings, ApiError> {
     if !(1..=10_000).contains(&change.daily_limit) {
         return Err(ApiError::bad(
-            "Checks a day for one person must be between 1 and 10,000",
+            "Checks started a day for one person must be between 1 and 10,000",
         ));
     }
     let model = crate::gateway::model_name(change.model)?;
@@ -149,8 +149,8 @@ async fn one(pool: &PgPool, id: Uuid) -> Result<Value, ApiError> {
     Ok(check_json(&row))
 }
 
-/// A chat's checks, oldest first, for anyone who may read the chat; `mine` says whether
-/// the viewer is its owner, who alone may change them.
+/// A chat's newest `LISTED` checks, oldest first, for anyone who may read the chat;
+/// `mine` says whether the viewer is its owner, who alone may change them.
 pub async fn list(pool: &PgPool, viewer: Uuid, conversation: Uuid) -> Result<Value, ApiError> {
     let owner: Uuid = sqlx::query_scalar(&format!(
         "SELECT c.owner_id FROM conversations c WHERE c.id = $2 AND (c.owner_id = $1 OR {})",
@@ -162,7 +162,9 @@ pub async fn list(pool: &PgPool, viewer: Uuid, conversation: Uuid) -> Result<Val
     .await?
     .ok_or_else(ApiError::not_found)?;
     let checks: Vec<Value> = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM source_checks WHERE conversation_id = $1 ORDER BY created_at, id LIMIT $2"
+        "SELECT * FROM (SELECT {COLUMNS} FROM source_checks WHERE conversation_id = $1
+                        ORDER BY created_at DESC, id DESC LIMIT $2) newest
+         ORDER BY created_at, id"
     ))
     .bind(conversation)
     .bind(LISTED)
@@ -243,7 +245,7 @@ async fn admit(
     .await?;
     if done >= daily_limit {
         return Err(ApiError::too_many(format!(
-            "You have run {daily_limit} checks today, the most for one day. More can start after 00:00 UTC."
+            "You have started {daily_limit} checks today, the most for one day. More can start after 00:00 UTC."
         )));
     }
     sqlx::query(&format!(

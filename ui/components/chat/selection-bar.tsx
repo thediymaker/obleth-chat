@@ -2,7 +2,8 @@
 
 // Selecting text in a reply offers Save, Ask about this, Check this and Copy. Save needs
 // the Library; Ask and Check aren't offered in someone else's chat, and Check only where
-// source checks are on, for 3 to 2,000 characters of a finished reply.
+// source checks are on. Check this checks MIN_CHECK to MAX_CHECK characters of a
+// finished reply; for any other selection it stays, turned off, with the reason.
 
 import { useQueryClient } from "@tanstack/react-query";
 import { Bookmark, Copy, MessageSquare, ShieldCheck } from "lucide-react";
@@ -74,8 +75,11 @@ export function SelectionBar() {
   const message = pick ? store.active?.messages?.[pick.index] : undefined;
   const anchor = pick?.root && pick.root.contains(pick.range.commonAncestorContainer) ? anchorOf(pick.root, pick.range) : null;
   const size = anchor ? [...anchor.statement].length : 0;
-  const checkable = !!anchor && !!chatId && !!message?.id && !store.shared && store.feature("sourceCheck") && (message.status === "completed" || message.status === "interrupted") && size >= MIN_CHECK && size <= MAX_CHECK;
-  if (!pick || !(library || checkable)) return null;
+  // Check this is offered wherever the person may check; the selection decides whether it can.
+  const offered = !!chatId && !store.shared && store.feature("sourceCheck");
+  const why = !message?.id || !(message.status === "completed" || message.status === "interrupted") ? "A reply can be checked once it has finished." : !anchor ? "Select words within one reply to check them." : size < MIN_CHECK ? `Select at least ${MIN_CHECK} characters to check them.` : size > MAX_CHECK ? `Check up to ${MAX_CHECK.toLocaleString("en-US")} characters at a time; this selection has ${size.toLocaleString("en-US")}.` : null;
+  const checkable = offered && !why;
+  if (!pick) return null;
   const done = () => {
     setPick(null);
     window.getSelection()?.removeAllRanges();
@@ -128,8 +132,8 @@ export function SelectionBar() {
           <MessageSquare className="size-3.5" /> Ask about this
         </button>
       )}
-      {checkable && (
-        <button type="button" className={button} disabled={busy} onClick={check}>
+      {offered && (
+        <button type="button" className={button} disabled={busy || !checkable} aria-describedby={why ? "selection-check-why" : undefined} title={why ?? undefined} onClick={check}>
           <ShieldCheck className="size-3.5" /> Check this
         </button>
       )}
@@ -143,6 +147,11 @@ export function SelectionBar() {
       >
         <Copy className="size-3.5" /> Copy
       </button>
+      {offered && why && (
+        <p id="selection-check-why" className="w-full px-2 pb-0.5 text-xs text-muted-foreground">
+          {why}
+        </p>
+      )}
     </div>
   );
 }

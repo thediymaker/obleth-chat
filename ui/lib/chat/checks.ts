@@ -1,7 +1,8 @@
 // Source checks of words selected in a reply (api/src/check): where the words are, so a
 // check's mark goes back on them when the chat is opened again, and how a result is
 // worded and coloured. A statement reads as verified (green) only when code verified it:
-// quoted words found character for character, or a number that matches its run. A
+// quoted words found in a source (ignoring case, spacing and the styles of quotation
+// marks, apostrophes and dashes), or a number that matches its run. A
 // model's reading backed by words found in a source is amber, beside the passage; not
 // found is neutral, never red.
 
@@ -177,7 +178,8 @@ export function markChecks(html: string, checks: Check[]): string {
 // ---- How a result reads ----
 
 /** now: checking; verified: code established it; reading: a model's reading of a passage
- *  found word for word, or a number that does not match; none: nothing found or failed. */
+ *  in which its quoted words were found, or a number that does not match; none: nothing
+ *  found or failed. */
 export type CheckTone = "now" | "verified" | "reading" | "none";
 
 export function toneOf(check: Pick<Check, "status" | "outcome">): CheckTone {
@@ -233,6 +235,9 @@ export function placeOf(source: CheckSource | undefined): string {
   return source.section || "";
 }
 
+/** How quoted words are matched (api/src/notebook/quotes.rs, normalize). */
+const MATCHING = ", ignoring case, spacing and the styles of quotation marks, apostrophes and dashes";
+
 /** What the result established, and what it did not, in plain words. */
 export function explanation(check: Check): string {
   if (check.status === "running") return "Chat is looking through this chat’s sources. You can keep reading.";
@@ -242,9 +247,9 @@ export function explanation(check: Check): string {
   const asideNote = check.result.setAside ? ` A model pointed to a passage, but its quoted words are not in that source, so its reading was set aside.` : "";
   switch (check.outcome) {
     case "quote_found":
-      return "Chat found the quoted words, character for character, in this chat’s sources. That shows they are in the source, not who said them or that they are right.";
+      return `Chat found the quoted words in this chat’s sources${MATCHING}. That shows they are in the source, not who said them or that they are right.`;
     case "quote_missing":
-      return "Chat looked for the quoted words, character for character, and did not find them in this chat’s sources. That does not mean they were never said.";
+      return `Chat looked for the quoted words in this chat’s sources${MATCHING}, and did not find them. That does not mean they were never said.`;
     case "run_matches":
       return "Chat compared the number with what the run printed. It matches at the digits written.";
     case "run_differs":

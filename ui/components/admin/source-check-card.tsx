@@ -37,7 +37,7 @@ export function SourceCheckCard({ check: c, onSaved }: { check: SourceCheckSetti
   return (
     <Section
       title="Source check"
-      description="People can select a statement in a reply and press Check this. Chat looks for it in the chat’s own files, collections and research runs, never on the web. Quoted words and run numbers are checked by Chat itself; anything else is read by a model, and its reading is shown only beside a passage Chat found word for word."
+      description="People can select a statement in a reply and press Check this. Chat looks for it in the chat’s own files, collections and research runs, never on the web. Quoted words and run numbers are checked by Chat itself, the words ignoring case, spacing and the styles of quotation marks, apostrophes and dashes; anything else is read by a model, and its reading is shown only beside a passage in which Chat found the words the model quotes."
       actions={<Pill tone={c.enabled ? "accent" : ""}>{c.enabled ? "On" : "Off"}</Pill>}
     >
       <form onSubmit={onSubmit} className="grid gap-4">
@@ -62,7 +62,7 @@ export function SourceCheckCard({ check: c, onSaved }: { check: SourceCheckSetti
         </datalist>
         <TextField
           id="check-daily"
-          label="Checks a day, for one person"
+          label="Checks started a day, for one person"
           type="number"
           min={1}
           max={10000}

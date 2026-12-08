@@ -431,6 +431,32 @@ async fn writing_on_the_server_keeps_to_the_folder_and_its_limits(pool: PgPool) 
     .await
     .unwrap_err();
     assert_eq!(err.0, StatusCode::BAD_REQUEST, "not a PNG");
+    // LaTeX places PNG, JPEG and PDF: an EPS or an SVG is refused with what to do.
+    for (name, bytes, says) in [
+        ("plot.eps", &b"%!PS-Adobe-3.0 EPSF-3.0"[..], "An EPS figure"),
+        (
+            "plot.svg",
+            &b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"[..],
+            "LaTeX cannot place an SVG",
+        ),
+        (
+            "plot.gif",
+            &b"GIF89a"[..],
+            "A figure is a PNG, JPEG or PDF file",
+        ),
+    ] {
+        let err = paper::add_figure(
+            &pool,
+            &ana.who,
+            &paper,
+            &format!("paper/figures/{name}"),
+            bytes.to_vec(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST, "{name}");
+        assert!(err.1.starts_with(says), "{name}: {}", err.1);
+    }
     let added = paper::add_figure(
         &pool,
         &ana.who,

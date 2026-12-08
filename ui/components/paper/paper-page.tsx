@@ -32,7 +32,7 @@ import {
   deleteComment,
   discardDraft,
   fetchFile,
-  FIGURE_TYPES,
+  figureTypes,
   type FileDetail,
   LIMITS,
   type NumberFix,
@@ -459,7 +459,9 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
     const chosen = fileList?.[0];
     if (!chosen) return;
     const ext = chosen.name.split(".").pop()?.toLowerCase() || "";
-    if (!FIGURE_TYPES.includes(ext)) return toast("A figure is a PNG, JPEG, PDF, SVG or EPS file");
+    if (ext === "eps") return toast("An EPS figure cannot be built here. Save it as a PDF and add that.");
+    if (ext === "svg" && paper.format !== "marp") return toast("LaTeX cannot place an SVG figure. Save it as a PDF and add that.");
+    if (!figureTypes(paper.format).includes(ext)) return toast(paper.format === "marp" ? "A figure is a PNG, JPEG, PDF or SVG file" : "A figure is a PNG, JPEG or PDF file");
     if (chosen.size > LIMITS.figure) return toast("A figure may be up to 10 MB");
     const name = chosen.name.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+/, "");
     const target = paper.folder ? `${paper.folder}/figures/${name}` : `figures/${name}`;
@@ -744,7 +746,7 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
-            <input ref={figureInput} type="file" className="hidden" accept={FIGURE_TYPES.map((t) => `.${t}`).join(",")} onChange={(e) => void addFigure(e.target.files).finally(() => (e.target.value = ""))} />
+            <input ref={figureInput} type="file" className="hidden" accept={figureTypes(paper.format).map((t) => `.${t}`).join(",")} onChange={(e) => void addFigure(e.target.files).finally(() => (e.target.value = ""))} />
           </div>
         </div>
         {!marp && !st?.canBuild.ok && st?.canBuild.reason && <p className="px-1.5 text-xs text-muted-foreground">{st.canBuild.reason}</p>}

@@ -184,7 +184,10 @@ export interface Comment {
 
 /** The limits the API keeps to (api/src/paper). */
 export const LIMITS = { title: 200, comment: 2000, openComments: 500, papers: 10, text: 500_000, figure: 10 * 1024 * 1024 } as const;
-export const FIGURE_TYPES = ["png", "jpg", "jpeg", "pdf", "svg", "eps"];
+/** The figures a paper's folder takes: LaTeX places PNG, JPEG and PDF; a Marp deck, drawn by the browser, also an SVG. */
+export function figureTypes(format: string | null | undefined): string[] {
+  return format === "marp" ? ["png", "jpg", "jpeg", "pdf", "svg"] : ["png", "jpg", "jpeg", "pdf"];
+}
 
 const enc = encodeURIComponent;
 export const papersPath = (projectId: string) => `/api/projects/${enc(projectId)}/papers`;

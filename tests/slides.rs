@@ -185,6 +185,35 @@ async fn deck(pool: &PgPool, who: &Person, project: Uuid, format: &str) -> paper
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_marp_deck_takes_an_svg_figure_and_a_beamer_deck_does_not(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let p = project(&pool, &ana, &[]).await;
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec();
+    let beamer = deck(&pool, &ana, p, "beamer").await;
+    let err = paper::add_figure(
+        &pool,
+        &ana.who,
+        &beamer,
+        "slides/figures/plot.svg",
+        svg.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.1.starts_with("LaTeX cannot place an SVG"), "{}", err.1);
+    let marp = deck(&pool, &ana, p, "marp").await;
+    let added = paper::add_figure(
+        &pool,
+        &ana.who,
+        &marp,
+        &format!("{}/figures/plot.svg", marp.folder),
+        svg,
+    )
+    .await
+    .unwrap();
+    assert_eq!(added["path"], format!("{}/figures/plot.svg", marp.folder));
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn slides_start_from_a_beamer_or_a_marp_deck_beside_papers(pool: PgPool) {
     let ana = person(&pool, "Ana").await;
     let p = project(&pool, &ana, &[]).await;

@@ -16,7 +16,7 @@ pub const MAX_TEXT: usize = 500_000;
 /// The most a figure may hold.
 pub const MAX_FIGURE: usize = 10 * 1024 * 1024;
 /// The kinds of file a paper's figures may be.
-pub const FIGURE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "pdf", "svg", "eps"];
+pub const FIGURE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "pdf", "svg"];
 /// The longest path written.
 const MAX_PATH: usize = 1000;
 
@@ -481,7 +481,7 @@ mod tests {
         assert!(check_size("paper/main.tex", MAX_TEXT + 1).is_err());
         assert!(check_size("paper/fig.PNG", MAX_TEXT + 1).is_ok());
         assert!(check_size("paper/fig.pdf", MAX_FIGURE).is_ok());
-        assert!(check_size("paper/fig.eps", MAX_FIGURE + 1).is_err());
+        assert!(check_size("paper/fig.svg", MAX_FIGURE + 1).is_err());
         assert!(is_figure("a/b.JPEG") && !is_figure("a/b.tex"));
     }
 }

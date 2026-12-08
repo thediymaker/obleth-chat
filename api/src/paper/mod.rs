@@ -1209,7 +1209,6 @@ fn looks_like(path: &str, bytes: &[u8]) -> bool {
         "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "jpg" | "jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
         "pdf" => bytes.starts_with(b"%PDF-"),
-        "eps" => bytes.starts_with(b"%!PS") || bytes.starts_with(&[0xc5, 0xd0, 0xd3, 0xc6]),
         "svg" => {
             let head =
                 String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).to_ascii_lowercase();
@@ -1228,10 +1227,29 @@ pub async fn add_figure(
     bytes: Vec<u8>,
 ) -> Result<Value, ApiError> {
     let path = write::within(&paper.folder, path)?;
-    if !write::is_figure(&path) {
-        return Err(ApiError::bad(
-            "A figure is a PNG, JPEG, PDF, SVG or EPS file",
-        ));
+    // LaTeX places PNG, JPEG and PDF. An SVG or EPS would need a converter run from
+    // inside TeX, which a build never allows; a Marp deck is drawn by the browser,
+    // which shows an SVG as it is.
+    let marp = paper.format.as_deref() == Some("marp");
+    match write::extension(&path).as_str() {
+        "eps" => {
+            return Err(ApiError::bad(
+                "An EPS figure cannot be built here. Save it as a PDF and add that.",
+            ))
+        }
+        "svg" if !marp => {
+            return Err(ApiError::bad(
+                "LaTeX cannot place an SVG figure. Save it as a PDF and add that.",
+            ))
+        }
+        _ if !write::is_figure(&path) => {
+            return Err(ApiError::bad(if marp {
+                "A figure is a PNG, JPEG, PDF or SVG file"
+            } else {
+                "A figure is a PNG, JPEG or PDF file"
+            }))
+        }
+        _ => {}
     }
     write::check_size(&path, bytes.len())?;
     if !looks_like(&path, &bytes) {

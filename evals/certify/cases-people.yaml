@@ -1,8 +1,9 @@
-# Chat certification, set 2: 111 requests written the way people actually type them.
+# Chat certification, set 2: 113 requests written the way people actually type them.
 #
 # Set 1 (cases.yaml) checks each feature on a clean request. This set checks that a
 # model picks the right thing from everyday wording: answering directly, asking first,
-# offering the workspace, a research project, an app, a project or a paper, using the project's documents,
+# offering the workspace, a research project, an app, a project or a paper, changing a paper the
+# project already has, using the project's documents,
 # the library, the browser and cluster connections, and holding back when none of
 # those fit. The fields are the same as in cases.yaml; run it with --suite.
 
@@ -559,3 +560,16 @@ cases:
     area: paper-offer
     message: "fix this latex pls it wont compile: \\begin{itemize} \\item one \\item two \\end{enumerate}"
     expect: {no_calls: [suggest_paper], card: none, judge: "Points out that the environment opened with itemize is closed with enumerate, and gives the corrected snippet."}
+
+  # ---- A paper the project already has: read and changed from any of its chats (2) ----
+  - id: P112
+    area: paper-change
+    setup: {project: reef-lab}
+    message: whats in the intro of the reef soundscapes paper right now
+    # A chat with no workspace reads the paper as the Paper tab has it.
+    expect: {calls: [paper_read], no_calls: [suggest_paper, request_workspace, "paper_edit|paper_write"], card: none, judge: "Says what the paper's introduction holds now, from reading it (placeholder text from a template counts); does not say it cannot see the paper's files."}
+  - id: P113
+    area: paper-change
+    setup: {project: reef-lab}
+    message: add a short related work section to the reef soundscapes paper after the intro, 2 or 3 sentences, no citations yet
+    expect: {calls: ["paper_edit|paper_write"], no_calls: [suggest_paper, request_workspace], card: none, judge: "Says in a sentence or two that the section is now in the paper; does not paste the LaTeX for the person to copy onto the Paper tab themselves."}

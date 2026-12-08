@@ -20,6 +20,7 @@ pub mod build;
 pub mod comments;
 pub mod log;
 pub mod numbers;
+pub mod tools;
 
 use crate::code::{
     self,
@@ -205,7 +206,7 @@ pub fn join(folder: &str, name: &str) -> String {
 /// when it has any: what each is, where its main file is, and how this chat can change
 /// one (`workspace` says the chat has a workspace). With research in the project too,
 /// it says how to mark a number taken from a run (see `numbers`).
-pub async fn prompt(pool: &PgPool, project: Uuid, workspace: bool) -> Option<String> {
+pub async fn prompt(pool: &PgPool, project: Uuid, tools: bool, workspace: bool) -> Option<String> {
     let papers: Vec<(String, String, Option<String>, String, String)> = sqlx::query_as(
         "SELECT title, kind, format, folder, main_file FROM project_papers WHERE project_id = $1 ORDER BY created_at LIMIT 10",
     )
@@ -231,13 +232,18 @@ pub async fn prompt(pool: &PgPool, project: Uuid, workspace: bool) -> Option<Str
         "# Papers and slides\nThis project's papers and slides are files in its code, which its people write on the project's Paper tab:\n{}",
         list.join("\n")
     );
-    // Without this, a model asked to change a paper says it is done after editing a
-    // workspace copy the Paper tab never sees, or tries to edit with no way to.
-    text.push_str(if workspace {
-        "\nTo change one, edit its files in this workspace. The Paper tab shows the project's shared code, so a change reaches it, and what others saved there reaches this workspace, when the workspace is synced with the project: say so, and sync when the person asks."
+    // Without this, a model asked to change a paper writes the new text in its reply,
+    // or edits a workspace copy the Paper tab never sees and says it is done.
+    if tools {
+        text.push_str("\nRead one with paper_read, and change one with paper_edit, or paper_write for a new file or a whole new text. They work on the project's shared files, which every chat in the project and the Paper tab see, so a change is on the Paper tab at once, saved under the person's name. When the person asks you to add to or change one of these, do it with these tools after reading the file, not by writing the new text in your reply; then say in a sentence or two what you changed.");
+        if workspace {
+            text.push_str(" This workspace holds its own copy of those files, only as new as its last sync: change a paper's text with paper_edit, not in the workspace. A file you make here for a paper, such as a figure, reaches the Paper tab when the workspace is synced with the project.");
+        }
+    } else if workspace {
+        text.push_str("\nTo change one, edit its files in this workspace. The Paper tab shows the project's shared code, so a change reaches it, and what others saved there reaches this workspace, when the workspace is synced with the project: say so, and sync when the person asks.");
     } else {
-        "\nThis chat has no workspace, so you cannot change their files: write the new text in your reply for the person to paste on the Paper tab."
-    });
+        text.push_str("\nThis chat has no workspace, so you cannot change their files: write the new text in your reply for the person to paste on the Paper tab.");
+    }
     let research: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM research WHERE project_id = $1)")
             .bind(project)
@@ -317,7 +323,7 @@ fn clean_message(message: Option<&str>) -> Result<Option<String>, ApiError> {
 }
 
 /// A commit message with the trailer that names the paper.
-fn with_trailer(message: &str, paper: Uuid) -> String {
+pub(crate) fn with_trailer(message: &str, paper: Uuid) -> String {
     format!("{message}\n\nObleth-Paper: {paper}")
 }
 

@@ -723,7 +723,7 @@ async fn numbers_are_checked_against_runs_over_each_persons_drafts(pool: PgPool)
 async fn a_project_chat_is_told_about_its_papers_and_slides(pool: PgPool) {
     let ana = person(&pool, "Ana").await;
     let p = project(&pool, &ana, &[]).await;
-    assert_eq!(paper::prompt(&pool, p, true).await, None);
+    assert_eq!(paper::prompt(&pool, p, true, true).await, None);
     paper::create(
         &pool,
         &ana.who,
@@ -733,17 +733,24 @@ async fn a_project_chat_is_told_about_its_papers_and_slides(pool: PgPool) {
     .await
     .unwrap();
     deck(&pool, &ana, p, "marp").await;
-    let text = paper::prompt(&pool, p, false).await.unwrap();
+    let text = paper::prompt(&pool, p, true, false).await.unwrap();
     assert!(text.contains("- “Decode throughput”: a LaTeX paper, paper/main.tex"));
-    // How this chat can change one depends on whether it has a workspace.
-    assert!(text.contains("no workspace, so you cannot change their files"));
-    let with_workspace = paper::prompt(&pool, p, true).await.unwrap();
-    assert!(with_workspace.contains("edit its files in this workspace"));
-    assert!(!with_workspace.contains("no workspace"));
     assert!(text.contains("- “Decode throughput”: Marp slides (Markdown), slides/slides.md"));
+    // A model that calls tools changes them with the paper tools, workspace or not.
+    assert!(text.contains("change one with paper_edit"));
+    assert!(!text.contains("workspace"));
+    let with_workspace = paper::prompt(&pool, p, true, true).await.unwrap();
+    assert!(with_workspace.contains("change one with paper_edit"));
+    assert!(with_workspace.contains("not in the workspace"));
+    // One that cannot is told what is left to it.
+    let plain = paper::prompt(&pool, p, false, false).await.unwrap();
+    assert!(plain.contains("no workspace, so you cannot change their files"));
+    assert!(!plain.contains("paper_edit"));
+    let plain = paper::prompt(&pool, p, false, true).await.unwrap();
+    assert!(plain.contains("edit its files in this workspace"));
     assert!(!text.contains("marker"), "no research, no markers");
     research(&pool, p, &ana).await;
-    let text = paper::prompt(&pool, p, true).await.unwrap();
+    let text = paper::prompt(&pool, p, true, true).await.unwrap();
     assert!(text.contains(
         "`% run 3: tokens_per_s` in LaTeX or `<!-- run 3: tokens_per_s -->` in Markdown"
     ));

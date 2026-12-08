@@ -900,6 +900,265 @@ struct FakePod {
     exit: &'static str,
 }
 
+/// What a chat in the project does to a paper with its tools, as the turn loop calls
+/// them: no workspace is involved, and the Paper tab's own routes show the result.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_chat_in_the_project_reads_and_changes_a_paper(pool: PgPool) {
+    use paper::tools;
+    let ana = person(&pool, "Ana").await;
+    let ben = person(&pool, "Ben").await;
+    let eve = person(&pool, "Eve").await;
+    let p = project(&pool, &ana, &[&ben]).await;
+    let paper = start(&pool, &ana, p, "article").await;
+    let chat = Uuid::new_v4();
+    let started = main_of(&pool, p).await;
+    let run = |who: &Person, name: &'static str, args: Value| {
+        let (pool, who) = (pool.clone(), who.who.clone());
+        async move { tools::call(&pool, &who, p, chat, false, name, &args.to_string()).await }
+    };
+
+    // Another member's chat sees the paper Ana started, and reads it as saved.
+    let listed = run(&ben, tools::READ, json!({})).await;
+    assert!(listed.ok, "{}", listed.output);
+    assert!(listed
+        .output
+        .contains("“Decode throughput”, a LaTeX paper, main file paper/main.tex"));
+    assert!(listed.output.contains("- paper/main.tex (text, "));
+    assert!(listed.output.contains("- paper/refs.bib (text, "));
+    let read = run(&ben, tools::READ, json!({"path": "paper/main.tex"})).await;
+    assert!(read.ok, "{}", read.output);
+    assert!(read.output.starts_with("1: "), "{}", read.output);
+    assert!(read.output.contains("\\section{Introduction}"));
+    assert_eq!(read.summary, "Read paper/main.tex");
+    assert!(read.paper.is_none());
+    // A path without the folder is the only paper's.
+    let short = run(&ben, tools::READ, json!({"path": "refs.bib", "limit": 3})).await;
+    assert!(
+        short.ok && short.output.contains("Use offset=4 to read on"),
+        "{}",
+        short.output
+    );
+    assert_eq!(main_of(&pool, p).await, started, "reading saves nothing");
+
+    // A change is one commit by the person whose chat it is, on the files the Paper
+    // tab shows, and the history leads back to the paper and the chat.
+    let edited = run(
+        &ben,
+        tools::EDIT,
+        json!({"path": "paper/main.tex", "old_text": "\\section{Introduction}",
+            "new_text": "\\section{Introduction}\nReefs are loud.", "message": "Say that reefs are loud"}),
+    )
+    .await;
+    assert!(edited.ok, "{}", edited.output);
+    assert!(edited
+        .output
+        .contains("Saved paper/main.tex to the project: the Paper tab shows it now."));
+    assert!(edited.output.contains("presses Build"));
+    assert!(!edited.output.contains("workspace"));
+    assert_eq!(edited.summary, "Edited paper/main.tex");
+    assert_eq!(edited.detail, "-1 +2 lines");
+    let link = edited.paper.unwrap();
+    assert_eq!(link["id"], json!(paper.id));
+    assert_eq!(link["projectId"], json!(p));
+    assert_eq!(link["path"], "paper/main.tex");
+    let after_edit = main_of(&pool, p).await;
+    assert_ne!(after_edit, started);
+    let log = git(
+        &pool,
+        p,
+        &["log", "-1", "--format=%an|%s|%(trailers:key=Obleth-Paper,valueonly,separator=)|%(trailers:key=Obleth-Chat,valueonly,separator=)"],
+    )
+    .await;
+    assert_eq!(
+        log.trim(),
+        format!("Ben|Say that reefs are loud|{}|{chat}", paper.id)
+    );
+    assert_eq!(
+        git(
+            &pool,
+            p,
+            &["rev-list", "--count", &format!("{started}..main")]
+        )
+        .await
+        .trim(),
+        "1"
+    );
+    let app = app(&pool).await;
+    let (_, file) = call(
+        &app,
+        &ana,
+        "GET",
+        &format!(
+            "/api/projects/{p}/papers/{}/file?path=paper/main.tex",
+            paper.id
+        ),
+        json!(null),
+    )
+    .await;
+    assert_eq!(file["main"]["sha"], json!(after_edit));
+    assert!(file["main"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("\\section{Introduction}\nReefs are loud.\n"));
+
+    // A new file goes in the paper's folder, and its text ends with a newline.
+    let written = run(
+        &ben,
+        tools::WRITE,
+        json!({"path": "sections/related.tex", "content": "\\section{Related work}"}),
+    )
+    .await;
+    assert!(written.ok, "{}", written.output);
+    assert_eq!(written.summary, "Wrote paper/sections/related.tex");
+    assert_eq!(
+        git(&pool, p, &["show", "main:paper/sections/related.tex"]).await,
+        "\\section{Related work}\n"
+    );
+    assert_eq!(
+        git(&pool, p, &["log", "-1", "--format=%s"]).await.trim(),
+        "Add paper/sections/related.tex"
+    );
+    // The same text again changes nothing and makes no commit.
+    let at = main_of(&pool, p).await;
+    let again = run(
+        &ben,
+        tools::WRITE,
+        json!({"path": "paper/sections/related.tex", "content": "\\section{Related work}\n"}),
+    )
+    .await;
+    assert!(
+        again.ok && again.output.contains("nothing changed") && again.paper.is_none(),
+        "{}",
+        again.output
+    );
+    assert_eq!(main_of(&pool, p).await, at);
+
+    // What it refuses, each with what to do instead, and nothing is saved.
+    for (name, args, why) in [
+        (
+            tools::WRITE,
+            json!({"path": "paper/figs/plot.png", "content": "x"}),
+            "is a figure",
+        ),
+        (
+            tools::WRITE,
+            json!({"path": "paper/run.sh", "content": "x"}),
+            "not a kind of text file",
+        ),
+        (
+            tools::WRITE,
+            json!({"path": "paper/../../x.tex", "content": "x"}),
+            "inside the paper's folder",
+        ),
+        (
+            tools::WRITE,
+            json!({"path": "paper/.git/x.tex", "content": "x"}),
+            "inside the paper's folder",
+        ),
+        (
+            tools::WRITE,
+            json!({"path": "paper/big.tex", "content": "x".repeat(write::MAX_TEXT + 1)}),
+            "500,000 bytes",
+        ),
+        (
+            tools::WRITE,
+            json!({"content": "x"}),
+            "Give the file's path",
+        ),
+        (
+            tools::EDIT,
+            json!({"path": "paper/main.tex", "old_text": "", "new_text": "x"}),
+            "use paper_write",
+        ),
+        (
+            tools::EDIT,
+            json!({"path": "paper/main.tex", "old_text": "\\section{Nowhere}", "new_text": "x"}),
+            "with paper_read",
+        ),
+        (
+            tools::EDIT,
+            json!({"path": "paper/main.tex", "old_text": "\\section", "new_text": "\\sect"}),
+            "appears",
+        ),
+        (
+            tools::EDIT,
+            json!({"path": "paper/none.tex", "old_text": "a", "new_text": "b"}),
+            "Create it with paper_write",
+        ),
+        (
+            tools::READ,
+            json!({"path": "paper/none.tex"}),
+            "There is no paper/none.tex",
+        ),
+    ] {
+        let refused = run(&ben, name, args.clone()).await;
+        assert!(!refused.ok, "{name} {args}");
+        assert!(
+            refused.output.starts_with("Error: ") && refused.output.contains(why),
+            "{name}: {}",
+            refused.output
+        );
+        assert!(refused.paper.is_none());
+    }
+    let bad = tools::call(&pool, &ben.who, p, chat, false, tools::EDIT, "not json").await;
+    assert!(!bad.ok);
+    assert_eq!(main_of(&pool, p).await, at);
+
+    // Someone outside the project gets nothing, whatever project their chat names.
+    let outside = run(&eve, tools::READ, json!({"path": "paper/main.tex"})).await;
+    assert!(
+        !outside.ok && outside.output.contains("no paper"),
+        "{}",
+        outside.output
+    );
+    let outside = run(
+        &eve,
+        tools::WRITE,
+        json!({"path": "paper/main.tex", "content": "gone"}),
+    )
+    .await;
+    assert!(!outside.ok);
+    assert_eq!(main_of(&pool, p).await, at);
+
+    // Ana has unsaved typing on the Paper tab; her chat's change is saved beside it,
+    // says so, and her Save combines the two.
+    let text = git(&pool, p, &["show", "main:paper/main.tex"]).await;
+    draft(
+        &pool,
+        &paper,
+        &ana,
+        "paper/main.tex",
+        &at,
+        &text.replace("\\section{Conclusion}", "\\section{Conclusions}"),
+    )
+    .await;
+    let with_draft = tools::call(
+        &pool,
+        &ana.who,
+        p,
+        chat,
+        true,
+        tools::EDIT,
+        &json!({"path": "paper/main.tex", "old_text": "Reefs are loud.", "new_text": "Reefs are very loud."}).to_string(),
+    )
+    .await;
+    assert!(with_draft.ok, "{}", with_draft.output);
+    assert!(with_draft.output.contains("unsaved changes of their own"));
+    assert!(with_draft
+        .output
+        .contains("This workspace's copy of the file changes at its next sync."));
+    assert_eq!(
+        git(&pool, p, &["log", "-1", "--format=%an|%s"])
+            .await
+            .trim(),
+        "Ana|Update paper/main.tex"
+    );
+    let saved = save(&pool, &ana, &paper, &[]).await;
+    assert_eq!(saved["state"], "saved", "{saved}");
+    let text = git(&pool, p, &["show", "main:paper/main.tex"]).await;
+    assert!(text.contains("Reefs are very loud.") && text.contains("\\section{Conclusions}"));
+}
+
 fn tar_of(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     for (name, data) in files {

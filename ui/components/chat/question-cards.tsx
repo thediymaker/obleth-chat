@@ -5,7 +5,8 @@
 // workspace (request_workspace), to set the chat up for research (suggest_research),
 // to make an app (suggest_app), to start a project for the chat (suggest_project) and
 // to start a paper or slides on a project's Paper tab (suggest_paper).
-// Only the newest reply's card can be answered.
+// Only the newest reply's card can be answered. PaperChanges is not a question: it
+// names the papers a reply changed (paper_edit, paper_write) and links to the tab.
 
 import { useQueryClient } from "@tanstack/react-query";
 import { Box, Check, CircleHelp, FlaskConical, Folder, ScrollText, Sparkles, Terminal } from "lucide-react";
@@ -13,6 +14,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { researchAllowed, startResearch } from "@/components/research/start";
 import { Button } from "@/components/ui/button";
+import { paperKeys } from "@/components/paper/api";
 import { conversationProjectId } from "@/components/projects/api";
 import { useChatProject } from "@/components/projects/chat-project";
 import { NewProjectDialog } from "@/components/projects/project-dialog";
@@ -522,6 +524,50 @@ export function AppOffer({ m, index }: { m: Message; index: number }) {
         {entry.documents ? ", with a collection for its documents" : ""}. Try it, change it and publish it from the project’s App tab.
       </p>
     </Offer>
+  );
+}
+
+/** The papers a reply saved changes to, each with its files and a link to the Paper tab. */
+export function paperChanges(m?: Message) {
+  const papers = new Map<string, { id: string; projectId: string; title: string; slides: boolean; paths: string[] }>();
+  for (const e of activityOf(m)) {
+    const saved = (e.tool === "paper_edit" || e.tool === "paper_write") && e.status === "completed";
+    const paper = e.paper as { id?: unknown; projectId?: unknown; title?: unknown; kind?: unknown; path?: unknown } | undefined;
+    if (!saved || !paper || typeof paper.id !== "string" || typeof paper.projectId !== "string") continue;
+    const found = papers.get(paper.id) || { id: paper.id, projectId: paper.projectId, title: String(paper.title || ""), slides: paper.kind === "slides", paths: [] };
+    if (typeof paper.path === "string" && paper.path && !found.paths.includes(paper.path)) found.paths.push(paper.path);
+    papers.set(paper.id, found);
+  }
+  return [...papers.values()];
+}
+
+export function PaperChanges({ m }: { m: Message }) {
+  const client = useQueryClient();
+  const changes = paperChanges(m);
+  const seen = changes.map((c) => `${c.projectId}/${c.id}`).join(" ");
+  // The Paper tab then reads the paper again when the person opens it from here.
+  useEffect(() => {
+    for (const key of seen.split(" ").filter(Boolean)) {
+      const [projectId, id] = key.split("/") as [string, string];
+      client.invalidateQueries({ queryKey: paperKeys.state(projectId, id) });
+    }
+  }, [client, seen]);
+  return (
+    <>
+      {changes.map((c) => (
+        <Closed key={c.id} icon={ScrollText}>
+          <p>
+            <strong className="font-medium">{c.slides ? "Slides" : "Paper"}</strong> {c.title}
+          </p>
+          <p className="text-faint">
+            Saved {c.paths.length > 2 ? `${c.paths.length} files` : c.paths.join(" and ")} to the project.{" "}
+            <Link className="underline underline-offset-2" href={`/projects/${c.projectId}/paper?paper=${c.id}`}>
+              Open the Paper tab
+            </Link>
+          </p>
+        </Closed>
+      ))}
+    </>
   );
 }
 

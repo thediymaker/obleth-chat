@@ -37,7 +37,7 @@ import { MemoryCards } from "@/components/memory/memory-cards";
 import { conversationProjectId } from "@/components/projects/api";
 import { PersonAvatar } from "@/components/manage/kit";
 import { codeTitle, Markdown } from "./markdown-view";
-import { AppOffer, ModelOffer, PaperOffer, ProjectOffer, QuestionCard, ResearchOffer, WorkspaceOffer } from "./question-cards";
+import { AppOffer, ModelOffer, PaperChanges, PaperOffer, ProjectOffer, QuestionCard, ResearchOffer, WorkspaceOffer } from "./question-cards";
 import { SteerForm, TurnAfter, TurnBefore } from "./turn-view";
 
 function IconButton({ label, onClick, children, pressed, disabled, ...rest }: { label: string; onClick: () => void; children: React.ReactNode; pressed?: boolean; disabled?: boolean; [key: string]: unknown }) {
@@ -528,6 +528,7 @@ export const MessageView = memo(
               <AppOffer m={m} index={index} />
               <ProjectOffer m={m} index={index} />
               <PaperOffer m={m} index={index} />
+              <PaperChanges m={m} />
               <ModelOffer m={m} index={index} />
               <CompareCard m={m} />
               <BrowserCard m={m} index={index} isLast={isLast} streaming={store.streaming} />

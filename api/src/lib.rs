@@ -1321,9 +1321,14 @@ async fn run_generation(
         preamble.push(research::tools::prompt(&s.store.pool, standing, sandbox).await);
     }
     // A project's papers and slides are named, with how to mark a run's number in them.
+    // A model that calls tools reads and changes them there, workspace or not.
+    let mut paper_tools = false;
     if let Some(project) = &project {
-        if let Some(papers) = paper::prompt(&s.store.pool, project.id, workspace.is_some()).await {
+        if let Some(papers) =
+            paper::prompt(&s.store.pool, project.id, asks, workspace.is_some()).await
+        {
             preamble.push(papers);
+            paper_tools = asks;
         }
     }
     let research_tools = matches!(
@@ -1390,7 +1395,7 @@ async fn run_generation(
     };
     let (paper_here, paper_files) = (project.is_some(), workspace.is_some());
     if offers_paper {
-        preamble.push(questions::paper_prompt(paper_files));
+        preamble.push(questions::paper_prompt(paper_files, paper_tools));
     }
     let memory_learns = memory_turn.as_ref().is_some_and(|m| m.learns());
     if let Some(prompt) = knowledge_turn
@@ -1477,6 +1482,9 @@ async fn run_generation(
     }
     if log_tool {
         tools.push(project_log::definition());
+    }
+    if paper_tools {
+        tools.extend(paper::tools::definitions());
     }
     if let Some(run) = routine.as_ref().filter(|_| routine_tools) {
         tools.extend(run.definitions());
@@ -1583,6 +1591,7 @@ async fn run_generation(
         let mut drops = 0;
         let mut overthinks = 0;
         let mut log_reads = 0;
+        let mut paper_changes = 0;
         // Files changed since the model last ran something, and whether Chat has
         // already asked it to check its work this turn.
         let mut unchecked = false;
@@ -2051,6 +2060,7 @@ async fn run_generation(
                 c.name != knowledge::chat::TOOL
                     && c.name != knowledge::chat::SAVE_TOOL
                     && c.name != project_log::TOOL
+                    && !paper::tools::is_tool(&c.name)
                     && c.name != questions::TOOL
                     && c.name != questions::WORKSPACE_TOOL
                     && c.name != questions::RESEARCH_TOOL
@@ -2412,6 +2422,44 @@ async fn run_generation(
                     record(&mut activity, &entry, false);
                     emit(&mut tx, "tool", entry);
                     tool_result(&mut payload, &call.id, read.output);
+                    continue;
+                }
+                if paper::tools::is_tool(&call.name) {
+                    let Some(project) = project.as_ref().filter(|_| paper_tools) else {
+                        tool_result(&mut payload, &call.id, no_such_tool(&call.name));
+                        continue;
+                    };
+                    if paper::tools::changes(&call.name) {
+                        if paper_changes >= paper::tools::MAX_CHANGES {
+                            tool_result(&mut payload, &call.id, format!("That is {} changes to the project's papers, the most for one answer. Tell the person what is done and what is left.", paper::tools::MAX_CHANGES));
+                            continue;
+                        }
+                        paper_changes += 1;
+                    }
+                    let mut entry = json!({"id":call.id,"tool":call.name,"summary":paper::tools::doing(&call.name, &call.arguments),"status":"running","startedAt":chrono::Utc::now()});
+                    record(&mut activity, &entry, true);
+                    emit(&mut tx, "tool", entry.clone());
+                    let began = Instant::now();
+                    let called = paper::tools::call(
+                        &s.store.pool,
+                        &user,
+                        project.id,
+                        id,
+                        workspace.is_some(),
+                        &call.name,
+                        &call.arguments,
+                    )
+                    .await;
+                    entry["status"] = json!(if called.ok { "completed" } else { "error" });
+                    entry["summary"] = json!(called.summary);
+                    entry["detail"] = json!(called.detail);
+                    if let Some(paper) = called.paper {
+                        entry["paper"] = paper;
+                    }
+                    entry["durationMs"] = json!(began.elapsed().as_millis() as u64);
+                    record(&mut activity, &entry, false);
+                    emit(&mut tx, "tool", entry);
+                    tool_result(&mut payload, &call.id, called.output);
                     continue;
                 }
                 if call.name == knowledge::chat::TOOL {

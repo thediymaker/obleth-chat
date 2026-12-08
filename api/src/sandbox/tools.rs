@@ -650,7 +650,12 @@ async fn edit(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolResult {
 }
 
 /// Shows a window of a file with line numbers, as much as fits in one tool result.
-fn numbered(text: &str, offset: usize, limit: usize, truncated: bool) -> (String, String) {
+pub(crate) fn numbered(
+    text: &str,
+    offset: usize,
+    limit: usize,
+    truncated: bool,
+) -> (String, String) {
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
     if total == 0 {
@@ -698,7 +703,7 @@ fn numbered(text: &str, offset: usize, limit: usize, truncated: bool) -> (String
 /// Replaces old with new: an exact match first, then a match that ignores the
 /// line-number prefixes read_file adds, then one that ignores indentation and
 /// trailing spaces line by line. Unless all is set the match must be unique.
-fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<String, String> {
+pub(crate) fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<String, String> {
     let unique = |count: usize| -> Result<(), String> {
         match count {
             0 => Err(String::new()),

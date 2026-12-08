@@ -212,8 +212,11 @@ const MAX_PAPER_TEXT: usize = crate::code::write::MAX_TEXT;
 /// Said in the system prompt while the tool is offered: without it, models take a paper
 /// for LaTeX to write out in the reply, ask which compiler to use, and never mention
 /// the Paper tab. `workspace` adds how files already written there get to the tab.
-pub fn paper_prompt(workspace: bool) -> String {
+pub fn paper_prompt(workspace: bool, existing: bool) -> String {
     let mut prompt = String::from("Chat has a place for papers and slides: a project's Paper tab, where a LaTeX paper or a talk's slides (Beamer, or Marp in Markdown) are files in the project's code that everyone in the project writes, builds to a PDF and discusses in comments in the margin. When the person asks you to write, draft or start a paper, an article or report in LaTeX, or slides for a talk, call suggest_paper instead of writing the LaTeX out in your reply: give a title and a template, and the main file's whole text when they said what it is about or asked for a sample. Do not ask which compiler to use: the Paper tab builds with pdfLaTeX, unless one of the main file's first lines is `% !TEX program = xelatex` or `% !TEX program = lualatex`. A question about LaTeX, or a snippet of it, is answered here as usual. If the person turns the card down, write it here.");
+    if existing {
+        prompt.push_str(" That is for starting a new one: a paper or slides this project already has is read and changed with paper_read and paper_edit, with no card.");
+    }
     if workspace {
         prompt.push_str(" A paper or deck you already wrote as files in this workspace goes to the Paper tab as it is: call suggest_paper with main set to its .tex file (or a Marp deck's .md file) and no template or text, and the card's button syncs this workspace with the project first.");
     }
@@ -543,8 +546,11 @@ mod tests {
                 .is_none()
         );
         assert!(paper_definition(true)["function"]["parameters"]["properties"]["main"].is_object());
-        assert!(!paper_prompt(false).contains("main set to"));
-        assert!(paper_prompt(true).contains("main set to"));
+        assert!(!paper_prompt(false, false).contains("main set to"));
+        assert!(paper_prompt(true, false).contains("main set to"));
+        // Where the project has a paper already, starting one is told apart from changing it.
+        assert!(!paper_prompt(false, false).contains("paper_edit"));
+        assert!(paper_prompt(false, true).contains("changed with paper_read and paper_edit"));
     }
 
     #[test]

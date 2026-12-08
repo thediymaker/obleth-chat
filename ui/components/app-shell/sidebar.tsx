@@ -206,7 +206,7 @@ export function Sidebar({ onNavigate, onSearch, onFeedback }: { onNavigate?: () 
         </Link>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <button type="button" className="group/profile flex w-full items-center gap-2.5 border-t border-sidebar-border px-1.5 pt-3 pb-3.5 text-left">
+            <button type="button" className="group/profile flex w-full min-w-0 items-center gap-2.5 border-t border-sidebar-border px-1.5 pt-3 pb-3.5 text-left">
               <PersonAvatar name={name} className="size-7" />
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-md font-medium group-hover/profile:text-foreground">{name}</span>

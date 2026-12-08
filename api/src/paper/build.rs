@@ -17,8 +17,8 @@
 //! Tectonic, the other setting, runs untrusted (shell escape off) and fetches the
 //! packages a paper uses on its first build into the person's volume.
 //!
-//! One build runs at a time for a person. One asked for while another runs waits, and
-//! a newer request takes the waiting one's place, never the running one's. The last
+//! One build runs at a time for a person. One asked for while another runs waits, one
+//! waiting build for each paper, and they run in the order asked for. The last
 //! build per paper and person is kept with its log and problems and its PDF; the
 //! newest build of main with nobody's unsaved text over it is the paper's PDF of main,
 //! which everyone in the project may read.

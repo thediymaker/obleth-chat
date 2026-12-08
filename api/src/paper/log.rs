@@ -4,7 +4,10 @@
 //! Overfull \vbox …`; LaTeX's own warnings (an undefined citation or reference) are only
 //! in the TeX log, wrapped at 79 characters and naming the line but not the file;
 //! BibTeX's are in its .blg file. latexmk with -file-line-error writes errors to the
-//! log as `./main.tex:23: Undefined control sequence.`.
+//! log as `./sections/intro.tex:3: Undefined control sequence.`, unwrapped (the build
+//! sets max_print_line), and a warning's file is the one TeX had open when it wrote it:
+//! TeX Live's log opens a file with `(./sections/intro.tex` and closes it with `)`.
+//! biber's .blg has lines such as `[284] Biber.pm:132> WARN - …`.
 
 use serde::Serialize;
 
@@ -84,9 +87,24 @@ const GENERIC: [&str; 6] = [
     "errors were issued by",
 ];
 
-/// Problems in Tectonic's output.
+/// Problems in what the build printed: Tectonic's output, or xdvipdfmx's.
 fn from_output(stdout: &str, found: &mut Vec<Problem>) {
     for line in stdout.lines() {
+        // XeLaTeX's PDF is made by xdvipdfmx after TeX, which says why it could not.
+        if let Some(rest) = line.strip_prefix("xdvipdfmx:fatal: ") {
+            found.push(problem(None, None, "error", rest));
+            continue;
+        }
+        // latexmk stops a paper whose files change on every run at its repeat limit.
+        if let Some(rest) = line.strip_prefix("Latexmk: Maximum runs of ") {
+            let engine = rest.split_whitespace().next().unwrap_or("TeX");
+            let message = format!(
+                "{engine} ran {} times and what it wrote for the next run still changed each time, so the build stopped",
+                super::build::MAX_RUNS
+            );
+            found.push(problem(None, None, "error", &message));
+            continue;
+        }
         let (severity, rest) = if let Some(rest) = line.strip_prefix("error: ") {
             ("error", rest)
         } else if let Some(rest) = line.strip_prefix("warning: ") {
@@ -145,36 +163,148 @@ fn warning_start(line: &str) -> Option<(&str, &str)> {
 }
 
 /// Warnings that only say a rerun was needed, which Tectonic and latexmk do anyway,
-/// or sum up others already listed.
-const NOTES: [&str; 5] = [
+/// or sum up others already listed; and epstopdf's note that shell escape is off,
+/// which it always is (an EPS figure it cannot convert is an error of its own).
+const NOTES: [&str; 6] = [
     "There were undefined references",
     "There were undefined citations",
     "Label(s) may have changed",
     "Rerun to get",
     "Citation(s) may have changed",
+    "Shell escape feature is not enabled",
 ];
 
-/// The quoted name in a warning such as Citation `key' on page 1 undefined.
+/// The quoted name in a warning such as Citation `key' on page 1 undefined (or
+/// 'key', as newer LaTeX and biblatex write it).
 fn quoted(text: &str) -> Option<String> {
-    let start = text.find('`')? + 1;
+    let start = text.find(['`', '\''])? + 1;
     let end = text[start..].find('\'')? + start;
     Some(text[start..end].to_owned())
 }
 
-/// Problems in the TeX log: file-line errors, and LaTeX's and packages' warnings.
+/// The files TeX has open as the log goes, from `(name` and `)`. Parentheses that
+/// open no file are kept as None so their `)` closes them.
+#[derive(Default)]
+struct Files(Vec<Option<String>>);
+
+impl Files {
+    /// Follows the parentheses of one line.
+    fn read(&mut self, line: &str) {
+        let mut rest = line;
+        while let Some(at) = rest.find(['(', ')']) {
+            if rest[at..].starts_with(')') {
+                self.0.pop();
+                rest = &rest[at + 1..];
+                continue;
+            }
+            let after = &rest[at + 1..];
+            let end = after.find([' ', '(', ')']).unwrap_or(after.len());
+            let name = &after[..end];
+            let is_file = name.starts_with("./")
+                || name.starts_with('/')
+                || name.rsplit_once('.').is_some_and(|(stem, ext)| {
+                    !stem.is_empty()
+                        && (2..=4).contains(&ext.len())
+                        && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                });
+            self.0.push(is_file.then(|| name.to_owned()));
+            rest = &after[end..];
+        }
+    }
+
+    /// The paper's file TeX is in, with whether it is one of the paper's own: a
+    /// file TeX Live opened from the paper's folder (`./…`), as opposed to one of
+    /// TeX's (an absolute path). Tectonic names neither kind with a folder, so its
+    /// files are not told apart and None says so.
+    fn current(&self) -> Option<(Option<&str>, bool)> {
+        let name = self.0.iter().rev().find_map(Option::as_deref)?;
+        if let Some(own) = name.strip_prefix("./") {
+            Some((Some(own), true))
+        } else if name.starts_with('/') {
+            Some((None, false))
+        } else {
+            None
+        }
+    }
+}
+
+/// An overfull box and the line it starts at, from `Overfull \hbox (12pt too wide) in
+/// paragraph at lines 3--5` or `… detected at line 7`.
+fn overfull(line: &str) -> Option<(&str, Option<u32>)> {
+    if !line.starts_with("Overfull \\") {
+        return None;
+    }
+    let number = [" at lines ", " at line "].iter().find_map(|at| {
+        let from = line.find(at)? + at.len();
+        line[from..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .ok()
+    });
+    Some((line.trim(), number))
+}
+
+/// Problems in the TeX log: file-line errors, overfull boxes, and LaTeX's and
+/// packages' warnings.
 fn from_log(log: &str, found: &mut Vec<Problem>) {
     let lines: Vec<&str> = log.lines().collect();
+    // Tectonic's log is wrapped at TeX's width; the build's latexmk log is not.
+    let wrapped = lines.iter().all(|l| l.chars().count() <= LOG_WIDTH);
+    let mut files = Files::default();
+    // An error TeX wrote as `! …` without its place, which the `file:line: Emergency
+    // stop.` after it gives.
+    let mut pending: Option<&str> = None;
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
         if let Some((file, number, message)) = file_line(line) {
             if is_source(file) && !message.is_empty() {
-                found.push(problem(Some(file), Some(number), "error", message));
+                if message == "Emergency stop." || message.starts_with("==>") {
+                    if let Some(earlier) = pending.take() {
+                        found.push(problem(Some(file), Some(number), "error", earlier));
+                    }
+                } else {
+                    found.push(problem(Some(file), Some(number), "error", message));
+                    pending = None;
+                }
                 i += 1;
                 continue;
             }
         }
+        if let Some(message) = line.strip_prefix("! ") {
+            pending = Some(message);
+            i += 1;
+            continue;
+        }
+        // The lines TeX shows of the source after an error are the paper's text,
+        // whose parentheses open no file.
+        if line.starts_with("l.") && line[2..].starts_with(|c: char| c.is_ascii_digit()) {
+            i += 2;
+            continue;
+        }
+        let place = files.current();
+        let (file, number_ok) = match place {
+            Some((file, own)) => (file, own),
+            None => (None, true),
+        };
+        // An underfull box is left to the log: TeX reports many that look fine.
+        let box_warning = overfull(line);
+        if box_warning.is_some() || line.starts_with("Underfull \\") {
+            if let Some((message, number)) = box_warning {
+                let number = if number_ok { number } else { None };
+                found.push(problem(file, number, "warning", message));
+            }
+            // What the box holds follows, up to a blank line: the paper's text again.
+            i += 1;
+            while i < lines.len() && !lines[i].trim().is_empty() {
+                i += 1;
+            }
+            continue;
+        }
         let Some((from, body)) = warning_start(line) else {
+            files.read(line);
             i += 1;
             continue;
         };
@@ -192,7 +322,7 @@ fn from_log(log: &str, found: &mut Vec<Problem>) {
                 }
                 _ => next.trim(),
             };
-            if previous >= LOG_WIDTH {
+            if wrapped && previous >= LOG_WIDTH {
                 text.push_str(next);
             } else {
                 text.push(' ');
@@ -223,21 +353,79 @@ fn from_log(log: &str, found: &mut Vec<Problem>) {
                 other.split_whitespace().last().unwrap_or(other)
             ),
         };
-        let mut p = problem(None, number, "warning", &message);
+        let number = if number_ok { number } else { None };
+        let mut p = problem(file, number, "warning", &message);
         if text.starts_with("Citation")
             || text.starts_with("Reference")
             || text.starts_with("Label")
         {
             p.key = quoted(text);
+        } else if let Some((_, key)) = text.split_once("could not be found in the database:") {
+            // biblatex's own word on a citation LaTeX also names, with its line.
+            p.key = key.split_whitespace().next().map(str::to_owned);
         }
         found.push(p);
     }
 }
 
-/// Problems in BibTeX's .blg file.
+/// biber's level and message in a line of its .blg, `[284] Biber.pm:132> WARN - …`.
+fn biber_line(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix('[')?;
+    let (_, rest) = rest.split_once("> ")?;
+    let (level, message) = rest.split_once(" - ")?;
+    Some((level, message))
+}
+
+/// A problem in one line of biber's .blg; `source` is the .bib file biber said it
+/// was reading, since its syntax errors name a temporary copy of it.
+fn from_biber(level: &str, message: &str, source: Option<&str>) -> Option<Problem> {
+    let severity = match level {
+        "WARN" => "warning",
+        "ERROR" => "error",
+        _ => return None,
+    };
+    if let Some(key) = message
+        .strip_prefix("I didn't find a database entry for '")
+        .and_then(|r| r.split_once('\''))
+        .map(|(key, _)| key)
+    {
+        let mut p = problem(
+            None,
+            None,
+            severity,
+            &format!("No entry for {key} in the bibliography"),
+        );
+        p.key = Some(key.to_owned());
+        return Some(p);
+    }
+    // BibTeX subsystem: /tmp/biber_tmp_…/….utf8, line 10, syntax error: found "year", …
+    if let Some(rest) = message.strip_prefix("BibTeX subsystem: ") {
+        if let Some((_, rest)) = rest.split_once(", line ") {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            let text = rest[digits.len()..].trim_start_matches(", ");
+            let text = text.split(" (skipping to next").next().unwrap_or(text);
+            return Some(problem(source, digits.parse().ok(), severity, text));
+        }
+    }
+    Some(problem(None, None, severity, message))
+}
+
+/// Problems in BibTeX's or biber's .blg file.
 fn from_blg(blg: &str, found: &mut Vec<Problem>) {
     let mut previous = "";
+    let mut source: Option<&str> = None;
     for line in blg.lines() {
+        if let Some((level, message)) = biber_line(line) {
+            if let Some(name) = message
+                .strip_prefix("Found BibTeX data source '")
+                .and_then(|r| r.strip_suffix('\''))
+            {
+                source = Some(name);
+            } else if let Some(p) = from_biber(level, message, source) {
+                found.push(p);
+            }
+            continue;
+        }
         if let Some(key) = line
             .strip_prefix("Warning--I didn't find a database entry for \"")
             .and_then(|r| r.strip_suffix('"'))
@@ -286,6 +474,21 @@ pub fn parse(stdout: &str, log: &str, blg: &str) -> Vec<Problem> {
     from_output(stdout, &mut found);
     from_log(log, &mut found);
     from_blg(blg, &mut found);
+    // A citation LaTeX names with its line is said once: not again by biblatex,
+    // BibTeX or biber without one.
+    let placed: std::collections::HashSet<String> = found
+        .iter()
+        .filter(|p| p.line.is_some())
+        .filter_map(|p| p.key.clone())
+        .collect();
+    found.retain(|p| p.line.is_some() || !p.key.as_ref().is_some_and(|k| placed.contains(k)));
+    // An error says what a warning on its line would (a missing figure is both).
+    let errors: std::collections::HashSet<(Option<String>, Option<u32>)> = found
+        .iter()
+        .filter(|p| p.severity == "error" && p.line.is_some())
+        .map(|p| (p.file.clone(), p.line))
+        .collect();
+    found.retain(|p| p.severity == "error" || !errors.contains(&(p.file.clone(), p.line)));
     let mut seen = std::collections::HashSet::new();
     found.retain(|p| seen.insert((p.file.clone(), p.line, p.message.clone())));
     found.sort_by_key(|p| p.severity != "error");
@@ -473,6 +676,202 @@ mod tests {
             found[1].message,
             "Reads a file outside the paper: /etc/passwd"
         );
+    }
+
+    const LATEXMK_SKELETONS: [&str; 3] = [
+        include_str!("testdata/latexmk-article.log"),
+        include_str!("testdata/latexmk-acm.log"),
+        include_str!("testdata/latexmk-ieee.log"),
+    ];
+
+    /// (file, line, severity, message) of each problem.
+    fn rows(found: &[Problem]) -> Vec<(Option<&str>, Option<u32>, &str, &str)> {
+        found
+            .iter()
+            .map(|p| (p.file.as_deref(), p.line, p.severity, p.message.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn the_skeletons_build_with_latexmk_without_a_problem() {
+        // epstopdf's note that shell escape is off is not one.
+        assert!(LATEXMK_SKELETONS[0].contains("Shell escape feature is not enabled"));
+        for log in LATEXMK_SKELETONS {
+            assert_eq!(parse("", log, ""), [], "{}", &log[..200]);
+            assert_eq!(pages(log), Some(1));
+        }
+    }
+
+    #[test]
+    fn a_latexmk_error_names_the_included_file_it_is_in() {
+        let found = parse("", include_str!("testdata/latexmk-include.log"), "");
+        // The fatal error that ends the run is not a problem of its own.
+        assert_eq!(
+            rows(&found),
+            [(
+                Some("sections/intro.tex"),
+                Some(3),
+                "error",
+                "Undefined control sequence."
+            )]
+        );
+    }
+
+    #[test]
+    fn a_missing_package_or_figure_is_an_error_on_its_line() {
+        let found = parse("", include_str!("testdata/latexmk-package.log"), "");
+        assert_eq!(
+            rows(&found),
+            [(
+                Some("main.tex"),
+                Some(4),
+                "error",
+                "LaTeX Error: File `nosuchpackage.sty' not found."
+            )]
+        );
+        let found = parse("", include_str!("testdata/latexmk-figure.log"), "");
+        assert_eq!(
+            rows(&found),
+            [(
+                Some("main.tex"),
+                Some(6),
+                "error",
+                "Package pdftex.def Error: File `figures/plot.png' not found: using draft setting."
+            )]
+        );
+    }
+
+    #[test]
+    fn latexmk_warnings_are_in_the_file_tex_was_reading() {
+        let found = parse(
+            "",
+            include_str!("testdata/latexmk-citation.log"),
+            include_str!("testdata/latexmk-citation.blg"),
+        );
+        assert_eq!(
+            rows(&found),
+            [
+                (
+                    Some("sections/results.tex"),
+                    Some(2),
+                    "warning",
+                    "Citation `missing2021' on page 1 undefined"
+                ),
+                (
+                    Some("sections/results.tex"),
+                    Some(4),
+                    "warning",
+                    "Reference `tab:none' on page 1 undefined"
+                ),
+                (
+                    Some("main.tex"),
+                    Some(7),
+                    "warning",
+                    "Citation `nobody2020' on page 1 undefined"
+                ),
+                (
+                    Some("main.tex"),
+                    Some(7),
+                    "warning",
+                    "Reference `fig:none' on page 1 undefined"
+                ),
+            ]
+        );
+        // An overfull line is a warning where its paragraph starts; underfull ones
+        // stay in the log.
+        let found = parse("", include_str!("testdata/latexmk-overfull.log"), "");
+        assert_eq!(
+            rows(&found),
+            [
+                (
+                    Some("wide.tex"),
+                    Some(3),
+                    "warning",
+                    "Overfull \\hbox (172.5pt too wide) in paragraph at lines 3--4"
+                ),
+                (
+                    Some("main.tex"),
+                    Some(7),
+                    "warning",
+                    "Overfull \\hbox (114.27567pt too wide) in paragraph at lines 7--8"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn biber_problems_are_read_from_its_log() {
+        let log = include_str!("testdata/latexmk-biber.log");
+        let blg = include_str!("testdata/latexmk-biber.blg");
+        // The citation is said once, by LaTeX with its line, though biblatex and biber
+        // say it too.
+        let found = parse("", log, blg);
+        assert_eq!(
+            rows(&found),
+            [(
+                Some("main.tex"),
+                Some(5),
+                "warning",
+                "Citation 'nobody2020' on page 1 undefined"
+            )]
+        );
+        assert_eq!(found[0].key.as_deref(), Some("nobody2020"));
+        let found = parse("", "", blg);
+        assert_eq!(
+            rows(&found),
+            [(
+                None,
+                None,
+                "warning",
+                "No entry for nobody2020 in the bibliography"
+            )]
+        );
+        // A syntax error is in the .bib file biber was reading, not its copy.
+        let found = parse("", "", include_str!("testdata/latexmk-biber-syntax.blg"));
+        assert_eq!(
+            rows(&found),
+            [(
+                Some("refs.bib"),
+                Some(10),
+                "error",
+                "syntax error: found \"year\", expected end of entry (\"}\" or \")\")"
+            )]
+        );
+    }
+
+    #[test]
+    fn xdvipdfmx_says_why_xelatex_made_no_pdf() {
+        let stdout = "[1\nxdvipdfmx:warning: Could not open conversion result \"/tmp/x\" for image \"./fig.eps\". Why?\nxdvipdfmx:fatal: Image inclusion failed for \"fig.eps\" (page=1).\n";
+        assert_eq!(
+            rows(&parse(stdout, "", "")),
+            [(
+                None,
+                None,
+                "error",
+                "Image inclusion failed for \"fig.eps\" (page=1)."
+            )]
+        );
+    }
+
+    #[test]
+    fn latexmk_stopping_at_its_repeat_limit_is_an_error() {
+        let stdout = "Latexmk: Maximum runs of pdflatex reached without getting stable files\n";
+        assert_eq!(
+            rows(&parse(stdout, "", "")),
+            [(
+                None,
+                None,
+                "error",
+                "pdflatex ran 5 times and what it wrote for the next run still changed each time, so the build stopped"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_build_stopped_at_its_time_limit_has_no_problems_to_read() {
+        let stdout = include_str!("testdata/latexmk-timeout.stdout");
+        assert!(stdout.contains("Caught a SIGTERM"));
+        assert_eq!(parse(stdout, "", ""), []);
     }
 
     #[test]

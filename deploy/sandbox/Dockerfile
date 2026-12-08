@@ -1,13 +1,12 @@
 # Workspace image for Chat's Kubernetes sandboxes: Node.js 22, Python 3 with a data
 # science stack, uv, Jupyter and web frameworks, Rust, Go, C/C++ build tools and git,
 # plus Vite and Next.js starters with dependencies installed so a site can start offline.
-# Tectonic builds a project's papers; it fetches the TeX packages a paper uses on its
-# first build and keeps them in the person's volume.
+# TeX Live builds a project's papers with latexmk, with nothing to fetch at build time.
 # unzip, tar, xz and bzip2 unpack the archives people attach to a chat.
 FROM node:22-bookworm-slim@sha256:c3de60bf2f9dd0ac6370e6117950ff62d6e339527e7472301c9c78a017978392
 
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends build-essential bzip2 ca-certificates curl git procps python3 python3-pip python3-venv unzip xz-utils \
+    && apt-get install --yes --no-install-recommends build-essential bzip2 ca-certificates curl fontconfig git gpg perl procps python3 python3-pip python3-venv unzip xz-utils \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /opt/templates /workspace \
     && chown node:node /opt/templates /workspace \
@@ -16,17 +15,76 @@ RUN apt-get update \
        scipy==1.17.1 scikit-learn==1.9.1 pytest==9.1.1 uv==0.13.5 jupyterlab==4.6.4 \
        flask==3.1.3 fastapi==0.161.0 uvicorn==0.54.0
 
-# Rust, Go and Tectonic, for the image's architecture. The toolchains and Cargo's
-# registry cache belong to the workspace user. Tectonic is its static (musl) build.
+# TeX Live 2026, for the image's architecture, from the TeX Live repository as it was
+# on 2026-12-01 (TUG's dated tlnet archive; any mirror of that day serves the same).
+# The installer is pinned by its checksum and the package list by the checksum of the
+# repository's database, whose signature install-tl and tlmgr check with the TeX Live
+# key before any package, each checked against the database, is installed. Papers get
+# LaTeX with the recommended and extra packages, publishers' classes, maths and
+# science, bibliographies (BibTeX, biblatex and biber), pictures, the recommended
+# fonts and the few others common classes load, XeTeX and LuaTeX, latexmk and the
+# hyphenation of the major European languages; no documentation and no sources.
+# Shell escape is off for the whole installation. The publishers' classes are the
+# packages of collection-publishers but yb-book, a book template that depends on all
+# of collection-fontsextra (2 GB). The programs are linked into /usr/local/bin,
+# fontconfig finds TeX Live's fonts for XeLaTeX, and LuaLaTeX's font list and Latin
+# Modern are cached here, since a build's own home goes with it.
 ARG TARGETARCH
+ARG TEXLIVE_REPOSITORY=https://texlive.info/tlnet-archive/2026/12/01/tlnet
+RUN case "${TARGETARCH:-amd64}" in \
+      amd64) tl_arch=x86_64-linux ;; \
+      arm64) tl_arch=aarch64-linux ;; \
+      *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && mkdir /tmp/install-tl && cd /tmp/install-tl \
+    && curl -fsSLo install-tl-unx.tar.gz "$TEXLIVE_REPOSITORY/install-tl-unx.tar.gz" \
+    && echo "7389704fc92909ca4f767ab636c856eae22d2f2fbc6f57d8d2324252f79f4b4d  install-tl-unx.tar.gz" | sha256sum -c - \
+    && curl -fsSLo texlive.tlpdb.sha512 "$TEXLIVE_REPOSITORY/tlpkg/texlive.tlpdb.sha512" \
+    && echo "36fa9f38a8ae9b98841383dd1ae6d37498925d295757bf119668062077f4fc3b4ea70c9c7666c0086b1b133aaeb281ddae7dfe15b471160d43df54c7e53b5681  texlive.tlpdb" | cmp - texlive.tlpdb.sha512 \
+    && tar -xzf install-tl-unx.tar.gz --strip-components=1 \
+    && printf '%s\n' "selected_scheme scheme-custom" "binary_${tl_arch} 1" \
+         "TEXDIR /usr/local/texlive/2026" "TEXMFLOCAL /usr/local/texlive/texmf-local" \
+         "TEXMFSYSVAR /usr/local/texlive/2026/texmf-var" "TEXMFSYSCONFIG /usr/local/texlive/2026/texmf-config" \
+         "TEXMFHOME ~/texmf" "TEXMFVAR ~/.texlive2026/texmf-var" "TEXMFCONFIG ~/.texlive2026/texmf-config" \
+         collection-basic collection-latex collection-latexrecommended collection-latexextra \
+         collection-mathscience collection-bibtexextra collection-pictures collection-fontsrecommended \
+         collection-xetex collection-luatex collection-langenglish collection-langeuropean \
+         collection-langfrench collection-langgerman collection-langitalian collection-langspanish \
+         collection-langportuguese collection-langpolish collection-langczechslovak collection-langcyrillic \
+         "instopt_adjustpath 1" "instopt_adjustrepo 0" "instopt_letter 0" "instopt_portable 0" \
+         "instopt_write18_restricted 0" "tlpdbopt_autobackup 0" "tlpdbopt_create_formats 1" \
+         "tlpdbopt_generate_updmap 0" "tlpdbopt_install_docfiles 0" "tlpdbopt_install_srcfiles 0" \
+         "tlpdbopt_post_code 1" "tlpdbopt_sys_bin /usr/local/bin" \
+       | sed 's/^collection-.*/& 1/' > texlive.profile \
+    && if ! ./install-tl -profile texlive.profile -repository "$TEXLIVE_REPOSITORY" -verify-downloads > install.log 2>&1; \
+       then tail -n 40 install.log; exit 1; fi \
+    && grep -q "^Installing TeX Live 2026 from: .* (verified)$" install.log \
+    && export PATH="/usr/local/texlive/2026/bin/${tl_arch}:$PATH" \
+    && publishers=$(tlmgr info --data depends collection-publishers | tr ':' '\n' | grep -vx yb-book) \
+    && [ "$(echo "$publishers" | wc -l)" -gt 300 ] \
+    && if ! tlmgr install $publishers latexmk libertine inconsolata newtx newtxtt newpx \
+         libertinus libertinus-fonts libertinus-otf libertinus-type1 stix2-otf stix2-type1 fontawesome5 \
+         hyphen-greek babel-greek greek-fontenc > tlmgr.log 2>&1; \
+       then tail -n 40 tlmgr.log; exit 1; fi \
+    && grep -q "^tlmgr: package repository .* (verified)$" tlmgr.log \
+    && ! grep -qx "name collection-fontsextra" /usr/local/texlive/2026/tlpkg/texlive.tlpdb \
+    && cp /usr/local/texlive/2026/texmf-var/fonts/conf/texlive-fontconfig.conf /etc/fonts/conf.d/09-texlive.conf \
+    && fc-cache -s \
+    && luaotfload-tool -u \
+    && printf '%s\n' '\documentclass{article}' '\begin{document}' 'Text.' '\end{document}' > warm.tex \
+    && lualatex -interaction=nonstopmode warm.tex > /dev/null \
+    && rm -rf /tmp/install-tl /usr/local/texlive/2026/install-tl.log /usr/local/texlive/2026/tlpkg/backups \
+    && cd / && latexmk -v && pdflatex --version && xelatex --version && biber --version \
+    && kpsewhich -var-value shell_escape | grep -qx 0
+
+# Rust and Go, for the image's architecture. The toolchains and Cargo's registry cache
+# belong to the workspace user.
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo GOTOOLCHAIN=local
 RUN case "${TARGETARCH:-amd64}" in \
       amd64) rust=x86_64 rust_sum=5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4 \
-             go_sum=65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40 \
-             tectonic_sum=8533d07f9ccbd7a65824b9e0459041bca34af1eb33daba48f59215593753a3b7 ;; \
+             go_sum=65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40 ;; \
       arm64) rust=aarch64 rust_sum=a9c168dbea81a84671c6b7a5c1795cb0eb699020110d107ddfca427bd797e697 \
-             go_sum=a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f49 \
-             tectonic_sum=b10954a95404f3ab2328d2fa59a5ebab8e657f893fab096f98be8db7c0c979b8 ;; \
+             go_sum=a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f49 ;; \
       *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac \
     && curl -fsSLo /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/1.29.2/${rust}-unknown-linux-gnu/rustup-init" \
@@ -38,11 +96,6 @@ RUN case "${TARGETARCH:-amd64}" in \
     && echo "${go_sum}  /tmp/go.tar.gz" | sha256sum -c - \
     && tar -C /usr/local -xzf /tmp/go.tar.gz \
     && rm /tmp/go.tar.gz \
-    && curl -fsSLo /tmp/tectonic.tar.gz "https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%400.17.0/tectonic-0.17.0-${rust}-unknown-linux-musl.tar.gz" \
-    && echo "${tectonic_sum}  /tmp/tectonic.tar.gz" | sha256sum -c - \
-    && tar -C /usr/local/bin --no-same-owner -xzf /tmp/tectonic.tar.gz tectonic \
-    && rm /tmp/tectonic.tar.gz \
-    && tectonic --version \
     && chown -R node:node /opt/rustup /opt/cargo
 
 ENV NEXT_TELEMETRY_DISABLED=1 npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false \

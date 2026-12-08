@@ -1352,6 +1352,8 @@ async fn the_paper_routes_list_rename_and_remove(pool: PgPool) {
 struct LocalPod {
     root: tempfile::TempDir,
     bin: String,
+    /// The time limit in seconds, in place of the one the build asks for.
+    seconds: Option<&'static str>,
 }
 
 impl Shell for LocalPod {
@@ -1372,6 +1374,10 @@ impl Shell for LocalPod {
             .replace(build::CACHE, &cache)
             .replace("/workspace/", &format!("{root}/"));
         let dir = format!("{root}/.obleth-papers/paper");
+        let mut args = args.to_vec();
+        if let Some(seconds) = self.seconds {
+            args[1] = seconds;
+        }
         let mut child = tokio::process::Command::new("sh")
             .arg("-c")
             .arg(format!(
@@ -1410,6 +1416,7 @@ async fn the_build_script_builds_each_skeleton_with_tectonic(pool: PgPool) {
     let pod = LocalPod {
         root: tempfile::tempdir().unwrap(),
         bin,
+        seconds: None,
     };
     for template in ["article", "acm", "ieee"] {
         let paper = start(&pool, &ana, p, template).await;
@@ -1466,4 +1473,344 @@ async fn the_build_script_builds_each_skeleton_with_tectonic(pool: PgPool) {
         (Some("error"), Some(23))
     );
     assert_eq!(first["message"], "Undefined control sequence");
+}
+
+/// A stand-in pod with TeX Live: set OBLETH_CHAT_TEST_TEXLIVE to the folder that holds
+/// its programs (latexmk, pdflatex, biber…). None when it is not set.
+fn texlive_pod(seconds: Option<&'static str>) -> Option<LocalPod> {
+    let Ok(bin) = std::env::var("OBLETH_CHAT_TEST_TEXLIVE") else {
+        eprintln!("Skipping: set OBLETH_CHAT_TEST_TEXLIVE to the folder holding latexmk");
+        return None;
+    };
+    Some(LocalPod {
+        root: tempfile::tempdir().unwrap(),
+        bin,
+        seconds,
+    })
+}
+
+/// Puts `files` (path in the paper's folder, text) in Ana's drafts of `paper` and
+/// builds it with latexmk in `pod`.
+async fn build_drafts(
+    pool: &PgPool,
+    ana: &Person,
+    paper: &paper::Paper,
+    pod: &LocalPod,
+    files: &[(&str, &str)],
+) -> build::Outcome {
+    let base = main_of(pool, paper.project_id).await;
+    for (path, text) in files {
+        let path = format!("{}/{path}", paper.folder);
+        draft(pool, paper, ana, &path, &base, text).await;
+    }
+    build::execute(pool, paper, ana.who.id, PaperBuild::Latexmk, pod).await
+}
+
+fn problems(outcome: &build::Outcome) -> Vec<(String, Option<i64>, String, String)> {
+    outcome
+        .problems
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["path"].as_str().unwrap_or("").to_owned(),
+                p["line"].as_i64(),
+                p["severity"].as_str().unwrap().to_owned(),
+                p["message"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_build_script_builds_each_skeleton_with_latexmk(pool: PgPool) {
+    let Some(pod) = texlive_pod(None) else {
+        return;
+    };
+    let ana = person(&pool, "Ana").await;
+    let p = project(&pool, &ana, &[]).await;
+    for template in ["article", "acm", "ieee"] {
+        let paper = start(&pool, &ana, p, template).await;
+        let outcome = build::execute(&pool, &paper, ana.who.id, PaperBuild::Latexmk, &pod).await;
+        assert!(
+            outcome.ok,
+            "{template}: {:?} {}",
+            outcome.error, outcome.log_tail
+        );
+        assert_eq!(outcome.pages, Some(1), "{template}");
+        assert!(outcome.pdf.as_ref().unwrap().starts_with(b"%PDF-"));
+        // A new paper starts without a warning.
+        assert_eq!(problems(&outcome), [], "{template}");
+        // Built again, it is the same paper from the files latexmk kept.
+        let again = build::execute(&pool, &paper, ana.who.id, PaperBuild::Latexmk, &pod).await;
+        assert!(
+            again.ok && again.pages == Some(1),
+            "{template}: {:?}",
+            again.error
+        );
+    }
+
+    // The main file's first lines choose XeLaTeX or LuaLaTeX.
+    for (comment, engine) in [
+        ("% !TEX program = xelatex", "xelatex"),
+        ("%!TeX program=LuaLaTeX", "lualatex"),
+    ] {
+        let paper = start(&pool, &ana, p, "article").await;
+        let text = git(
+            &pool,
+            p,
+            &["show", &format!("main:{}/main.tex", paper.folder)],
+        )
+        .await;
+        let main = format!("{comment}\n{text}");
+        let outcome = build_drafts(&pool, &ana, &paper, &pod, &[("main.tex", &main)]).await;
+        assert!(
+            outcome.ok,
+            "{engine}: {:?} {}",
+            outcome.error, outcome.log_tail
+        );
+        assert!(
+            outcome
+                .log_tail
+                .contains(&format!("applying rule '{engine}'")),
+            "{engine}: {}",
+            outcome.log_tail
+        );
+        assert_eq!(problems(&outcome), [], "{engine}");
+    }
+
+    // A mistake in an included file comes back with that file and its line.
+    let paper = start(&pool, &ana, p, "article").await;
+    let text = git(
+        &pool,
+        p,
+        &["show", &format!("main:{}/main.tex", paper.folder)],
+    )
+    .await;
+    let main = text.replace(
+        "\\section{Method}",
+        "\\input{sections/method}\n\\section{Method}",
+    );
+    let outcome = build_drafts(
+        &pool,
+        &ana,
+        &paper,
+        &pod,
+        &[
+            ("main.tex", &main),
+            (
+                "sections/method.tex",
+                "Some text.\n\nHere \\badcommand is wrong.\n",
+            ),
+        ],
+    )
+    .await;
+    assert!(!outcome.ok && outcome.pdf.is_none());
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        problems(&outcome)[0],
+        (
+            format!("{}/sections/method.tex", paper.folder),
+            Some(3),
+            "error".to_owned(),
+            "Undefined control sequence.".to_owned()
+        )
+    );
+
+    // Citations and references that are not there, and an overfull line, are warnings
+    // on their lines, in the file they are in.
+    let main = main.replace(
+        "Describe what was run",
+        "Describe~\\cite{nobody2020} and \\ref{fig:none} what was run",
+    );
+    let outcome = build_drafts(
+        &pool,
+        &ana,
+        &paper,
+        &pod,
+        &[
+            ("main.tex", &main),
+            (
+                "sections/method.tex",
+                "Some text.\n\n\\noindent\\hbox to 1.5\\textwidth{a box wider than the text}\n\nMore.\n",
+            ),
+        ],
+    )
+    .await;
+    assert!(outcome.ok && outcome.drafts, "{:?}", outcome.error);
+    let found = problems(&outcome);
+    let main_path = paper.main_path();
+    for message in [
+        "Citation `nobody2020' on page 1 undefined",
+        "Reference `fig:none' on page 1 undefined",
+    ] {
+        assert!(
+            found.contains(&(
+                main_path.clone(),
+                Some(24),
+                "warning".to_owned(),
+                message.to_owned()
+            )),
+            "{found:?}"
+        );
+    }
+    assert!(
+        found.iter().any(|(path, line, _, message)| path
+            == &format!("{}/sections/method.tex", paper.folder)
+            && *line == Some(3)
+            && message.starts_with("Overfull \\hbox")),
+        "{found:?}"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_latexmk_build_writes_only_in_its_folders_and_runs_nothing(pool: PgPool) {
+    let Some(pod) = texlive_pod(None) else {
+        return;
+    };
+    let ana = person(&pool, "Ana").await;
+    let p = project(&pool, &ana, &[]).await;
+    let root = pod.root.path().display().to_string();
+    // A file of the person's elsewhere in the workspace.
+    std::fs::write(format!("{root}/notes.tex"), "\\typeout{NOTES-WERE-READ}\n").unwrap();
+    // The build runs in .obleth-papers/<paper>/src, three folders below the workspace.
+    let marks = |name: &str| std::path::Path::new(&format!("{root}/{name}")).exists();
+    for (engine, first) in [
+        ("pdflatex", ""),
+        ("xelatex", "% !TEX program = xelatex\n"),
+        ("lualatex", "% !TeX program = lualatex\n"),
+    ] {
+        let paper = start(&pool, &ana, p, "article").await;
+        let doc = |body: &str| {
+            format!("{first}\\documentclass{{article}}\n\\begin{{document}}\n{body}\nText.\n\\end{{document}}\n")
+        };
+        // Writing by an absolute path, or above the sources, stops the build.
+        for (name, target) in [
+            ("abs", format!("{root}/written-{engine}.tex")),
+            ("up", format!("../../../written-up-{engine}.tex")),
+            ("home", "../home/written.tex".to_owned()),
+        ] {
+            let outcome = build_drafts(
+                &pool,
+                &ana,
+                &paper,
+                &pod,
+                &[(
+                    "main.tex",
+                    &doc(&format!(
+                        "\\newwrite\\w\\immediate\\openout\\w={target}\\immediate\\write\\w{{x}}\\immediate\\closeout\\w"
+                    )),
+                )],
+            )
+            .await;
+            assert!(!outcome.ok, "{engine} {name}");
+            assert!(
+                problems(&outcome)[0].3.starts_with("I can't write on file"),
+                "{engine} {name}: {:?}",
+                problems(&outcome)
+            );
+        }
+        assert!(!marks(&format!("written-{engine}.tex")));
+        assert!(!marks(&format!("written-up-{engine}.tex")));
+        // Writing in its own folder is fine.
+        let outcome = build_drafts(
+            &pool,
+            &ana,
+            &paper,
+            &pod,
+            &[(
+                "main.tex",
+                &doc("\\newwrite\\w\\immediate\\openout\\w=notes.out\\immediate\\write\\w{x}\\immediate\\closeout\\w"),
+            )],
+        )
+        .await;
+        assert!(
+            outcome.ok,
+            "{engine}: {:?} {}",
+            outcome.error, outcome.log_tail
+        );
+        // No command runs, by \write18, by a pipe or from Lua.
+        let lua = if engine == "lualatex" {
+            format!("\\directlua{{os.execute('touch {root}/ran-lua') io.popen('touch {root}/ran-popen')}}")
+        } else {
+            String::new()
+        };
+        let outcome = build_drafts(
+            &pool,
+            &ana,
+            &paper,
+            &pod,
+            &[(
+                "main.tex",
+                &doc(&format!(
+                    "\\immediate\\write18{{touch {root}/ran-write18}}{lua}\\input|\"touch {root}/ran-pipe\""
+                )),
+            )],
+        )
+        .await;
+        assert!(!outcome.ok, "{engine}");
+        for mark in ["ran-write18", "ran-lua", "ran-popen", "ran-pipe"] {
+            assert!(!marks(mark), "{engine}: {mark}");
+        }
+        // TeX Live 2026 made openin_any a no-op: a paper reads what the pod's user can.
+        let outcome = build_drafts(
+            &pool,
+            &ana,
+            &paper,
+            &pod,
+            &[("main.tex", &doc("\\input{../../../notes.tex}"))],
+        )
+        .await;
+        assert!(
+            outcome.ok && outcome.log_tail.contains("NOTES-WERE-READ"),
+            "{engine}"
+        );
+    }
+
+    // latexmk reads no rc file, so one in the paper's folder runs nothing.
+    let paper = start(&pool, &ana, p, "article").await;
+    let rc = format!("system('touch {root}/ran-rc');\n");
+    let text = git(
+        &pool,
+        p,
+        &["show", &format!("main:{}/main.tex", paper.folder)],
+    )
+    .await;
+    let outcome = build_drafts(
+        &pool,
+        &ana,
+        &paper,
+        &pod,
+        &[("main.tex", &text), (".latexmkrc", &rc), ("latexmkrc", &rc)],
+    )
+    .await;
+    assert!(outcome.ok, "{:?}", outcome.error);
+    assert!(!marks("ran-rc"));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_latexmk_build_stops_at_its_time_limit_and_the_next_starts_clean(pool: PgPool) {
+    let Some(pod) = texlive_pod(Some("8")) else {
+        return;
+    };
+    let ana = person(&pool, "Ana").await;
+    let p = project(&pool, &ana, &[]).await;
+    let paper = start(&pool, &ana, p, "article").await;
+    let text = git(
+        &pool,
+        p,
+        &["show", &format!("main:{}/main.tex", paper.folder)],
+    )
+    .await;
+    let looping = text.replace("\\maketitle", "\\maketitle\n\\def\\again{\\again}\\again");
+    let outcome = build_drafts(&pool, &ana, &paper, &pod, &[("main.tex", &looping)]).await;
+    assert!(!outcome.ok);
+    assert_eq!(
+        outcome.error.as_deref(),
+        Some("The build took longer than 5 minutes and was stopped")
+    );
+    let outcome = build_drafts(&pool, &ana, &paper, &pod, &[("main.tex", &text)]).await;
+    assert!(outcome.ok, "{:?} {}", outcome.error, outcome.log_tail);
+    assert_eq!(problems(&outcome), []);
 }

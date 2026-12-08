@@ -40,14 +40,14 @@ pub struct Config {
     /// OBLETH_CHAT_PAPER_BUILD: what builds a paper's PDF in a person's workspace.
     pub paper_build: PaperBuild,
 }
-/// OBLETH_CHAT_PAPER_BUILD: `tectonic` (the default), which the workspace image
-/// carries and which fetches the packages a paper uses on its first build; or
-/// `latexmk`, for a site whose own workspace image carries TeX Live. Both run without
-/// shell escape.
+/// OBLETH_CHAT_PAPER_BUILD: `latexmk` (the default), with the TeX Live the workspace
+/// image carries; or `tectonic`, for a site whose own lighter workspace image carries
+/// Tectonic, which fetches the packages a paper uses on its first build. Both run
+/// without shell escape.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum PaperBuild {
-    #[default]
     Tectonic,
+    #[default]
     Latexmk,
 }
 impl PaperBuild {

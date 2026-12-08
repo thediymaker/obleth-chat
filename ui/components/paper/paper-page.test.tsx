@@ -5,7 +5,7 @@ import { mockApi, renderPage } from "@/components/manage/test-utils";
 import { fakeStore } from "@/components/workspace/test-store";
 import { chatDraft } from "@/lib/chat/chat-draft";
 import type { RequestOptions } from "@/lib/api";
-import type { Comment, FileDetail, Paper, PaperDetail } from "./api";
+import type { Comment, FileDetail, NumberItem, Numbers, Paper, PaperDetail } from "./api";
 import { ProjectPaper } from "./paper-page";
 
 vi.mock("@/lib/session", () => import("@/components/manage/test-utils"));
@@ -23,24 +23,33 @@ vi.mock("next/dynamic", async () => {
     },
   };
 });
+let cursorAt = 0;
 vi.mock("./editor", () => ({
-  PaperEditor: (props: any) => (
-    <div>
-      <textarea aria-label={props.label} value={props.value} readOnly={props.readOnly} onChange={(e) => props.onChange(e.target.value)} />
-      <span data-testid="problems">{props.problems.map((p: any) => `${p.severity}@${p.line}`).join(",")}</span>
-      <span data-testid="marks">{props.marks.map((m: any) => m.id).join(",")}</span>
-      <button type="button" onClick={() => props.onSelect({ from: 0, to: 14, text: "\\documentclass", fromLine: 1, toLine: 1 })}>
-        select first words
-      </button>
-    </div>
-  ),
+  PaperEditor: (props: any) => {
+    // As the editor offers it: an edit goes in as typing would.
+    if (props.handle) props.handle.current = { jump() {}, select() {}, cursor: () => cursorAt, edit: (text: string) => props.onChange(text) };
+    return (
+      <div>
+        <textarea aria-label={props.label} value={props.value} readOnly={props.readOnly} onChange={(e) => props.onChange(e.target.value)} />
+        <span data-testid="problems">{props.problems.map((p: any) => `${p.severity}@${p.line}`).join(",")}</span>
+        <span data-testid="marks">{props.marks.map((m: any) => m.id).join(",")}</span>
+        <span data-testid="line-marks">{props.lineMarks.map((m: any) => `${m.line}${m.look ? "!" : ""}`).join(",")}</span>
+        <span data-testid="language">{props.language}</span>
+        <button type="button" onClick={() => props.onSelect({ from: 0, to: 14, text: "\\documentclass", fromLine: 1, toLine: 1 })}>
+          select first words
+        </button>
+      </div>
+    );
+  },
 }));
 vi.mock("./pdf-view", () => ({ PdfView: (props: any) => <div data-testid="pdf">{props.url}</div> }));
+vi.mock("./marp-view", () => ({ MarpView: (props: any) => <div data-testid="slides">{props.text}</div> }));
 
 const paper: Paper = {
   id: "pa1",
   projectId: "p1",
   kind: "paper",
+  format: null,
   title: "Decode throughput",
   folder: "paper",
   mainFile: "main.tex",
@@ -114,15 +123,17 @@ interface Setup {
   files?: Record<string, FileDetail>;
   comments?: Comment[];
   save?: unknown;
+  numbers?: Numbers;
 }
-function setup({ papers = [paper], detail = state(), files = {}, comments = [], save }: Setup = {}) {
+function setup({ papers = [paper], detail = state(), files = {}, comments = [], save, numbers = { available: false } }: Setup = {}) {
   const all: Record<string, FileDetail> = { "paper/main.tex": file("paper/main.tex", MAIN), "paper/refs.bib": file("paper/refs.bib", "@book{x,}\n"), ...files };
   return mockApi((path: string, options: RequestOptions) => {
     if (path === "/api/projects/p1/papers" && options.method === "POST") return { paper };
-    if (path === "/api/projects/p1/papers") return { papers, limit: 10, templates: [] };
+    if (path === "/api/projects/p1/papers") return { papers, limit: 10, templates: [], decks: [] };
     if (path === "/api/projects/p1/papers/pa1" || path === "/api/projects/p1/papers/pa1/state") return detail;
     if (path.startsWith("/api/projects/p1/papers/pa1/file?path=")) return all[decodeURIComponent(path.split("path=")[1]!)] ?? file("x", "");
     if (path === "/api/projects/p1/papers/pa1/comments") return { comments };
+    if (path === "/api/projects/p1/papers/pa1/numbers") return numbers;
     if (path === "/api/projects/p1/papers/pa1/save") return save ?? { state: "saved", main: SHA, saved: ["paper/main.tex"], message: "Update paper/main.tex" };
     if (path === "/api/projects/p1/papers/pa1/draft") return { draft: { path: "paper/main.tex", base: SHA, updatedAt: "now" } };
     if (path === "/api/projects/p1/papers/pa1/build") return detail;
@@ -142,13 +153,13 @@ describe("the Paper tab", () => {
   it("starts a paper from a template or from a file already in the project", async () => {
     const calls = setup({ papers: [] });
     renderPage(<ProjectPaper projectId="p1" />);
-    expect(await screen.findByText("No paper yet")).toBeInTheDocument();
+    expect(await screen.findByText("No paper or slides yet")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /Start a paper/ }));
     const dialog = await screen.findByRole("dialog");
     for (const name of ["Plain article", "ACM conference paper", "IEEE conference paper", "Use files already in the project"]) expect(within(dialog).getByText(name)).toBeInTheDocument();
     await userEvent.click(within(dialog).getByText("ACM conference paper"));
     await userEvent.click(within(dialog).getByRole("button", { name: "Start the paper" }));
-    await waitFor(() => expect(calls.find((c) => c.method === "POST")?.body).toEqual({ title: "Paper", template: "acm" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "POST")?.body).toEqual({ title: "Paper", kind: "paper", template: "acm" }));
   });
 
   it("shows the build, the files, the outline and the PDF", async () => {
@@ -250,5 +261,154 @@ describe("the Paper tab", () => {
     expect(chatDraft.get().project).toBe("p1");
     expect(store.starter).toHaveBeenCalledWith("In paper/main.tex, line 1:\n\n> \\documentclass\n\n", false);
     expect(push).toHaveBeenCalledWith("/");
+  });
+  it("starts slides from a Beamer or a Marp deck", async () => {
+    const calls = setup({ papers: [] });
+    renderPage(<ProjectPaper projectId="p1" />);
+    await userEvent.click(await screen.findByRole("button", { name: /Start a paper or slides/ }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Start a paper or slides",
+    });
+    await userEvent.click(within(dialog).getByRole("radio", { name: /^Slides/ }));
+    for (const name of ["Beamer (LaTeX)", "Marp (Markdown)", "Use files already in the project"]) expect(within(dialog).getByText(name)).toBeInTheDocument();
+    await userEvent.click(within(dialog).getByText("Beamer (LaTeX)"));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Start the slides" }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.method === "POST")?.body).toEqual({
+        title: "Slides",
+        kind: "slides",
+        template: "beamer",
+      }),
+    );
+  });
+
+  it("draws a Marp deck in the browser, with an outline of its slides and nothing to build", async () => {
+    const deck: Paper = {
+      ...paper,
+      kind: "slides",
+      format: "marp",
+      template: "marp",
+      folder: "slides",
+      mainFile: "slides.md",
+      mainPath: "slides/slides.md",
+    };
+    const text = "---\nmarp: true\n---\n\n# Decode throughput\n\n---\n\n## Results\n\nDecode ran at **4,920** tokens/s.\n";
+    setup({
+      papers: [deck],
+      detail: state({
+        paper: deck,
+        build: null,
+        canBuild: {
+          ok: false,
+          reason: "Marp slides are drawn in your browser as you write, so there is nothing to build.",
+        },
+        files: [
+          { path: "slides/slides.md", size: text.length, kind: "text" },
+          { path: "slides/figures/placeholder.svg", size: 10, kind: "figure" },
+        ],
+      }),
+      files: { "slides/slides.md": file("slides/slides.md", text) },
+    });
+    renderPage(<ProjectPaper projectId="p1" />);
+    expect(await screen.findByText("Rendered in your browser")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Build/ })).not.toBeInTheDocument();
+    expect(screen.queryByText(/nothing to build/)).not.toBeInTheDocument();
+    expect(await screen.findByLabelText("Text of slides/slides.md")).toHaveValue(text);
+    expect(screen.getByTestId("language")).toHaveTextContent("markdown");
+    expect(await screen.findByTestId("slides")).toHaveTextContent("Decode ran at");
+    const nav = screen.getAllByRole("navigation", {
+      name: "Files and outline",
+    })[0]!;
+    expect(await within(nav).findByRole("button", { name: "Decode throughput" })).toBeInTheDocument();
+    expect(within(nav).getByRole("button", { name: "Results" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Slides" })).toBeInTheDocument();
+  });
+
+  const NUMBERED = MAIN.replace("Words here.", "Words here 4,950. % run 3");
+  const item = (rest: Partial<NumberItem>): NumberItem => ({
+    path: "paper/main.tex",
+    line: 4,
+    lineText: "Words here 4,950. % run 3",
+    sentence: "Words here 4,950.",
+    marker: { text: "run 3", run: 3, name: null },
+    outcome: "differs",
+    name: "tokens_per_s",
+    printed: "4920.4",
+    status: "completed",
+    number: { written: "4,950", relative: 0.006 },
+    fix: { label: "Use 4,920", edits: [{ from: 11, to: 16, text: "4,920" }] },
+    newer: null,
+    ...rest,
+  });
+  const numbers: Numbers = {
+    available: true,
+    metric: "tokens_per_s",
+    counts: {
+      total: 2,
+      matches: 1,
+      differs: 1,
+      noRun: 0,
+      noValue: 0,
+      unfinished: 0,
+      newer: 0,
+    },
+    items: [
+      item({
+        line: 2,
+        lineText: "\\begin{document}",
+        outcome: "matches",
+        fix: null,
+      }),
+      item({}),
+    ],
+    runs: [
+      {
+        number: 3,
+        title: "Baseline",
+        status: "completed",
+        values: [
+          { name: "p50_ms", value: "12.1" },
+          { name: "tokens_per_s", value: "4920.4" },
+        ],
+      },
+    ],
+  };
+
+  it("lists numbers tied to runs, marks their lines and makes a fix in the text without saving", async () => {
+    const calls = setup({
+      numbers,
+      files: { "paper/main.tex": file("paper/main.tex", NUMBERED) },
+    });
+    renderPage(<ProjectPaper projectId="p1" />);
+    expect(await screen.findByLabelText("Text of paper/main.tex")).toHaveValue(NUMBERED);
+    const line = (
+      await screen.findAllByRole("button", {
+        name: /1 number matches its run · 1 differs/,
+      })
+    )[0]!;
+    expect(screen.getByTestId("line-marks")).toHaveTextContent("2,4!");
+    await userEvent.click(line);
+    const list = screen.getAllByRole("list", {
+      name: "Numbers tied to runs",
+    })[0]!;
+    expect(within(list).getByText("Run 3 printed tokens_per_s 4920.4; the nearest number here is 4,950, 0.60% off")).toBeInTheDocument();
+    expect(within(list).getByText("main.tex:4")).toBeInTheDocument();
+    await userEvent.click(within(list).getByRole("button", { name: "Use 4,920" }));
+    expect(screen.getByLabelText("Text of paper/main.tex")).toHaveValue(MAIN.replace("Words here.", "Words here 4,920. % run 3"));
+    expect(calls.some((c) => c.path.endsWith("/save"))).toBe(false);
+  });
+
+  it("inserts a run's number at the cursor with its marker", async () => {
+    setup({ numbers });
+    renderPage(<ProjectPaper projectId="p1" />);
+    expect(await screen.findByLabelText("Text of paper/main.tex")).toHaveValue(MAIN);
+    cursorAt = MAIN.indexOf("Words here") + "Words here".length;
+    await userEvent.click(await screen.findByRole("button", { name: "Insert a run's number" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Insert a run's number",
+    });
+    expect(within(dialog).getByText("main metric")).toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole("button", { name: /p50_ms/ }));
+    expect(screen.getByLabelText("Text of paper/main.tex")).toHaveValue(MAIN.replace("Words here.", "Words here 12.1. % run 3: p50_ms"));
   });
 });

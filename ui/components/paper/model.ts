@@ -57,6 +57,8 @@ export interface OutlineEntry {
 }
 
 const HEADING = /\\(section|subsection|subsubsection)\*?\s*(\[[^\]]*\])?\s*(?=\{)/g;
+/** A Beamer frame's title: \begin{frame}[options]{Title}, or \frametitle{Title}. */
+const FRAME = /\\(?:begin\s*\{frame\}\s*(?:<[^>]*>)?\s*(?:\[[^\]]*\])?|frametitle)\s*(?=\{)/g;
 const INPUT = /\\(?:input|include)\s*\{([^{}]+)\}/g;
 
 /** The files a text brings in with \input or \include, as paths in the project. */
@@ -74,9 +76,10 @@ export function inputsOf(text: string, folder: string): string[] {
   return found;
 }
 
-/** Sections and subsections of the main file and what it brings in, in reading order.
- *  `texts` has each file's text by path; files not there are passed over. */
-export function outline(texts: Record<string, string | undefined>, mainPath: string, folder: string): OutlineEntry[] {
+/** Sections and subsections of the main file and what it brings in, in reading order,
+ *  with Beamer frames' titles when `frames` is set. `texts` has each file's text by
+ *  path; files not there are passed over. */
+export function outline(texts: Record<string, string | undefined>, mainPath: string, folder: string, frames = false): OutlineEntry[] {
   const entries: OutlineEntry[] = [];
   const seen = new Set<string>();
   const walk = (path: string) => {
@@ -93,6 +96,13 @@ export function outline(texts: Record<string, string | undefined>, mainPath: str
         if (!read) continue;
         const level = m[1] === "section" ? 1 : m[1] === "subsection" ? 2 : 3;
         marks.push({ at: m.index ?? 0, run: () => entries.push({ level, title: plainTitle(read[0]) || "Untitled", path, line: index + 1 }) });
+      }
+      if (frames) {
+        for (const m of line.matchAll(FRAME)) {
+          const read = group(line, (m.index ?? 0) + m[0].length);
+          const title = read && plainTitle(read[0]);
+          if (title) marks.push({ at: m.index ?? 0, run: () => entries.push({ level: 2, title, path, line: index + 1 }) });
+        }
       }
       for (const m of line.matchAll(INPUT)) {
         const [target] = inputsOf(m[0], folder);

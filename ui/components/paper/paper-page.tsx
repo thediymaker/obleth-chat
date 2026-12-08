@@ -1,14 +1,16 @@
 "use client";
 
-// A project's Paper tab: a LaTeX paper kept in the project's code, written here and
-// built to a PDF in the person's own workspace. Files and the outline on the left, the
-// editor with comments in its margin in the middle, the PDF on the right, and above
-// them a status strip with the build, Build, Save and Export. On a phone one pane
-// shows at a time. Each person's unsaved text is kept on the server as they type;
+// A project's Paper tab: a LaTeX paper, or slides, kept in the project's code, written
+// here. A paper and Beamer slides are built to a PDF in the person's own workspace;
+// Marp slides are drawn in the browser as they are typed. Files and the outline on the
+// left, the editor with comments in its margin in the middle, the PDF or the slides on
+// the right, and above them a status strip with the build, Build, Save and Export, and
+// in a project with research, how the numbers tied to its runs stand. On a phone one
+// pane shows at a time. Each person's unsaved text is kept on the server as they type;
 // Save puts it on main. Others' saves, drafts and builds arrive by polling.
 
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ChevronDown, CircleAlert, Download, Ellipsis, FilePlus2, FileText, Hammer, Image as ImageIcon, Loader2, MessageSquare, Pencil, Plus, Save, ScrollText, Trash2, Upload } from "lucide-react";
+import { AlertTriangle, ChevronDown, CircleAlert, Download, Ellipsis, FilePlus2, FileText, Hammer, Hash, Image as ImageIcon, Loader2, MessageSquare, Pencil, Plus, Presentation, Printer, Save, ScrollText, Trash2, Upload } from "lucide-react";
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
@@ -33,6 +35,8 @@ import {
   FIGURE_TYPES,
   type FileDetail,
   LIMITS,
+  type NumberFix,
+  type NumberItem,
   type Paper,
   paperKeys,
   pdfUrl,
@@ -44,18 +48,24 @@ import {
   savePaper,
   uploadFigure,
   useComments,
+  useNumbers,
   usePaperDetail,
   usePapers,
   usePaperState,
 } from "./api";
 import { CommentsPanel, type NewAnchor } from "./comments";
-import { SaveDialog, StartPaperDialog } from "./dialogs";
+import { kindName, SaveDialog, StartPaperDialog } from "./dialogs";
 import type { EditorHandle, EditorMark, Selection } from "./editor";
+import type { MarpHandle } from "./marp-view";
 import { askPrompt, buildLine, commentAnchor, hasMarkers, inFolder, othersHere, outline, problemsIn, saveMessage, sortedFiles, type Thread, threadsOf } from "./model";
+import { applyFix, insertRunNumber, numberMarks, numbersLine, styleOf } from "./numbers";
+import { InsertNumberDialog, NumbersList } from "./numbers-panel";
+import { slideAt, slideOutline } from "./slides";
 
-// Both libraries load with this tab only.
+// The editor, pdf.js and marp-core load with this tab only.
 const PaperEditor = dynamic(() => import("./editor").then((m) => m.PaperEditor), { ssr: false, loading: () => <Loading compact label="Opening the editor…" /> });
 const PdfView = dynamic(() => import("./pdf-view").then((m) => m.PdfView), { ssr: false, loading: () => <Loading compact label="Opening the PDF…" /> });
+const MarpView = dynamic(() => import("./marp-view").then((m) => m.MarpView), { ssr: false, loading: () => <Loading compact label="Opening the slides…" /> });
 
 /** How long typing pauses before the text is kept on the server. */
 const KEEP_AFTER = 800;
@@ -109,11 +119,11 @@ export function ProjectPaper({ projectId }: { projectId: string }) {
       <>
         <EmptyState
           icon={ScrollText}
-          title="No paper yet"
-          text="Write a LaTeX paper here, with everyone in the project. Its files live in the project's code, where the project's chats can read and edit them too. Build it to a PDF in your workspace, and discuss it in comments in the margin."
+          title="No paper or slides yet"
+          text="Write a LaTeX paper or a talk's slides here, with everyone in the project. Their files live in the project's code, where the project's chats can read and edit them too. Build a paper or Beamer slides to a PDF in your workspace, see Marp slides as you type, and discuss them in comments in the margin."
           action={
             <Button onClick={() => setStarting(true)}>
-              <Plus /> Start a paper
+              <Plus /> Start a paper or slides
             </Button>
           }
         />
@@ -139,6 +149,9 @@ export function ProjectPaper({ projectId }: { projectId: string }) {
 
 type Pane = "write" | "pdf" | "comments";
 
+/** How long after the person's text is kept its numbers are checked again. */
+const CHECK_AFTER = 600;
+
 function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: { projectId: string; paper: Paper; papers: Paper[]; choose: (id: string) => void; start: () => void; canStart: boolean }) {
   const client = useQueryClient();
   const router = useRouter();
@@ -162,8 +175,15 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
   const [showProblems, setShowProblems] = useState(false);
   const [pdfOf, setPdfOf] = useState<"mine" | "main" | null>(null);
   const [keeping, setKeeping] = useState<"idle" | "busy" | "error">("idle");
+  const [showNumbers, setShowNumbers] = useState(false);
+  const [inserting, setInserting] = useState(false);
+  const [keptAt, setKeptAt] = useState(0);
+  const [checkAt, setCheckAt] = useState(0);
+  const marp = paper.format === "marp";
   const handle = useRef<EditorHandle | null>(null);
+  const marpView = useRef<MarpHandle | null>(null);
   const pendingJump = useRef<{ path: string; line: number } | null>(null);
+  const pendingFix = useRef<{ item: NumberItem; fix: NumberFix } | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
@@ -189,15 +209,29 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
     });
   }, [file.data, path, mainSha]);
 
-  // A line to go to once its file is open.
+  // A line to go to once its file is open, and a fix to make there.
   useEffect(() => {
     const jump = pendingJump.current;
     if (!open || !jump || jump.path !== open.path) return;
     pendingJump.current = null;
-    const go = () => handle.current?.jump(jump.line);
+    const go = () => {
+      handle.current?.jump(jump.line);
+      const waiting = pendingFix.current;
+      pendingFix.current = null;
+      if (waiting && waiting.item.path === open.path) fixNumber(waiting.item, waiting.fix);
+    };
     if (handle.current) setTimeout(go, 0);
     else setTimeout(go, 300);
   }, [open?.key, open?.path]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // The numbers are checked again a moment after the person's text is kept.
+  useEffect(() => {
+    if (!keptAt) return;
+    const timer = setTimeout(() => setCheckAt(keptAt), CHECK_AFTER);
+    return () => clearTimeout(timer);
+  }, [keptAt]);
+  const numbers = useNumbers(projectId, paper.id, `${mainSha ?? ""}:${checkAt}`);
+  const checked = numbers.data?.available ? numbers.data : null;
 
   /** Keeps the open file's text on the server: a draft, or none once it is back to where it began. */
   const keep = useCallback(async () => {
@@ -213,6 +247,7 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
         setOpen((o) => (o && o.path === current.path && o.text === current.text ? { ...o, draft: true, dirty: false } : o));
       }
       setKeeping("idle");
+      setKeptAt(Date.now());
       client.invalidateQueries({ queryKey: paperKeys.state(projectId, paper.id) });
     } catch (e) {
       setKeeping("error");
@@ -245,6 +280,7 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
     if (line) {
       if (target === open?.path) handle.current?.jump(line);
       else pendingJump.current = { path: target, line };
+      if (marp && target === paper.mainPath) marpView.current?.show(slideAt(slides, line));
     }
     setPane("write");
   }
@@ -310,7 +346,8 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
   });
   for (const q of outlineFiles) if (q.data) known[q.data.path] = q.data.draft?.content ?? q.data.main?.content ?? undefined;
   if (open) known[open.path] = open.text;
-  const sections = outline(known, paper.mainPath, paper.folder);
+  const slides = marp ? slideOutline(known[paper.mainPath] ?? "") : [];
+  const sections = marp ? slides.map((s) => ({ level: 1 as const, title: s.title, path: paper.mainPath, line: s.line, slide: s.index })) : outline(known, paper.mainPath, paper.folder, paper.kind === "slides");
 
   const allComments = comments.data?.comments || [];
   const { placed, changed } = open ? threadsOf(allComments, open.path, open.text) : { placed: [] as Thread[], changed: [] as Thread[] };
@@ -330,6 +367,36 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
   const showing: "mine" | "main" | null = pdfOf === "main" && hasMain ? "main" : pdfOf === "mine" && hasMine ? "mine" : hasMine ? "mine" : hasMain ? "main" : null;
   const pdfVersion = showing === "mine" ? last?.pdfAt || "" : st?.mainPdf?.builtAt || "";
   const commentCount = placed.filter((t) => !t.first.resolvedAt).length + changed.filter((t) => !t.first.resolvedAt).length;
+  const numberItems = checked?.items || [];
+  const lineMarks = open ? numberMarks(numberItems, open.path) : [];
+  const openStyle = open ? styleOf(open.path) : null;
+  const canInsert = !!checked && !!open && !open.locked && !!openStyle;
+  const summary = numbersLine(numbers.data);
+
+  /** Makes a fix in the person's text, as typing would: it can be undone, and Save is
+   *  still theirs to press. */
+  function fixNumber(item: NumberItem, fix: NumberFix) {
+    const current = openRef.current;
+    if (!current || current.path !== item.path || !handle.current) {
+      pendingFix.current = { item, fix };
+      void goTo(item.path, item.line);
+      return;
+    }
+    const next = applyFix(current.text, item, fix);
+    if (next === null) return toast("That line has changed since it was checked. Its numbers are checked again in a moment.");
+    const lines = next.split("\n").slice(0, item.line - 1);
+    const lineStart = lines.join("\n").length + (lines.length ? 1 : 0);
+    handle.current.edit(next, lineStart);
+  }
+
+  function insertNumber(run: number, name: string, value: string) {
+    const current = openRef.current;
+    const style = current ? styleOf(current.path) : null;
+    if (!current || !style || !handle.current) return;
+    const result = insertRunNumber(current.text, handle.current.cursor(), style, run, name, value);
+    if ("error" in result) return toast(result.error);
+    handle.current.edit(result.text, result.cursor);
+  }
 
   const commentActions = {
     add: async (anchor: NewAnchor, body: string) => {
@@ -398,7 +465,8 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
     const target = paper.folder ? `${paper.folder}/figures/${name}` : `figures/${name}`;
     try {
       await uploadFigure(projectId, paper.id, target, chosen);
-      toast(`Added ${inFolder(target, paper.folder)}. Use it with \\includegraphics{${inFolder(target, paper.folder)}}`);
+      const name = inFolder(target, paper.folder);
+      toast(marp ? `Added ${name}. Use it with ![](${name})` : `Added ${name}. Use it with \\includegraphics{${name}}`);
       refreshPaper(client, projectId, paper.id);
     } catch (e) {
       toast(messageOf(e));
@@ -415,6 +483,11 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
           {inFolder(open?.path || path, paper.folder)}
           {open?.dirty || open?.draft ? <span className="ml-1.5 font-sans text-faint">· {keeping === "busy" ? "keeping…" : keeping === "error" ? "not kept" : "unsaved"}</span> : null}
         </span>
+        {canInsert && (
+          <Button size="sm" variant="ghost" className="h-7 shrink-0 px-2" onClick={() => setInserting(true)} title="Insert a run's number (Ctrl+Alt+N, ⌘⌥N)">
+            <Hash /> Insert a run's number
+          </Button>
+        )}
         {selection && open && !open.locked && (
           <span className="flex shrink-0 gap-1">
             <Button size="sm" variant="outline" className="h-7 px-2" onClick={commentOnSelection}>
@@ -441,8 +514,11 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
             value={open.text}
             readOnly={!!open.locked}
             label={`Text of ${open.path}`}
+            language={openStyle === "markdown" ? "markdown" : "tex"}
             problems={fileProblems}
             marks={marks}
+            lineMarks={lineMarks}
+            onInsert={canInsert ? () => setInserting(true) : undefined}
             onChange={onChange}
             onSave={() => void saveNow()}
             onSelect={setSelection}
@@ -517,12 +593,15 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
             ))}
           </ul>
         ) : (
-          <p className="px-1.5 text-xs text-muted-foreground">No sections yet.</p>
+          <p className="px-1.5 text-xs text-muted-foreground">{marp ? "No slides yet." : "No sections yet."}</p>
         )}
       </div>
     </nav>
   );
 
+  const slidesPane = (
+    <MarpView handle={marpView} projectId={projectId} paperId={paper.id} folder={paper.folder} deckFolder={paper.folder} text={known[paper.mainPath]} mainSha={mainSha ?? ""} title={paper.title} className="min-h-0 flex-1" />
+  );
   const pdfPane =
     showing && st ? (
       <div className="flex min-h-0 flex-1 flex-col">
@@ -568,11 +647,16 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="start" className="max-w-[min(28rem,90vw)]">
-                  <DropdownMenuLabel>Papers</DropdownMenuLabel>
+                  <DropdownMenuLabel>Papers and slides</DropdownMenuLabel>
                   {papers.map((p) => (
                     <DropdownMenuItem key={p.id} onSelect={() => choose(p.id)} className="min-w-0">
-                      <span className="min-w-0 flex-1 truncate">{p.title}</span>
-                      <span className="shrink-0 font-mono text-xs text-muted-foreground">{p.folder || "/"}</span>
+                      {p.kind === "slides" ? <Presentation className="shrink-0" /> : <FileText className="shrink-0" />}
+                      <span className="grid min-w-0 flex-1">
+                        <span className="truncate">{p.title}</span>
+                        <span className="truncate text-xs text-muted-foreground">
+                          {kindName(p)} · <span className="font-mono">{p.folder || "/"}</span>
+                        </span>
+                      </span>
                     </DropdownMenuItem>
                   ))}
                 </DropdownMenuContent>
@@ -582,15 +666,18 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
                 {paper.title}
               </span>
             )}
+            {paper.kind === "slides" && <span className="shrink-0 rounded border px-1.5 py-px text-2xs text-muted-foreground">{kindName(paper)}</span>}
             <span className="flex min-w-0 items-center gap-1.5 px-1.5 text-xs text-muted-foreground" role="status">
-              {busy ? <Loader2 className="size-3.5 shrink-0 animate-spin" /> : last?.status === "failed" ? <CircleAlert className="size-3.5 shrink-0 text-destructive-foreground" /> : null}
-              <span className="truncate">{buildLine(last, Date.now(), st?.runningOther)}</span>
+              {marp ? null : busy ? <Loader2 className="size-3.5 shrink-0 animate-spin" /> : last?.status === "failed" ? <CircleAlert className="size-3.5 shrink-0 text-destructive-foreground" /> : null}
+              <span className="truncate">{marp ? "Rendered in your browser" : buildLine(last, Date.now(), st?.runningOther)}</span>
             </span>
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-            <Button size="sm" variant="outline" onClick={() => void build()} disabled={!st?.canBuild.ok || busy} title={st?.canBuild.ok ? "Build the PDF in your workspace" : st?.canBuild.reason || undefined}>
-              <Hammer /> Build
-            </Button>
+            {!marp && (
+              <Button size="sm" variant="outline" onClick={() => void build()} disabled={!st?.canBuild.ok || busy} title={st?.canBuild.ok ? "Build the PDF in your workspace" : st?.canBuild.reason || undefined}>
+                <Hammer /> Build
+              </Button>
+            )}
             <Button size="sm" onClick={() => setSaving(true)} disabled={!myDrafts.length}>
               <Save /> Save{myDrafts.length ? ` (${myDrafts.length})` : ""}
             </Button>
@@ -601,11 +688,17 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                <DropdownMenuItem asChild disabled={!showing}>
-                  <a href={showing ? pdfUrl(projectId, paper.id, showing, true) : undefined} download>
-                    <Download /> Download PDF
-                  </a>
-                </DropdownMenuItem>
+                {marp ? (
+                  <DropdownMenuItem onSelect={() => marpView.current?.print()}>
+                    <Printer /> Print or save as PDF
+                  </DropdownMenuItem>
+                ) : (
+                  <DropdownMenuItem asChild disabled={!showing}>
+                    <a href={showing ? pdfUrl(projectId, paper.id, showing, true) : undefined} download>
+                      <Download /> Download PDF
+                    </a>
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuItem asChild>
                   <Link href={`/projects/${encodeURIComponent(projectId)}/code`}>
                     <FileText /> Source, with the project's code
@@ -615,7 +708,7 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
             </DropdownMenu>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button size="icon" variant="ghost" className="size-8" aria-label="More for this paper">
+                <Button size="icon" variant="ghost" className="size-8" aria-label={paper.kind === "slides" ? "More for these slides" : "More for this paper"}>
                   <Ellipsis />
                 </Button>
               </DropdownMenuTrigger>
@@ -631,12 +724,12 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem onSelect={start} disabled={!canStart}>
-                  <Plus /> Start another paper
+                  <Plus /> Start another paper or slides
                 </DropdownMenuItem>
                 <DropdownMenuItem
                   onSelect={() =>
                     ask({
-                      title: "Remove this paper from the list?",
+                      title: paper.kind === "slides" ? "Remove these slides from the list?" : "Remove this paper from the list?",
                       text: "Its files stay in the project's code. Its comments, drafts and builds go.",
                       label: "Remove",
                       action: async () => {
@@ -654,7 +747,7 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
             <input ref={figureInput} type="file" className="hidden" accept={FIGURE_TYPES.map((t) => `.${t}`).join(",")} onChange={(e) => void addFigure(e.target.files).finally(() => (e.target.value = ""))} />
           </div>
         </div>
-        {!st?.canBuild.ok && st?.canBuild.reason && <p className="px-1.5 text-xs text-muted-foreground">{st.canBuild.reason}</p>}
+        {!marp && !st?.canBuild.ok && st?.canBuild.reason && <p className="px-1.5 text-xs text-muted-foreground">{st.canBuild.reason}</p>}
         {last?.status === "failed" && last.error && !problems.length && <p className="px-1.5 text-xs text-destructive-foreground">{last.error}</p>}
         {problems.length > 0 && (
           <div className="grid gap-1">
@@ -687,6 +780,22 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
             )}
           </div>
         )}
+        {summary && (
+          <div className="grid gap-1">
+            <button
+              type="button"
+              onClick={() => setShowNumbers((v) => !v)}
+              aria-expanded={showNumbers}
+              disabled={!numberItems.length}
+              className="flex w-fit max-w-full min-w-0 items-center gap-1 px-1.5 text-left text-xs text-muted-foreground enabled:hover:text-foreground"
+            >
+              <Hash className={cn("size-3.5 shrink-0", numberItems.some((i) => i.outcome !== "matches" || i.newer) && "text-amber")} />
+              <span className="min-w-0">{summary}</span>
+              {numberItems.length > 0 && <ChevronDown className={cn("size-3.5 shrink-0 transition-transform", showNumbers && "rotate-180")} />}
+            </button>
+            {showNumbers && numberItems.length > 0 && <NumbersList items={numberItems} folder={paper.folder} go={(item) => void goTo(item.path, item.line)} fix={fixNumber} />}
+          </div>
+        )}
       </div>
 
       {/* One pane at a time on a phone or a narrow window. */}
@@ -694,7 +803,7 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
         {(
           [
             ["write", "Write"],
-            ["pdf", "PDF"],
+            ["pdf", marp ? "Slides" : "PDF"],
             ["comments", commentCount ? `Comments (${commentCount})` : "Comments"],
           ] as const
         ).map(([id, label]) => (
@@ -719,7 +828,7 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
             <div className="hidden w-56 shrink-0 border-l border-line-soft xl:flex xl:min-h-0 xl:flex-col">{commentsPanel}</div>
           </div>
         </div>
-        <div className={cn("min-h-0 min-w-0 flex-col xl:flex", pane === "pdf" ? "flex" : "hidden")}>{pdfPane}</div>
+        <div className={cn("min-h-0 min-w-0 flex-col xl:flex", pane === "pdf" ? "flex" : "hidden")}>{marp ? slidesPane : pdfPane}</div>
         <div className={cn("min-h-0 min-w-0 flex-col xl:hidden", pane === "comments" ? "flex" : "hidden")}>{commentsPanel}</div>
       </div>
 
@@ -747,10 +856,11 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
           refreshPaper(client, projectId, paper.id);
         }}
       />
+      {checked && <InsertNumberDialog open={inserting} onOpenChange={setInserting} runs={checked.runs} metric={checked.metric} insert={insertNumber} />}
       <NameDialog
         open={renaming}
         onOpenChange={setRenaming}
-        title="Rename the paper"
+        title={paper.kind === "slides" ? "Rename the slides" : "Rename the paper"}
         label="Title"
         initial={paper.title}
         maxLength={LIMITS.title}

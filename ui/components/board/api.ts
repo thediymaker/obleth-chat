@@ -49,8 +49,9 @@ export interface Card {
   doneAt: string | null;
   /** Who put it in Up next last; a scheduled pickup takes only what a person put there. */
   nextBy?: "person" | "assistant" | null;
-  /** Waiting for the assistant of someone's pickup for this board, and whether it is mine. */
-  queued?: { mine: boolean; at: string } | null;
+  /** Waiting for the assistant of someone's pickup for this board, whether it is mine,
+   *  and whether that pickup is paused (or has ended), so it starts the card only once resumed. */
+  queued?: { mine: boolean; at: string; paused?: boolean } | null;
   /** Its chat came from a pickup run: the assistant works it on its own. */
   pickup?: { running: boolean } | null;
 }

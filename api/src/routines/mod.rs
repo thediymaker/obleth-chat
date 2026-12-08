@@ -931,14 +931,23 @@ async fn remove(
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
-    // A card a run of the routine works now is not left in Now with nobody on it.
+    // A card a run of the routine works now, or left in Needs you, is not left where
+    // nothing goes on with it: its answer could no longer reach the routine.
     let working: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT card_id, conversation_id FROM routine_runs
-         WHERE routine_id = $1 AND status = 'running' AND card_id IS NOT NULL AND conversation_id IS NOT NULL",
+        "SELECT DISTINCT x.card_id, x.conversation_id FROM routine_runs x
+         JOIN project_cards c ON c.id = x.card_id AND c.chat_id = x.conversation_id
+         WHERE x.routine_id = $1 AND (x.status = 'running' OR c.status = 'waiting')",
     )
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
+    // Cards waiting for a board's pickup stay where they are, with a line saying why
+    // the assistant did not take them.
+    sqlx::query("UPDATE project_cards SET progress = $2 WHERE queued_for = $1")
+        .bind(id)
+        .bind(pickup::TURNED_OFF_WAITING)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM routines WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -985,6 +994,10 @@ async fn resume(
         .execute(&s.store.pool)
         .await?;
     set_paused(&s.store.pool, user.id, id, false).await?;
+    // A board's pickup starts the cards that waited for it while it was paused.
+    if one(&s.store.pool, user.id, id).await?.kind == "board" {
+        pickup::start_queued(&s, id).await;
+    }
     reply(&s, user.id, id).await
 }
 

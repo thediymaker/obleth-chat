@@ -11,7 +11,9 @@
 //! How a run ends decides where its card goes, so a card the assistant took never
 //! sits in Now with nobody on it: done when the model marked it done, Needs you with
 //! a line saying why in every other case, and back where it was when the run never
-//! started. Answering such a card puts it back in the queue.
+//! started. Answering such a card sends it to Up next with the answer on it: waiting
+//! for the person's pickup when that pickup will take it, otherwise with a line that
+//! says why the assistant does not go on and what to do (`answer`).
 
 use super::run::{self, Ending, NotStarted, Outcome, Starting};
 use super::tools::one_line;
@@ -33,6 +35,20 @@ use serde_json::{json, Value};
 use sqlx::{PgConnection, PgPool, Row};
 use std::collections::HashSet;
 use uuid::Uuid;
+
+/// The line on a card that waited for a pickup when the pickup ended.
+pub const ENDED_WAITING: &str =
+    "Pickup for this board ended before the assistant took this card. Renew it and hand the card over, or take the card.";
+/// The line on a card that waited for a pickup when its person turned it off.
+pub const TURNED_OFF_WAITING: &str =
+    "Pickup for this board was turned off before the assistant took this card. Hand the card over again, or take it.";
+
+/// The line on a card a run worked when its person turned the pickup off.
+pub const TURNED_OFF_WORKING: &str =
+    "Pickup for this board was turned off while the assistant worked this card. Its chat has what it did: take the card to go on.";
+/// The line on a card a run left in Needs you when its person turned the pickup off.
+pub const TURNED_OFF_ASKING: &str =
+    "Pickup for this board was turned off before its question was answered. Its chat has what it did: take the card to go on.";
 
 /// How many cards a slot takes when the person does not say.
 pub const DEFAULT_CARDS: i32 = 1;
@@ -264,42 +280,170 @@ fn stands(status: &str, paused: Option<&str>) -> Result<(), ApiError> {
     }
 }
 
-/// After a person answered a card in Needs you: when the card's chat is theirs and
-/// came from a pickup run, and their pickup for the board has not ended, the card
-/// goes back in the queue and the assistant goes on in that chat.
-pub async fn answered(s: &AppState, user: Uuid, project: Uuid, card: Uuid) {
-    if !available(s).await {
-        return;
+/// Whether the card's chat came from a pickup run of it: a card such a run left in
+/// Needs you, whose answer `answer` sends on.
+pub async fn asked_by_pickup(
+    pool: &PgPool,
+    project: Uuid,
+    card: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM project_cards c
+                        JOIN routine_runs x ON x.card_id = c.id AND x.conversation_id = c.chat_id
+                        WHERE c.id = $1 AND c.project_id = $2)",
+    )
+    .bind(card)
+    .bind(project)
+    .fetch_one(pool)
+    .await
+}
+
+/// Where an answer to a card a pickup run asked sends it.
+#[derive(Debug, PartialEq)]
+pub struct AfterAnswer {
+    /// The pickup it waits for: the answering person's own, whose run asked.
+    pub queue: Option<Uuid>,
+    /// Whether that pickup starts it: on, or paused by its person, who still hand
+    /// cards over.
+    pub starts: bool,
+    /// Why the assistant does not go on, and what to do; empty when it goes on.
+    pub line: String,
+}
+
+/// The pickup of the card's chat as an answer finds it.
+#[derive(Debug, Default)]
+pub struct AnswerAt {
+    /// Routines run on this server.
+    pub available: bool,
+    /// The answering person is the one whose run asked.
+    pub theirs: bool,
+    pub answerer: String,
+    /// Whose run asked.
+    pub owner: String,
+    /// That person's pickup for the board: its id, status and why it is paused.
+    pub routine: Option<(Uuid, String, Option<String>)>,
+}
+
+/// Decides where an answer sends a card a pickup run asked: back to the asking
+/// person's pickup when it starts it, waiting for it when it is paused, and otherwise
+/// to Up next with a line saying why and what to do. The answer stays on the card.
+pub fn after_answer(at: &AnswerAt) -> AfterAnswer {
+    let line = |text: String| AfterAnswer {
+        queue: None,
+        starts: false,
+        line: one_line(&text, board::MAX_PROGRESS),
+    };
+    if !at.theirs {
+        return line(format!(
+            "Answered by {}; the run that asked was {}’s. Hand the card to the assistant or take it to go on.",
+            at.answerer, at.owner
+        ));
     }
-    let routine: Result<Option<Uuid>, _> = sqlx::query_scalar(
-        "SELECT r.id FROM project_cards c
-         JOIN conversations v ON v.id = c.chat_id AND v.owner_id = $1
-         JOIN routines r ON r.owner_id = $1 AND r.project_id = c.project_id AND r.kind = 'board'
-              AND r.status <> 'ended' AND r.ends_at > NOW()
-         WHERE c.id = $2 AND c.project_id = $3 AND c.status NOT IN ('done', 'dismissed')
-           AND EXISTS (SELECT 1 FROM routine_runs x WHERE x.card_id = c.id AND x.conversation_id = c.chat_id)",
+    if !at.available {
+        return line("Answered. Pickup is off on this server: take the card to go on.".into());
+    }
+    match &at.routine {
+        None => line(
+            "Answered. Pickup for this board is off: turn it on and hand the card over, or take the card."
+                .into(),
+        ),
+        Some((_, status, _)) if status == "ended" => line(
+            "Answered. Your pickup for this board has ended: renew it and hand the card over, or take the card."
+                .into(),
+        ),
+        Some((id, status, paused)) if status == "paused" && paused.as_deref() != Some("person") => {
+            AfterAnswer {
+                queue: Some(*id),
+                starts: false,
+                line: "Answered. Your pickup for this board is paused: resume it to go on, or take the card."
+                    .into(),
+            }
+        }
+        Some((id, ..)) => AfterAnswer {
+            queue: Some(*id),
+            starts: true,
+            line: String::new(),
+        },
+    }
+}
+
+/// A person answers a card a pickup run left in Needs you, or picks Go on. The card
+/// goes to Up next with the answer on it, never to Now with nothing running: waiting
+/// for the asking person's pickup, which starts it at once when there is room and
+/// goes on in the same chat, or with a line that says why the assistant does not go
+/// on and what to do.
+pub async fn answer(
+    s: &AppState,
+    user: Uuid,
+    project: Uuid,
+    card: Uuid,
+    mut change: Change,
+) -> Result<(), ApiError> {
+    let pool = &s.store.pool;
+    let available = available(s).await;
+    let row = sqlx::query(
+        "SELECT v.owner_id = $1 AS theirs,
+                COALESCE(NULLIF(a.display_name, ''), a.username) AS answerer,
+                COALESCE(NULLIF(o.display_name, ''), o.username) AS owner,
+                r.id AS routine, r.status, r.paused_reason, r.ends_at > NOW() AS current
+         FROM project_cards c
+         JOIN conversations v ON v.id = c.chat_id
+         JOIN users o ON o.id = v.owner_id
+         JOIN users a ON a.id = $1
+         LEFT JOIN routines r ON r.owner_id = v.owner_id AND r.project_id = c.project_id AND r.kind = 'board'
+         WHERE c.id = $2 AND c.project_id = $3",
     )
     .bind(user)
     .bind(card)
     .bind(project)
-    .fetch_optional(&s.store.pool)
-    .await;
-    match routine {
-        Ok(Some(routine)) => {
-            if let Err(error) = queue_hand(&s.store.pool, routine, card).await {
-                tracing::warn!(card = %card, "routines: could not queue an answered card: {error}");
-                return;
-            }
-            start_queued(s, routine).await;
-        }
-        Ok(None) => {}
-        Err(error) => {
-            tracing::warn!(card = %card, "routines: could not read an answered card: {error}")
-        }
+    .fetch_optional(pool)
+    .await?;
+    let at = match &row {
+        Some(row) => AnswerAt {
+            available,
+            theirs: row.get("theirs"),
+            answerer: row.get("answerer"),
+            owner: row.get("owner"),
+            routine: row.get::<Option<Uuid>, _>("routine").map(|id| {
+                let current: bool = row.get::<Option<bool>, _>("current").unwrap_or(false);
+                let status: String = row.get("status");
+                (
+                    id,
+                    if current { status } else { "ended".into() },
+                    row.get("paused_reason"),
+                )
+            }),
+        },
+        None => AnswerAt::default(),
+    };
+    let after = after_answer(&at);
+    change.status = Some("next".into());
+    if !after.line.is_empty() {
+        change.progress = Some(after.line.clone());
     }
+    let mut tx = pool.begin().await?;
+    board::lock(&mut tx, user, project).await?;
+    board::change_in(&mut tx, project, card, Actor::person(user), change).await?;
+    if let Some(routine) = after.queue {
+        sqlx::query(
+            "UPDATE project_cards SET queued_for = $1, queued_at = clock_timestamp(), queued_hand = TRUE
+             WHERE id = $2 AND (queued_for IS NULL OR queued_for = $1)",
+        )
+        .bind(routine)
+        .bind(card)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    if let (Some(routine), true) = (after.queue, after.starts) {
+        start_queued(s, routine).await;
+    }
+    Ok(())
 }
 
-/// The routine was deleted while a run worked the card: the card goes to Needs you.
+/// The routine was deleted while a run worked the card or the card waited in Needs
+/// you for an answer to one of its runs: the card goes to Up next with a line saying
+/// so, since nothing would go on with it in Now or with an answer.
 pub async fn turned_off(pool: &PgPool, owner: Uuid, card: Uuid, chat: Uuid) {
     let moved = async {
         let mut tx = pool.begin().await?;
@@ -315,16 +459,22 @@ pub async fn turned_off(pool: &PgPool, owner: Uuid, card: Uuid, chat: Uuid) {
         let Some(was) = board::where_is(&mut tx, card).await? else {
             return Ok(());
         };
-        if was.status == "doing"
-            && was.chat_id == Some(chat)
-            && was.worker.as_deref() == Some("assistant")
-        {
-            ask(
+        let line = match was.status.as_str() {
+            "doing" if was.worker.as_deref() == Some("assistant") => TURNED_OFF_WORKING,
+            "waiting" => TURNED_OFF_ASKING,
+            _ => return Ok(()),
+        };
+        if was.chat_id == Some(chat) {
+            board::change_in(
                 &mut tx,
                 project,
                 card,
-                owner,
-                "Pickup for this board was turned off while the assistant worked this card. Its chat has what it did.",
+                Actor::assistant(owner),
+                Change {
+                    status: Some("next".into()),
+                    progress: Some(line.into()),
+                    ..Default::default()
+                },
             )
             .await?;
         }
@@ -935,6 +1085,14 @@ async fn hand(
         return Err(ApiError::conflict(
             "This card is done. Move it back to hand it over.",
         ));
+    }
+    // Another person's pickup run working it now is not taken over, between its
+    // turns either.
+    if found.pickup_running == Some(true) && found.worker_id != Some(user.id) {
+        return Err(ApiError::conflict(format!(
+            "{}’s assistant is working this card right now",
+            found.worker_name.as_deref().unwrap_or("Someone")
+        )));
     }
     if found.status == "doing" && found.chat_working {
         return Err(ApiError::conflict("A chat is working this card right now"));

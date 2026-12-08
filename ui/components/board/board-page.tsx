@@ -37,16 +37,19 @@ export function ProjectBoard() {
   // The pickup dialog, and the card to hand over once it is saved.
   const [setup, setSetup] = useState<{ then: Card | null } | null>(null);
   const available = !!pickup.data?.available;
+  const mine = pickup.data?.routine;
+  const confirm = useConfirm();
   const actions = useCardActions(projectId, {
     on: available,
-    ready: !!pickup.data?.routine,
+    ready: !!mine,
+    going: !!mine && (mine.status === "on" || (mine.status === "paused" && mine.pausedReason === "person")),
     setUp: (card) => {
       setOpen(null);
       setSetup({ then: card });
     },
+    ask: confirm.ask,
     changed: () => void pickup.refetch(),
   });
-  const confirm = useConfirm();
   const [making, setMaking] = useState(false);
   const [dragging, setDragging] = useState<Card | null>(null);
 

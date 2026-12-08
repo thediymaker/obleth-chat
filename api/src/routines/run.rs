@@ -287,11 +287,13 @@ pub async fn tidy(pool: &PgPool, idle_days: i32) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
-    // A card does not wait for a pickup that has ended.
+    // A card does not wait for a pickup that has ended: it stays where it is, with a
+    // line saying why the assistant did not take it.
     sqlx::query(
-        "UPDATE project_cards SET queued_for = NULL, queued_at = NULL, queued_hand = FALSE
+        "UPDATE project_cards SET queued_for = NULL, queued_at = NULL, queued_hand = FALSE, progress = $1
          WHERE queued_for IN (SELECT id FROM routines WHERE status = 'ended')",
     )
+    .bind(pickup::ENDED_WAITING)
     .execute(pool)
     .await?;
     sqlx::query(

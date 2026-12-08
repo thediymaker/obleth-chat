@@ -202,6 +202,9 @@ pub struct Card {
     /// that routine is person $1's.
     pub queued_at: Option<DateTime<Utc>>,
     pub queued_mine: Option<bool>,
+    /// That routine does not take cards now: paused for anything but its person's own
+    /// pause, or ended. Resuming it starts the card.
+    pub queued_paused: Option<bool>,
     /// Its chat came from a pickup run of this card; whether that run goes now.
     pub pickup_running: Option<bool>,
 }
@@ -218,7 +221,9 @@ const CARD: &str = "SELECT c.id, c.project_id, c.title, c.notes, c.kind, c.statu
         c.source_chat_id, s.owner_id = $1 AS source_mine, CASE WHEN s.owner_id = $1 THEN s.title END AS source_title,
         c.steps, c.progress, c.question, c.options, c.answer, c.answered_at, c.links,
         c.created_at, c.updated_at, c.started_at, c.done_at, c.next_by,
-        CASE WHEN c.queued_for IS NOT NULL THEN c.queued_at END AS queued_at, q.owner_id = $1 AS queued_mine, k.running AS pickup_running
+        CASE WHEN c.queued_for IS NOT NULL THEN c.queued_at END AS queued_at, q.owner_id = $1 AS queued_mine,
+        q.status = 'ended' OR (q.status = 'paused' AND q.paused_reason IS DISTINCT FROM 'person') AS queued_paused,
+        k.running AS pickup_running
     FROM project_cards c
     LEFT JOIN users mu ON mu.id = c.created_by
     LEFT JOIN users wu ON wu.id = c.worker_id
@@ -273,6 +278,7 @@ impl Card {
             "queued": self.queued_at.map(|at| json!({
                 "mine": self.queued_mine.unwrap_or(false),
                 "at": at,
+                "paused": self.queued_paused.unwrap_or(false),
             })),
             "pickup": self.pickup_running.map(|running| json!({"running": running})),
         })
@@ -315,7 +321,7 @@ pub async fn visible(pool: &PgPool, user: Uuid, project: Uuid) -> Result<(), Api
 /// Takes the project's row lock for a change to its board, after checking person
 /// `user` may use it. Every board write takes it first, so writes to one board take
 /// turns. FOR NO KEY UPDATE leaves rows that only point at the project free to change.
-async fn lock(tx: &mut PgConnection, user: Uuid, project: Uuid) -> Result<(), ApiError> {
+pub(crate) async fn lock(tx: &mut PgConnection, user: Uuid, project: Uuid) -> Result<(), ApiError> {
     let found: Option<Uuid> = sqlx::query_scalar(&format!(
         "SELECT p.id FROM projects p WHERE p.id = $2 AND {VISIBLE} FOR NO KEY UPDATE OF p"
     ))
@@ -1051,11 +1057,15 @@ async fn update(
 ) -> Result<Json<Value>, ApiError> {
     let user = s.auth.require(&headers, true).await?;
     let pool = &s.store.pool;
-    let answered = body.answer.is_some();
-    change(pool, project, id, Actor::person(user.id), body).await?;
-    // An answer to a card a pickup run asked sends it back to the assistant.
-    if answered {
-        crate::routines::pickup::answered(&s, user.id, project, id).await;
+    // An answer to a card a pickup run asked goes back to the pickup, or says why not.
+    let pickup = body.answer.is_some() && {
+        visible(pool, user.id, project).await?;
+        crate::routines::pickup::asked_by_pickup(pool, project, id).await?
+    };
+    if pickup {
+        crate::routines::pickup::answer(&s, user.id, project, id, body).await?;
+    } else {
+        change(pool, project, id, Actor::person(user.id), body).await?;
     }
     let card = card(pool, user.id, project, id).await?;
     Ok(Json(json!({"card": card.json()})))

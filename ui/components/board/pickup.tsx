@@ -142,7 +142,7 @@ export function PickupDialog({
     r &&
     confirm.ask({
       title: "Turn off pickup for this board?",
-      text: "The assistant stops picking up this board’s cards. Cards waiting for it stay where they are, its history and what it may do without asking are deleted, and the chats of its runs stay.",
+      text: "The assistant stops picking up this board’s cards. Cards waiting for it stay where they are; a card it is working or left in Needs you goes to Up next. Each says why on the card. Its history and what it may do without asking are deleted, and the chats of its runs stay.",
       label: "Turn off pickup",
       action: async () => {
         await api.request(routinePath(r.id), { method: "DELETE" });

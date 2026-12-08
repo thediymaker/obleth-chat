@@ -18,6 +18,7 @@ import { Input } from "@/components/ui/input";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { useBranding } from "@/lib/branding-context";
 import { chatDraft } from "@/lib/chat/chat-draft";
+import { useUser } from "@/lib/session";
 import { cn } from "@/lib/utils";
 import { type Card, type CardChange, type CardStatus, type Step, COLUMN_NAMES, alive, changeCard, deleteCard, handCard, refreshBoard, takeBackCard } from "./api";
 
@@ -74,9 +75,19 @@ export interface PickupHand {
   on: boolean;
   /** The person has a pickup for this board; without one, handing over sets it up first. */
   ready: boolean;
+  /** That pickup takes cards now: on, or paused by the person (who still hand cards over). */
+  going?: boolean;
+  /** Asks before handing over a card someone else is on. */
+  ask?: (question: { title: string; text: string; label: string; action: () => Promise<void> | void }) => void;
   setUp: (card: Card) => void;
   /** After a card was handed over or taken back. */
   changed?: () => void;
+}
+
+/** Who else is on a card, by name: a person, or the assistant in someone else's chat. */
+export function otherOn(card: Card, me: string): string | null {
+  if (card.status !== "doing" || !card.workerUser || card.workerUser.id === me) return null;
+  return card.workerUser.name || "Someone";
 }
 
 /** Whether a card can be handed to the assistant: not done, not worked in a live turn, not waiting already. */
@@ -84,14 +95,45 @@ export const handable = (card: Card) => card.status !== "done" && card.status !=
 
 /** Changing a card from the board or an open card: a failure is toasted, a success refreshes the board. */
 export function useCardActions(projectId: string, pickup?: PickupHand) {
+  const me = useUser().id;
   const client = useQueryClient();
   const store = useChatStore();
   const router = useRouter();
-  async function change(card: Card, body: CardChange, done?: string, undo?: CardChange) {
+  async function change(card: Card, body: CardChange, done?: string | ((changed: Card) => string), undo?: CardChange) {
     try {
-      await changeCard(projectId, card.id, body);
+      const changed = await changeCard(projectId, card.id, body);
       refreshBoard(client, projectId);
-      if (done) toast(done, undo ? { action: { label: "Undo", onClick: () => void change(card, undo) } } : undefined);
+      const said = typeof done === "function" ? done(changed) : done;
+      if (said) toast(said, undo ? { action: { label: "Undo", onClick: () => void change(card, undo) } } : undefined);
+      return true;
+    } catch (e) {
+      toast(messageOf(e));
+      return false;
+    }
+  }
+  async function hand(card: Card, asked = false): Promise<boolean> {
+    if (!pickup?.on) return false;
+    if (!pickup.ready) {
+      pickup.setUp(card);
+      return false;
+    }
+    const other = otherOn(card, me);
+    if (other && !asked && pickup.ask) {
+      pickup.ask({
+        title: "Hand this card to the assistant?",
+        text: `${other} is on “${card.title}”. The assistant takes it over from them when it starts.`,
+        label: "Hand it over",
+        action: async () => {
+          await hand(card, true);
+        },
+      });
+      return false;
+    }
+    try {
+      const handed = await handCard(projectId, card.id);
+      refreshBoard(client, projectId);
+      pickup.changed?.();
+      toast(handed.queued ? "Handed over. It waits until the assistant finishes the card it is on." : "Handed to the assistant. It works the card in the background.");
       return true;
     } catch (e) {
       toast(messageOf(e));
@@ -114,24 +156,9 @@ export function useCardActions(projectId: string, pickup?: PickupHand) {
     },
     openChat: (card: Card) => card.chat?.mine && router.push(`/chat/${encodeURIComponent(card.chat.id)}`),
     pickup,
-    /** Hands the card to the person's pickup: the assistant works it in the background. */
-    async hand(card: Card) {
-      if (!pickup?.on) return false;
-      if (!pickup.ready) {
-        pickup.setUp(card);
-        return false;
-      }
-      try {
-        const handed = await handCard(projectId, card.id);
-        refreshBoard(client, projectId);
-        pickup.changed?.();
-        toast(handed.queued ? "Handed over. It waits until the assistant finishes the card it is on." : "Handed to the assistant. It works the card in the background.");
-        return true;
-      } catch (e) {
-        toast(messageOf(e));
-        return false;
-      }
-    },
+    /** Hands the card to the person's pickup: the assistant works it in the background.
+     *  A card someone else is on asks first, naming them. */
+    hand,
     async takeBack(card: Card) {
       try {
         await takeBackCard(projectId, card.id);
@@ -244,10 +271,19 @@ export function CardMenu({
 /** A quiet mark on a card that waits for the assistant of a board's pickup. */
 export function QueuedMark({ card, className }: { card: Card; className?: string }) {
   if (!card.queued) return null;
+  const words = card.queued.paused
+    ? card.queued.mine
+      ? "Waiting for your pickup, which is paused"
+      : "Waiting for someone’s paused pickup"
+    : card.queued.mine
+      ? "Waiting for the assistant"
+      : "Waiting for someone’s assistant";
   return (
     <span className={cn("inline-flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground", className)}>
       <Clock3 className="size-3 shrink-0" aria-hidden />
-      <span className="truncate">{card.queued.mine ? "Waiting for the assistant" : "Waiting for someone’s assistant"}</span>
+      <span className="truncate" title={words}>
+        {words}
+      </span>
     </span>
   );
 }
@@ -257,16 +293,24 @@ function AssistantGlyph() {
   return <NamedIcon name={branding.icons.assistant || "chat"} />;
 }
 
+/** What an answer did to the card, from the card the server sent back. */
+export function answeredWords(card: Card): string {
+  if (card.queued && !card.queued.paused) return "Answered; the assistant goes on with it";
+  if (card.status === "doing") return "Answered; the card is back in Now";
+  return "Answered; the card is back in Up next";
+}
+
 /** A Needs you card's question, answered with one of its options or in words. */
 export function Answer({ card, actions }: { card: Card; actions: CardActions }) {
   const [text, setText] = useState("");
-  // A card a pickup run of this person's left here goes back to the assistant.
-  const pickedUp = !!card.pickup && !!card.chat?.mine && !!actions.pickup?.ready;
+  // A card a pickup run of this person's left here goes back to the assistant, while
+  // that pickup takes cards.
+  const pickedUp = !!card.pickup && !!card.chat?.mine && !!actions.pickup?.ready && !!actions.pickup?.going;
   const [busy, setBusy] = useState(false);
   async function answer(value: string) {
     if (!value.trim()) return;
     setBusy(true);
-    const ok = await actions.change(card, { answer: value.trim() }, pickedUp ? "Answered; the assistant goes on with it" : card.chat ? "Answered; the card is back in Now" : "Answered; the card is back in Up next");
+    const ok = await actions.change(card, { answer: value.trim() }, answeredWords);
     setBusy(false);
     if (ok) setText("");
   }

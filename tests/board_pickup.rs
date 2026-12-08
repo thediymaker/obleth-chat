@@ -835,3 +835,395 @@ async fn a_run_its_replica_left_leaves_its_card_in_needs_you(pool: PgPool) {
         "The assistant stopped without marking this card done. Its chat has what it did."
     );
 }
+
+/// Shares the project with a new group that `member` is in.
+async fn share(pool: &PgPool, project: Uuid, member: Uuid) {
+    let group = Uuid::new_v4();
+    sqlx::query("INSERT INTO user_groups(id,name) VALUES($1,$2)")
+        .bind(group)
+        .bind(format!("Lab {}", group.simple()))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO user_group_members(group_id,user_id) VALUES($1,$2)")
+        .bind(group)
+        .bind(member)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE projects SET scope = 'group', group_id = $2 WHERE id = $1")
+        .bind(project)
+        .bind(group)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// A card a pickup run of `me`'s left in Needs you with a question; its chat.
+async fn asked(f: &Fixture, me: &Session, project: Uuid, title: &str) -> (Uuid, Uuid) {
+    let id = add(f, me, project, title, "next").await;
+    *f.script.lock().unwrap() = calls(&[(
+        "call_ask",
+        "board_update",
+        json!({"card": short(id), "question": "Log or linear axis?", "options": ["Log", "Linear"]}),
+    )]);
+    let (status, body) = hand(f, me, project, id).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let run = run_of(&f.pool, id).await;
+    let (status, _, chat) = ended(&f.pool, run).await;
+    assert_eq!(status, "needs");
+    *f.script.lock().unwrap() = json!([]);
+    (id, chat.unwrap())
+}
+
+async fn answer(f: &Fixture, who: &Session, project: Uuid, id: Uuid, text: &str) -> Value {
+    let (status, body) = call(
+        &f.app,
+        "PATCH",
+        &format!("/api/projects/{project}/cards/{id}"),
+        json!({"answer": text}),
+        who,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["card"].clone()
+}
+
+async fn runs_on(pool: &PgPool, card: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM routine_runs WHERE card_id = $1")
+        .bind(card)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// An answered card no pickup will start: in Up next, its answer on it, nobody on
+/// it, with `line` and no run.
+async fn left_in_up_next(f: &Fixture, card: &Value, line: &str) {
+    assert_eq!(card["status"], "next", "{card}");
+    assert_eq!(card["progress"], line, "{card}");
+    assert!(card["worker"].is_null(), "{card}");
+    assert!(card["queued"].is_null(), "{card}");
+    assert_eq!(card["question"], "Log or linear axis?");
+    assert!(!card["answer"].as_str().unwrap().is_empty(), "{card}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let id: Uuid = card["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(runs_on(&f.pool, id).await, 1, "no run starts");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_answer_after_the_pickup_was_turned_off_or_ended_says_so_in_up_next(pool: PgPool) {
+    let f = fixture(pool).await;
+    let me = login(&f).await;
+    let (project, routine) = setup(&f, &me).await;
+    let (ended_card, _) = asked(&f, &me, project, "Choose the axis").await;
+    let (gone_card, _) = asked(&f, &me, project, "Choose the colours").await;
+    // Ended: Go on, as the card offers.
+    sqlx::query("UPDATE routines SET status = 'ended', ends_at = NOW() WHERE id = $1")
+        .bind(Uuid::parse_str(&routine).unwrap())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let answered = answer(&f, &me, project, ended_card, "Go on").await;
+    left_in_up_next(
+        &f,
+        &answered,
+        "Answered. Your pickup for this board has ended: renew it and hand the card over, or take the card.",
+    )
+    .await;
+    // Turned off: the pickup is deleted, and the card it asked goes to Up next at once,
+    // where nothing waits for an answer that could no longer reach it.
+    let (status, _) = call(
+        &f.app,
+        "DELETE",
+        &format!("/api/routines/{routine}"),
+        Value::Null,
+        &me,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let left = card(&f, &me, project, gone_card).await["card"].clone();
+    assert_eq!(left["status"], "next", "{left}");
+    assert_eq!(
+        left["progress"],
+        "Pickup for this board was turned off before its question was answered. Its chat has what it did: take the card to go on."
+    );
+    assert!(left["worker"].is_null(), "{left}");
+    assert_eq!(
+        left["question"], "Log or linear axis?",
+        "the question stays"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn turning_pickup_off_while_it_works_a_card_leaves_the_card_in_up_next(pool: PgPool) {
+    let f = fixture(pool).await;
+    let me = login(&f).await;
+    let (project, routine) = setup(&f, &me).await;
+    let id = add(&f, &me, project, "Think slowly about the axis", "idea").await;
+    hand(&f, &me, project, id).await;
+    for _ in 0..100 {
+        if card(&f, &me, project, id).await["card"]["pickup"]["running"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (status, _) = call(
+        &f.app,
+        "DELETE",
+        &format!("/api/routines/{routine}"),
+        Value::Null,
+        &me,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let left = card(&f, &me, project, id).await["card"].clone();
+    assert_eq!(
+        (left["status"].as_str(), left["progress"].as_str()),
+        (
+            Some("next"),
+            Some("Pickup for this board was turned off while the assistant worked this card. Its chat has what it did: take the card to go on.")
+        )
+    );
+    assert!(left["worker"].is_null(), "{left}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_answer_with_routines_off_on_the_server_says_so_in_up_next(pool: PgPool) {
+    let f = fixture(pool).await;
+    let me = login(&f).await;
+    let (project, _) = setup(&f, &me).await;
+    let (id, _) = asked(&f, &me, project, "Choose the axis").await;
+    call(
+        &f.app,
+        "PUT",
+        "/api/admin/routines",
+        json!({"enabled":false,"minHours":4,"maxDays":90,"idleDays":14,"perPerson":10,"maxMinutes":30,"atOnce":4}),
+        &me,
+    )
+    .await;
+    let card = answer(&f, &me, project, id, "Log").await;
+    left_in_up_next(
+        &f,
+        &card,
+        "Answered. Pickup is off on this server: take the card to go on.",
+    )
+    .await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn another_members_answer_stays_on_the_card_in_up_next_and_says_whose_run_asked(
+    pool: PgPool,
+) {
+    let f = fixture(pool).await;
+    let me = login(&f).await;
+    let (project, _) = setup(&f, &me).await;
+    let ben = person(&f.pool, "Ben").await;
+    share(&f.pool, project, ben.id).await;
+    let (id, _) = asked(&f, &me, project, "Choose the axis").await;
+    let card = answer(&f, &ben, project, id, "Linear").await;
+    left_in_up_next(
+        &f,
+        &card,
+        "Answered by Ben; the run that asked was test-admin’s. Hand the card to the assistant or take it to go on.",
+    )
+    .await;
+    assert_eq!(card["answer"], "Linear");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_answer_while_the_pickup_is_paused_waits_for_it_and_resuming_starts_it(pool: PgPool) {
+    let f = fixture(pool).await;
+    let me = login(&f).await;
+    let (project, routine) = setup(&f, &me).await;
+    let (id, chat) = asked(&f, &me, project, "Choose the axis").await;
+    for reason in ["idle", "failures", "project"] {
+        sqlx::query("UPDATE routines SET status = 'paused', paused_reason = $2 WHERE id = $1")
+            .bind(Uuid::parse_str(&routine).unwrap())
+            .bind(reason)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        // A tick does not start it either.
+        obleth_chat::routines::run::tick(&f.state).await.unwrap();
+        let shown = card(&f, &me, project, id).await["card"].clone();
+        if shown["status"] == "waiting" {
+            let card = answer(&f, &me, project, id, "Log").await;
+            assert_eq!(card["status"], "next", "{card}");
+            assert_eq!(
+                card["progress"],
+                "Answered. Your pickup for this board is paused: resume it to go on, or take the card."
+            );
+            assert_eq!(card["queued"]["mine"], true, "{card}");
+            assert_eq!(card["queued"]["paused"], true, "{card}");
+            assert_eq!(card["answer"], "Log");
+        } else {
+            assert_eq!(shown["queued"]["paused"], true, "{reason}: {shown}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(runs_on(&f.pool, id).await, 1, "{reason}: no run starts");
+    }
+    // Resuming starts what waited, in the same chat, with the answer.
+    *f.script.lock().unwrap() = calls(&[(
+        "call_done",
+        "board_update",
+        json!({"card": short(id), "move_to": "done"}),
+    )]);
+    let (status, body) = call(
+        &f.app,
+        "POST",
+        &format!("/api/routines/{routine}/resume"),
+        json!({}),
+        &me,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut second = None;
+    for _ in 0..100 {
+        if runs_on(&f.pool, id).await == 2 {
+            second = Some(run_of(&f.pool, id).await);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (status, _, again) = ended(&f.pool, second.expect("resuming started the card")).await;
+    assert_eq!((status.as_str(), again), ("reported", Some(chat)));
+    let users: Vec<String> = last_request(&f.seen)["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .map(|m| m["content"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        users.last().map(String::as_str),
+        Some("Go on with the card. My answer: Log")
+    );
+    assert_eq!(card(&f, &me, project, id).await["card"]["status"], "done");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_answer_to_a_pickup_that_goes_on_waits_in_up_next_never_in_now_without_a_run(
+    pool: PgPool,
+) {
+    let f = fixture(pool).await;
+    let me = login(&f).await;
+    let (project, routine) = setup(&f, &me).await;
+    let (id, _) = asked(&f, &me, project, "Choose the axis").await;
+    // Another card's run is going, so the answered card waits its turn.
+    sqlx::query("INSERT INTO routine_runs (id, routine_id, owner_id, deadline_at) VALUES ($1, $2, $3, NOW() + INTERVAL '10 minutes')")
+        .bind(Uuid::new_v4())
+        .bind(Uuid::parse_str(&routine).unwrap())
+        .bind(me.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let card = answer(&f, &me, project, id, "Log").await;
+    assert_eq!(card["status"], "next", "{card}");
+    assert_eq!(
+        card["queued"]["mine"], true,
+        "with the waiting mark: {card}"
+    );
+    assert_eq!(card["queued"]["paused"], false, "{card}");
+    assert_eq!(card["answer"], "Log");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn cards_waiting_for_a_pickup_that_ends_or_is_turned_off_say_so(pool: PgPool) {
+    let f = fixture(pool).await;
+    let me = login(&f).await;
+    let (project, routine) = setup(&f, &me).await;
+    let routine = Uuid::parse_str(&routine).unwrap();
+    // A run going keeps handed cards waiting.
+    sqlx::query("INSERT INTO routine_runs (id, routine_id, owner_id, deadline_at) VALUES ($1, $2, $3, NOW() + INTERVAL '10 minutes')")
+        .bind(Uuid::new_v4())
+        .bind(routine)
+        .bind(me.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let first = add(&f, &me, project, "Plot the decode sweep", "next").await;
+    hand(&f, &me, project, first).await;
+    sqlx::query("UPDATE routines SET ends_at = NOW() - INTERVAL '1 second' WHERE id = $1")
+        .bind(routine)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    obleth_chat::routines::run::tidy(&f.pool, 14).await.unwrap();
+    let left = card(&f, &me, project, first).await["card"].clone();
+    assert!(left["queued"].is_null(), "{left}");
+    assert_eq!(
+        (left["status"].as_str(), left["progress"].as_str()),
+        (
+            Some("next"),
+            Some("Pickup for this board ended before the assistant took this card. Renew it and hand the card over, or take the card.")
+        )
+    );
+    // Renewed and turned off with a card waiting.
+    sqlx::query(
+        "UPDATE routines SET status = 'on', ends_at = NOW() + INTERVAL '30 days' WHERE id = $1",
+    )
+    .bind(routine)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let second = add(&f, &me, project, "Write the caption", "idea").await;
+    hand(&f, &me, project, second).await;
+    let (status, _) = call(
+        &f.app,
+        "DELETE",
+        &format!("/api/routines/{routine}"),
+        Value::Null,
+        &me,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let left = card(&f, &me, project, second).await["card"].clone();
+    assert!(left["queued"].is_null(), "{left}");
+    assert_eq!(
+        (left["status"].as_str(), left["progress"].as_str()),
+        (
+            Some("idea"),
+            Some("Pickup for this board was turned off before the assistant took this card. Hand the card over again, or take it.")
+        )
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_card_another_persons_pickup_run_works_now_is_not_handed_over(pool: PgPool) {
+    let f = fixture(pool).await;
+    let me = login(&f).await;
+    let (project, _) = setup(&f, &me).await;
+    let ben = person(&f.pool, "Ben").await;
+    share(&f.pool, project, ben.id).await;
+    let (status, body) = call(
+        &f.app,
+        "PUT",
+        &format!("/api/projects/{project}/pickup"),
+        json!({"model":"fixture-model","schedule":{"kind":"weekdays","time":"08:00"},"timeZone":"Europe/Berlin"}),
+        &ben,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = add(&f, &me, project, "Think slowly about the axis", "idea").await;
+    hand(&f, &me, project, id).await;
+    let run = run_of(&f.pool, id).await;
+    for _ in 0..100 {
+        if card(&f, &me, project, id).await["card"]["pickup"]["running"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (status, body) = hand(&f, &ben, project, id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        "test-admin’s assistant is working this card right now"
+    );
+    sqlx::query("UPDATE routine_runs SET deadline_at = NOW() WHERE id = $1")
+        .bind(run)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    ended(&f.pool, run).await;
+}

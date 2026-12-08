@@ -11,6 +11,7 @@ import { dayFromToday, pickupWords, type Pickup, type Routine, type RoutineDetai
 import { RoutinePage, RoutinesPage } from "@/components/routines/routines-page";
 import type { Card } from "./api";
 import { ProjectBoard } from "./board-page";
+import { answeredWords } from "./card-parts";
 import { pickupBody } from "./pickup";
 
 vi.mock("@/lib/session", () => import("@/components/manage/test-utils"));
@@ -213,6 +214,36 @@ describe("the board's pickup", () => {
     const asked = within(screen.getByRole("region", { name: "Needs you" })).getByRole("article", { name: "Choose the axis" });
     expect(within(asked).getByText(/stopped without marking this card done/)).toBeInTheDocument();
     expect(within(asked).getByText("Your answer sends it back to the assistant, in the same chat.")).toBeInTheDocument();
+  });
+
+  it("with the pickup paused for anything but the person, the answer line does not promise the assistant goes on, and a waiting card says the pickup is paused", async () => {
+    const paused = { ...board, cards: [...board.cards, card("c-held", "Label the axes", { status: "next", position: 2, nextBy: "person", queued: { mine: true, at: "2026-12-06T10:00:00Z", paused: true } })] };
+    mockApi((path) => (path === "/api/projects/p1/cards" ? paused : api(on({ status: "paused", pausedReason: "idle" }))(path)), { routines: true });
+    renderPage(<ProjectBoard />, { user: { role: "user" } });
+    const held = await within(await screen.findByRole("region", { name: "Up next" })).findByRole("article", { name: "Label the axes" });
+    expect(within(held).getByText("Waiting for your pickup, which is paused")).toBeInTheDocument();
+    const asked = within(screen.getByRole("region", { name: "Needs you" })).getByRole("article", { name: "Choose the axis" });
+    expect(within(asked).queryByText("Your answer sends it back to the assistant, in the same chat.")).toBeNull();
+  });
+
+  it("an answer says where the card went, from the card the server sent back", () => {
+    expect(answeredWords(card("a", "x", { status: "next", queued: { mine: true, at: "2026-12-06T10:00:00Z" } }))).toBe("Answered; the assistant goes on with it");
+    expect(answeredWords(card("a", "x", { status: "next", queued: { mine: true, at: "2026-12-06T10:00:00Z", paused: true }, progress: "Answered. Your pickup for this board is paused: resume it to go on, or take the card." }))).toBe("Answered; the card is back in Up next");
+    expect(answeredWords(card("a", "x", { status: "doing" }))).toBe("Answered; the card is back in Now");
+  });
+
+  it("handing over a card someone else is on asks first, naming them", async () => {
+    const taken = { ...board, cards: [...board.cards, card("c-ben", "Check the units twice", { status: "doing", position: 1, worker: "person", workerUser: { id: "u2", name: "Ben" } })] };
+    const calls = mockApi((path) => (path === "/api/projects/p1/cards" ? taken : api(on())(path)), { routines: true });
+    renderPage(<ProjectBoard />, { user: { role: "user" } });
+    await screen.findByText("On its own");
+    const open = await menu("Check the units twice");
+    await userEvent.click(within(open).getByRole("menuitem", { name: /Hand to the assistant/ }));
+    const ask = await screen.findByRole("alertdialog", { name: "Hand this card to the assistant?" });
+    expect(within(ask).getByText(/Ben is on “Check the units twice”/)).toBeInTheDocument();
+    expect(calls.some((c) => c.path.endsWith("/hand"))).toBe(false);
+    await userEvent.click(within(ask).getByRole("button", { name: "Hand it over" }));
+    await waitFor(() => expect(calls.some((c) => c.path === "/api/projects/p1/cards/c-ben/hand" && c.method === "POST")).toBe(true));
   });
 
   it("paused for failures says why; ended offers Renew", async () => {

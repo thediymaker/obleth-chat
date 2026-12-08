@@ -124,8 +124,9 @@ interface Setup {
   comments?: Comment[];
   save?: unknown;
   numbers?: Numbers;
+  features?: Record<string, boolean>;
 }
-function setup({ papers = [paper], detail = state(), files = {}, comments = [], save, numbers = { available: false } }: Setup = {}) {
+function setup({ papers = [paper], detail = state(), files = {}, comments = [], save, numbers = { available: false }, features = {} }: Setup = {}) {
   const all: Record<string, FileDetail> = { "paper/main.tex": file("paper/main.tex", MAIN), "paper/refs.bib": file("paper/refs.bib", "@book{x,}\n"), ...files };
   return mockApi((path: string, options: RequestOptions) => {
     if (path === "/api/projects/p1/papers" && options.method === "POST") return { paper };
@@ -139,7 +140,7 @@ function setup({ papers = [paper], detail = state(), files = {}, comments = [], 
     if (path === "/api/projects/p1/papers/pa1/build") return detail;
     if (path === "/api/projects/p1/code/files") return { files: [{ path: "notes/report.tex" }, { path: "src/run.py" }] };
     return {};
-  });
+  }, features);
 }
 
 let store: ReturnType<typeof fakeStore>;
@@ -201,6 +202,55 @@ describe("the Paper tab", () => {
     await userEvent.click(screen.getByRole("button", { name: /1 error/ }));
     expect(screen.getByText("Undefined control sequence")).toBeInTheDocument();
     expect(await screen.findByTestId("problems")).toHaveTextContent("error@4");
+  });
+
+  it("opens the end of a failed build's log from the problems area, scrolling inside its box", async () => {
+    const LONG = "! LaTeX Error: File `a-very-long-package-name-that-does-not-exist-anywhere-on-this-system-at-all.sty' not found.".repeat(3);
+    setup({ detail: state({ build: { status: "failed", waiting: false, problems: [], pdf: false, error: "The build failed. Its log says why", logTail: `This is pdfTeX\n${LONG}\nNo pages of output.` } }) });
+    renderPage(<ProjectPaper projectId="p1" />);
+    expect(await screen.findByText("The build failed. Its log says why")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Log of main’s build/ })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: /Log of your build/ }));
+    const log = screen.getByLabelText("Log of your build");
+    expect(log.tagName).toBe("PRE");
+    expect(log.textContent).toContain("No pages of output.");
+    expect(log.className).toMatch(/overflow-auto/);
+    expect(log.className).toMatch(/max-h-64/);
+    expect(log.className).toMatch(/whitespace-pre-wrap/);
+    expect(log.className).toMatch(/overflow-wrap:anywhere/);
+    await userEvent.click(screen.getByRole("button", { name: /Log of your build/ }));
+    expect(screen.queryByLabelText("Log of your build")).toBeNull();
+  });
+
+  it("offers the log of main's build to someone who reads main's PDF, and of a build that worked", async () => {
+    setup({ detail: state({ build: { ...state().build!, logTail: "Output written on main.pdf (8 pages)." }, mainPdf: { bytes: 10, pages: 8, mainSha: SHA, builtBy: "Ana", builtAt: "2026-12-06T10:00:00Z", logTail: "Latexmk: All targets are up-to-date" }, canBuild: { ok: false, reason: null } }) });
+    renderPage(<ProjectPaper projectId="p1" />);
+    await userEvent.click(await screen.findByRole("button", { name: /Log of main’s build/ }));
+    expect(screen.getByLabelText("Log of main’s build").textContent).toBe("Latexmk: All targets are up-to-date");
+    await userEvent.click(screen.getByRole("button", { name: /Log of your build/ }));
+    expect(screen.getByLabelText("Log of your build").textContent).toBe("Output written on main.pdf (8 pages).");
+    expect(screen.queryByLabelText("Log of main’s build")).toBeNull();
+  });
+
+  it("offers no log while a build runs and none has finished", async () => {
+    setup({ detail: state({ build: { status: "running", waiting: false, problems: [], pdf: false } }) });
+    renderPage(<ProjectPaper projectId="p1" />);
+    expect(await screen.findByLabelText("Text of paper/main.tex")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Log of/ })).toBeNull();
+  });
+
+  it("links to the Code tab only for people who get it", async () => {
+    setup({ features: { code: true } });
+    const first = renderPage(<ProjectPaper projectId="p1" />);
+    await userEvent.click(await screen.findByRole("button", { name: /Export/ }));
+    expect(await screen.findByRole("menuitem", { name: /Source, with the project's code/ })).toHaveAttribute("href", "/projects/p1/code");
+    first.unmount();
+    setup({ features: { code: false } });
+    renderPage(<ProjectPaper projectId="p1" />);
+    await userEvent.click(await screen.findByRole("button", { name: /Export/ }));
+    expect(await screen.findByRole("menuitem", { name: /Download PDF/ })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /Source, with the project's code/ })).toBeNull();
+    expect(screen.queryByRole("link", { name: /project's code/ })).toBeNull();
   });
 
   it("asks before saving over a clash, and saves the choices made", async () => {
@@ -322,6 +372,30 @@ describe("the Paper tab", () => {
     expect(await within(nav).findByRole("button", { name: "Decode throughput" })).toBeInTheDocument();
     expect(within(nav).getByRole("button", { name: "Results" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Slides" })).toBeInTheDocument();
+  });
+
+  it("a Marp deck takes GIF and WebP figures and turns a PDF away with what to do; LaTeX takes neither", async () => {
+    const { toast } = await import("sonner");
+    const deck: Paper = { ...paper, kind: "slides", format: "marp", template: "marp", folder: "slides", mainFile: "slides.md", mainPath: "slides/slides.md" };
+    const calls = setup({ papers: [deck], detail: state({ paper: deck, build: null }), files: { "slides/slides.md": file("slides/slides.md", "---\nmarp: true\n---\n") } });
+    const page = renderPage(<ProjectPaper projectId="p1" />);
+    await screen.findByLabelText("Text of slides/slides.md");
+    const input = page.container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    expect(input.accept).toBe(".png,.jpg,.jpeg,.gif,.webp,.svg");
+    fireEvent.change(input, { target: { files: [new File(["%PDF-1.5"], "plot.pdf", { type: "application/pdf" })] } });
+    expect(toast).toHaveBeenLastCalledWith("A slide cannot show a PDF. Save the figure as a PNG or SVG and add that.");
+    fireEvent.change(input, { target: { files: [new File(["GIF89a"], "anim.gif", { type: "image/gif" })] } });
+    await waitFor(() => expect(calls.some((c) => c.method === "POST" && c.path === "/api/projects/p1/papers/pa1/figures?path=slides%2Ffigures%2Fanim.gif")).toBe(true));
+    expect(calls.some((c) => c.path.includes("plot.pdf"))).toBe(false);
+    page.unmount();
+
+    setup();
+    const latex = renderPage(<ProjectPaper projectId="p1" />);
+    await screen.findByLabelText("Text of paper/main.tex");
+    const own = latex.container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    expect(own.accept).toBe(".png,.jpg,.jpeg,.pdf");
+    fireEvent.change(own, { target: { files: [new File(["RIFF"], "photo.webp", { type: "image/webp" })] } });
+    expect(toast).toHaveBeenLastCalledWith("LaTeX cannot place a WebP figure. Save it as a PNG and add that.");
   });
 
   const NUMBERED = MAIN.replace("Words here.", "Words here 4,950. % run 3");

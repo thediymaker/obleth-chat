@@ -70,6 +70,8 @@ export interface MainPdf {
   mainSha: string | null;
   builtBy: string | null;
   builtAt: string;
+  /** The end of the log of the build that made it. */
+  logTail?: string;
 }
 export interface DraftInfo {
   path: string;
@@ -184,9 +186,9 @@ export interface Comment {
 
 /** The limits the API keeps to (api/src/paper). */
 export const LIMITS = { title: 200, comment: 2000, openComments: 500, papers: 10, text: 500_000, figure: 10 * 1024 * 1024 } as const;
-/** The figures a paper's folder takes: LaTeX places PNG, JPEG and PDF; a Marp deck, drawn by the browser, also an SVG. */
+/** The figures a paper's folder takes: LaTeX places PNG, JPEG and PDF; a Marp deck, drawn by the browser, shows PNG, JPEG, GIF, WebP and SVG, and no PDF. */
 export function figureTypes(format: string | null | undefined): string[] {
-  return format === "marp" ? ["png", "jpg", "jpeg", "pdf", "svg"] : ["png", "jpg", "jpeg", "pdf"];
+  return format === "marp" ? ["png", "jpg", "jpeg", "gif", "webp", "svg"] : ["png", "jpg", "jpeg", "pdf"];
 }
 
 const enc = encodeURIComponent;

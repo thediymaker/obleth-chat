@@ -22,6 +22,7 @@ import { FormActions, FormDialog, FormError, messageOf, TextField, useConfirm, u
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { chatDraft } from "@/lib/chat/chat-draft";
+import { useFeature } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import {
   addComment,
@@ -180,6 +181,8 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
   const [keptAt, setKeptAt] = useState(0);
   const [checkAt, setCheckAt] = useState(0);
   const marp = paper.format === "marp";
+  // The Code tab is for people who may use workspaces; others are not sent to it.
+  const codeTab = useFeature("code");
   const handle = useRef<EditorHandle | null>(null);
   const marpView = useRef<MarpHandle | null>(null);
   const pendingJump = useRef<{ path: string; line: number } | null>(null);
@@ -460,8 +463,10 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
     if (!chosen) return;
     const ext = chosen.name.split(".").pop()?.toLowerCase() || "";
     if (ext === "eps") return toast("An EPS figure cannot be built here. Save it as a PDF and add that.");
-    if (ext === "svg" && paper.format !== "marp") return toast("LaTeX cannot place an SVG figure. Save it as a PDF and add that.");
-    if (!figureTypes(paper.format).includes(ext)) return toast(paper.format === "marp" ? "A figure is a PNG, JPEG, PDF or SVG file" : "A figure is a PNG, JPEG or PDF file");
+    if (ext === "pdf" && marp) return toast("A slide cannot show a PDF. Save the figure as a PNG or SVG and add that.");
+    if (ext === "svg" && !marp) return toast("LaTeX cannot place an SVG figure. Save it as a PDF and add that.");
+    if ((ext === "gif" || ext === "webp") && !marp) return toast(`LaTeX cannot place a ${ext === "gif" ? "GIF" : "WebP"} figure. Save it as a PNG and add that.`);
+    if (!figureTypes(paper.format).includes(ext)) return toast(marp ? "A figure is a PNG, JPEG, GIF, WebP or SVG file" : "A figure is a PNG, JPEG or PDF file");
     if (chosen.size > LIMITS.figure) return toast("A figure may be up to 10 MB");
     const name = chosen.name.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+/, "");
     const target = paper.folder ? `${paper.folder}/figures/${name}` : `figures/${name}`;
@@ -701,11 +706,13 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
                     </a>
                   </DropdownMenuItem>
                 )}
-                <DropdownMenuItem asChild>
-                  <Link href={`/projects/${encodeURIComponent(projectId)}/code`}>
-                    <FileText /> Source, with the project's code
-                  </Link>
-                </DropdownMenuItem>
+                {codeTab && (
+                  <DropdownMenuItem asChild>
+                    <Link href={`/projects/${encodeURIComponent(projectId)}/code`}>
+                      <FileText /> Source, with the project's code
+                    </Link>
+                  </DropdownMenuItem>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
             <DropdownMenu>
@@ -782,6 +789,7 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
             )}
           </div>
         )}
+        <BuildLogs mine={last && (last.status === "done" || last.status === "failed") ? last.logTail || "" : null} main={st?.mainPdf ? st.mainPdf.logTail || "" : null} />
         {summary && (
           <div className="grid gap-1">
             <button
@@ -885,6 +893,43 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
         }}
       />
       {confirm}
+    </div>
+  );
+}
+
+/** The end of a finished build's log, opened from the problems area: the person's own
+ *  build, and the build that made the PDF of main, for everyone who may read that PDF.
+ *  It scrolls inside its box and wraps long lines, so the pane keeps its width. */
+export function BuildLogs({ mine, main }: { mine: string | null; main: string | null }) {
+  const [open, setOpen] = useState<"mine" | "main" | null>(null);
+  const logs = ([["mine", mine, "Log of your build"], ["main", main, "Log of main’s build"]] as const).filter(([, text]) => text !== null);
+  if (!logs.length) return null;
+  const shown = logs.find(([which]) => which === open);
+  return (
+    <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-1">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-1.5">
+        {logs.map(([which, , label]) => (
+          <button
+            key={which}
+            type="button"
+            onClick={() => setOpen((v) => (v === which ? null : which))}
+            aria-expanded={open === which}
+            className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+          >
+            <ScrollText className="size-3.5" /> {label}
+            <ChevronDown className={cn("size-3.5 transition-transform", open === which && "rotate-180")} />
+          </button>
+        ))}
+      </div>
+      {shown && (
+        <pre
+          tabIndex={0}
+          aria-label={shown[2]}
+          className="max-h-64 min-w-0 overflow-auto whitespace-pre-wrap rounded-md border bg-muted/40 p-2 font-mono text-[11px] leading-snug [overflow-wrap:anywhere]"
+        >
+          {shown[1] || "This build left no log."}
+        </pre>
+      )}
     </div>
   );
 }

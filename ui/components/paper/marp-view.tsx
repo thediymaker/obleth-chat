@@ -7,7 +7,8 @@
 // sandboxed without scripts (an origin of its own) whose document carries a policy
 // that loads nothing from the network: its images are read here from the paper's
 // figure route, as the signed-in person, and handed in as data: URLs. Images outside
-// the paper's folder or on the web are left out and listed. Without the script, Marp's
+// the paper's folder or on the web, files a slide cannot show (a PDF), and files past
+// the first 60 are left out and listed. Without the script, Marp's
 // fitting headings and code (<!-- fit -->) keep their size, and Safari's fix for
 // scaled slides does not run; the slides still scale to the pane, since each is an
 // SVG with a viewBox. Printing uses a second frame of the app's own origin, which the
@@ -20,7 +21,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { figureUrl, paperKeys } from "./api";
-import { deckDocument, GAP, imageSource, imagesOf, MARP_OPTIONS, rewriteDeck, slideSizes, slideTops } from "./slides";
+import { deckDocument, GAP, type ImageSource, imageSource, imagesOf, MARP_OPTIONS, rewriteDeck, slideSizes, slideTops } from "./slides";
 
 type MarpModule = typeof import("@marp-team/marp-core");
 type MarpInstance = InstanceType<MarpModule["Marp"]>;
@@ -34,7 +35,7 @@ function marp(): Promise<MarpInstance> {
 
 /** How long typing pauses before the slides are drawn again. */
 const DRAW_AFTER = 350;
-/** The most images a deck's frame is given. */
+/** The most files of the folder a deck's frame is given. */
 const MAX_IMAGES = 60;
 
 export interface MarpHandle {
@@ -58,6 +59,11 @@ interface Props {
   /** Set to what the page may do with the slides, as the editor's handle is (a ref
    *  would not pass through the lazy loading). */
   handle?: React.RefObject<MarpHandle | null>;
+}
+
+/** Why a file of the paper's folder is not on a slide. */
+export function unshownWhy(path: string): string {
+  return /\.pdf$/i.test(path) ? "a PDF, which a slide cannot show: save it as PNG or SVG" : "not an image a slide can show";
 }
 
 const TYPES: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml" };
@@ -113,11 +119,18 @@ export function MarpView({ projectId, paperId, folder, deckFolder, text, mainSha
   }, []);
 
   // The images the deck names, and which of them are the paper's own.
-  const images = useMemo(() => {
-    if (!drawn) return [];
-    return imagesOf(drawn.html, drawn.css)
-      .slice(0, MAX_IMAGES)
-      .map((src) => ({ src, source: imageSource(src, deckFolder, folder) }));
+  // Files past the first MAX_IMAGES are not read, and are listed; images in the deck
+  // as data (the themes' own among them) are not counted.
+  const { images, beyond } = useMemo(() => {
+    const images: { src: string; source: ImageSource }[] = [];
+    const beyond: string[] = [];
+    let files = 0;
+    for (const src of drawn ? imagesOf(drawn.html, drawn.css) : []) {
+      const source = imageSource(src, deckFolder, folder);
+      if (source.kind === "file" && ++files > MAX_IMAGES) beyond.push(src);
+      else images.push({ src, source });
+    }
+    return { images, beyond };
   }, [drawn, deckFolder, folder]);
   const files = [...new Set(images.flatMap((i) => (i.source.kind === "file" ? [i.source.path] : [])))];
   const read = useQueries({
@@ -137,11 +150,18 @@ export function MarpView({ projectId, paperId, folder, deckFolder, text, mainSha
     else if (source.kind === "outside") {
       urls.set(src, null);
       leftOut.push({ src, why: /^[a-z][a-z0-9+.-]*:/i.test(src) ? "on the web" : "outside the folder" });
+    } else if (source.kind === "unshown") {
+      urls.set(src, null);
+      leftOut.push({ src, why: unshownWhy(source.path) });
     } else {
       const q = byPath.get(source.path);
       urls.set(src, q?.data ?? null);
       if (q?.isError) leftOut.push({ src, why: "not in the project's code" });
     }
+  }
+  for (const src of beyond) {
+    urls.set(src, null);
+    leftOut.push({ src, why: `past the ${MAX_IMAGES} images a deck shows` });
   }
   const urlKey = [...urls].map(([k, v]) => `${k}=${v ? v.length : 0}`).join("|");
   const deck = useMemo(() => (drawn ? rewriteDeck(drawn.html, drawn.css, urls) : null), [drawn, urlKey]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -205,7 +225,7 @@ export function MarpView({ projectId, paperId, folder, deckFolder, text, mainSha
             <details>
               <summary className="cursor-pointer">
                 <ImageOff className="mr-1 inline size-3.5 align-[-2px]" />
-                {leftOut.length === 1 ? "1 image is left out" : `${leftOut.length} images are left out`}: slides show images from the paper's folder only
+                {leftOut.length === 1 ? "1 image is left out" : `${leftOut.length} images are left out`}: slides show PNG, JPEG, GIF, WebP and SVG images from the paper's folder, at most {MAX_IMAGES}
               </summary>
               <ul className="mt-1 grid grid-cols-[minmax(0,1fr)] gap-0.5">
                 {leftOut.map((l) => (
@@ -213,7 +233,7 @@ export function MarpView({ projectId, paperId, folder, deckFolder, text, mainSha
                     <span className="min-w-0 flex-1 truncate font-mono" title={l.src}>
                       {l.src}
                     </span>
-                    <span className="shrink-0">{l.why}</span>
+                    <span className="max-w-[60%] shrink-0 text-right">{l.why}</span>
                   </li>
                 ))}
               </ul>

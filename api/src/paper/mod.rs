@@ -1214,6 +1214,8 @@ fn looks_like(path: &str, bytes: &[u8]) -> bool {
                 String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).to_ascii_lowercase();
             head.contains("<svg")
         }
+        "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "webp" => bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP",
         _ => false,
     }
 }
@@ -1228,13 +1230,19 @@ pub async fn add_figure(
 ) -> Result<Value, ApiError> {
     let path = write::within(&paper.folder, path)?;
     // LaTeX places PNG, JPEG and PDF. An SVG or EPS would need a converter run from
-    // inside TeX, which a build never allows; a Marp deck is drawn by the browser,
-    // which shows an SVG as it is.
+    // inside TeX, which a build never allows. A Marp deck is drawn by the browser,
+    // which shows PNG, JPEG, GIF, WebP and SVG as they are, and no PDF.
     let marp = paper.format.as_deref() == Some("marp");
-    match write::extension(&path).as_str() {
+    let extension = write::extension(&path);
+    match extension.as_str() {
         "eps" => {
             return Err(ApiError::bad(
                 "An EPS figure cannot be built here. Save it as a PDF and add that.",
+            ))
+        }
+        "pdf" if marp => {
+            return Err(ApiError::bad(
+                "A slide cannot show a PDF. Save the figure as a PNG or SVG and add that.",
             ))
         }
         "svg" if !marp => {
@@ -1242,9 +1250,15 @@ pub async fn add_figure(
                 "LaTeX cannot place an SVG figure. Save it as a PDF and add that.",
             ))
         }
+        "gif" | "webp" if !marp => {
+            return Err(ApiError::bad(format!(
+                "LaTeX cannot place a {} figure. Save it as a PNG and add that.",
+                if extension == "gif" { "GIF" } else { "WebP" }
+            )))
+        }
         _ if !write::is_figure(&path) => {
             return Err(ApiError::bad(if marp {
-                "A figure is a PNG, JPEG, PDF or SVG file"
+                "A figure is a PNG, JPEG, GIF, WebP or SVG file"
             } else {
                 "A figure is a PNG, JPEG or PDF file"
             }))
@@ -1255,7 +1269,11 @@ pub async fn add_figure(
     if !looks_like(&path, &bytes) {
         return Err(ApiError::bad(format!(
             "This file is not a {} image",
-            write::extension(&path).to_ascii_uppercase()
+            if extension == "webp" {
+                "WebP".to_owned()
+            } else {
+                extension.to_ascii_uppercase()
+            }
         )));
     }
     let edits = [Edit {

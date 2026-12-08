@@ -527,8 +527,9 @@ fn read_result(raw: Result<Raw, String>, build: PaperBuild) -> (Outcome, Vec<log
 pub enum Requested {
     /// The build runs now, as run `run`.
     Started { run: Uuid },
-    /// Another build of the person's runs; this one waits for it, in place of any
-    /// that waited before.
+    /// Another build of the person's runs; this one waits for it, after the builds of
+    /// their other papers that waited before. A paper waits once: asking again keeps
+    /// its place.
     Waiting,
 }
 
@@ -560,7 +561,7 @@ async fn begin(tx: &mut sqlx::PgConnection, paper: Uuid, owner: Uuid) -> Result<
 }
 
 /// Asks for a build of `paper` by `owner`: it starts when none of theirs runs, and
-/// otherwise waits, replacing the build that waited before.
+/// otherwise waits, once for each paper.
 pub async fn request(pool: &PgPool, paper: Uuid, owner: Uuid) -> Result<Requested, ApiError> {
     let mut tx = pool.begin().await?;
     lock_owner(&mut tx, owner).await?;
@@ -582,7 +583,7 @@ pub async fn request(pool: &PgPool, paper: Uuid, owner: Uuid) -> Result<Requeste
     let requested = if running.is_some() {
         sqlx::query(
             "INSERT INTO paper_build_queue (owner_id, paper_id, requested_at) VALUES ($1,$2,NOW())
-             ON CONFLICT (owner_id) DO UPDATE SET paper_id = $2, requested_at = NOW()",
+             ON CONFLICT (owner_id, paper_id) DO NOTHING",
         )
         .bind(owner)
         .bind(paper)
@@ -590,8 +591,9 @@ pub async fn request(pool: &PgPool, paper: Uuid, owner: Uuid) -> Result<Requeste
         .await?;
         Requested::Waiting
     } else {
-        sqlx::query("DELETE FROM paper_build_queue WHERE owner_id = $1")
+        sqlx::query("DELETE FROM paper_build_queue WHERE owner_id = $1 AND paper_id = $2")
             .bind(owner)
+            .bind(paper)
             .execute(&mut *tx)
             .await?;
         Requested::Started {
@@ -647,7 +649,7 @@ pub async fn finish(
     let mut kept = previous;
     if let (Some(placed), Some(bytes)) = (&placed, &outcome.pdf) {
         sqlx::query(
-            "INSERT INTO paper_pdfs (id, paper_id, data, object_key, bytes, pages, main_sha, built_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+            "INSERT INTO paper_pdfs (id, paper_id, data, object_key, bytes, pages, main_sha, built_by, log_tail) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
         )
         .bind(pdf_id)
         .bind(paper)
@@ -657,6 +659,7 @@ pub async fn finish(
         .bind(outcome.pages)
         .bind(&outcome.main_sha)
         .bind(owner)
+        .bind(&outcome.log_tail)
         .execute(&mut *tx)
         .await?;
         kept = Some(pdf_id);
@@ -708,11 +711,15 @@ pub async fn finish(
     .bind(kept.unwrap_or(Uuid::nil()))
     .execute(&mut *tx)
     .await?;
-    let waiting: Option<Uuid> =
-        sqlx::query_scalar("DELETE FROM paper_build_queue WHERE owner_id = $1 RETURNING paper_id")
-            .bind(owner)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let waiting: Option<Uuid> = sqlx::query_scalar(
+        "DELETE FROM paper_build_queue WHERE (owner_id, paper_id) =
+                 (SELECT owner_id, paper_id FROM paper_build_queue WHERE owner_id = $1
+                  ORDER BY requested_at, paper_id LIMIT 1)
+             RETURNING paper_id",
+    )
+    .bind(owner)
+    .fetch_optional(&mut *tx)
+    .await?;
     let next = match waiting {
         Some(next) => Some((next, begin(&mut tx, next, owner).await?)),
         None => None,
@@ -804,14 +811,15 @@ struct BuildRow {
     stale: bool,
 }
 
-/// The paper's PDF of main: its size, pages, the main it was built from, who built it
-/// and when.
+/// The paper's PDF of main: its size, pages, the main it was built from, who built it,
+/// when, and the end of its build's log.
 type MainPdf = (
     i32,
     Option<i32>,
     Option<String>,
     Option<String>,
     DateTime<Utc>,
+    String,
 );
 
 /// The person's build of the paper, whether one of theirs waits, the paper's PDF of
@@ -829,11 +837,12 @@ pub async fn state_json(s: &AppState, user: &Identity, paper: &Paper) -> Result<
     .bind(user.id)
     .fetch_optional(pool)
     .await?;
-    let queued: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT q.paper_id, pp.title FROM paper_build_queue q JOIN project_papers pp ON pp.id = q.paper_id WHERE q.owner_id = $1",
+    let waiting: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM paper_build_queue WHERE owner_id = $1 AND paper_id = $2)",
     )
     .bind(user.id)
-    .fetch_optional(pool)
+    .bind(paper.id)
+    .fetch_one(pool)
     .await?;
     let running_other: Option<String> = sqlx::query_scalar(
         "SELECT pp.title FROM paper_builds b JOIN project_papers pp ON pp.id = b.paper_id
@@ -843,7 +852,6 @@ pub async fn state_json(s: &AppState, user: &Identity, paper: &Paper) -> Result<
     .bind(paper.id)
     .fetch_optional(pool)
     .await?;
-    let waiting = queued.as_ref().is_some_and(|(id, _)| *id == paper.id);
     let build = row.map(|b| {
         json!({
             "status": if b.stale { "failed" } else { b.status.as_str() },
@@ -868,7 +876,7 @@ pub async fn state_json(s: &AppState, user: &Identity, paper: &Paper) -> Result<
         (build, _) => build,
     };
     let main_pdf: Option<MainPdf> = sqlx::query_as(
-        "SELECT f.bytes, f.pages, f.main_sha, COALESCE(NULLIF(u.display_name, ''), u.username), f.created_at
+        "SELECT f.bytes, f.pages, f.main_sha, COALESCE(NULLIF(u.display_name, ''), u.username), f.created_at, f.log_tail
          FROM project_papers pp JOIN paper_pdfs f ON f.id = pp.main_pdf_id LEFT JOIN users u ON u.id = f.built_by
          WHERE pp.id = $1",
     )
@@ -879,7 +887,7 @@ pub async fn state_json(s: &AppState, user: &Identity, paper: &Paper) -> Result<
     Ok(json!({
         "build": build,
         "runningOther": running_other,
-        "mainPdf": main_pdf.map(|(bytes, pages, sha, by, at)| json!({"bytes": bytes, "pages": pages, "mainSha": sha, "builtBy": by, "builtAt": at})),
+        "mainPdf": main_pdf.map(|(bytes, pages, sha, by, at, log)| json!({"bytes": bytes, "pages": pages, "mainSha": sha, "builtBy": by, "builtAt": at, "logTail": log})),
         "canBuild": {"ok": can.is_ok(), "reason": can.err()},
     }))
 }

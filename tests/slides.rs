@@ -214,6 +214,96 @@ async fn a_marp_deck_takes_an_svg_figure_and_a_beamer_deck_does_not(pool: PgPool
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_marp_deck_takes_gif_and_webp_and_refuses_a_pdf_with_what_to_do(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let p = project(&pool, &ana, &[]).await;
+    let app = app(&pool).await;
+    let marp = deck(&pool, &ana, p, "marp").await;
+    let gif = b"GIF89a\x01\0\x01\0rest".to_vec();
+    let webp = b"RIFF\x10\0\0\0WEBPVP8 rest".to_vec();
+    for (name, bytes, says) in [
+        (
+            "plot.pdf",
+            &b"%PDF-1.5 a figure"[..],
+            "A slide cannot show a PDF. Save the figure as a PNG or SVG and add that.",
+        ),
+        ("plot.eps", &b"%!PS-Adobe-3.0 EPSF-3.0"[..], "An EPS figure"),
+        ("plot.gif", &b"<svg/>"[..], "This file is not a GIF image"),
+        (
+            "plot.webp",
+            &b"RIFF\0\0\0\0WAVE"[..],
+            "This file is not a WebP image",
+        ),
+        (
+            "plot.bmp",
+            &b"BM"[..],
+            "A figure is a PNG, JPEG, GIF, WebP or SVG file",
+        ),
+    ] {
+        let err = paper::add_figure(
+            &pool,
+            &ana.who,
+            &marp,
+            &format!("{}/figures/{name}", marp.folder),
+            bytes.to_vec(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST, "{name}");
+        assert!(err.1.starts_with(says), "{name}: {}", err.1);
+    }
+    let figures = format!("/api/projects/{p}/papers/{}/figures?path=", marp.id);
+    for (name, bytes, content_type) in [
+        ("plot.gif", gif, "image/gif"),
+        ("plot.webp", webp, "image/webp"),
+    ] {
+        let path = format!("{}/figures/{name}", marp.folder);
+        let added = paper::add_figure(&pool, &ana.who, &marp, &path, bytes.clone())
+            .await
+            .unwrap();
+        assert_eq!(added["path"], path);
+        let (status, headers, read) = raw_call(&app, &ana, &format!("{figures}{path}")).await;
+        assert_eq!(status, StatusCode::OK, "{name}");
+        assert_eq!(headers["content-type"], content_type);
+        assert_eq!(read, bytes);
+    }
+    // The paper's files list them as figures.
+    let (_, read) = call(
+        &app,
+        &ana,
+        "GET",
+        &format!("/api/projects/{p}/papers/{}", marp.id),
+        json!(null),
+    )
+    .await;
+    let kinds: Vec<(String, String)> = read["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["path"].as_str().unwrap().to_owned(),
+                f["kind"].as_str().unwrap().to_owned(),
+            )
+        })
+        .filter(|(path, _)| path.ends_with(".gif") || path.ends_with(".webp"))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (
+                format!("{}/figures/plot.gif", marp.folder),
+                "figure".to_owned()
+            ),
+            (
+                format!("{}/figures/plot.webp", marp.folder),
+                "figure".to_owned()
+            )
+        ]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn slides_start_from_a_beamer_or_a_marp_deck_beside_papers(pool: PgPool) {
     let ana = person(&pool, "Ana").await;
     let p = project(&pool, &ana, &[]).await;

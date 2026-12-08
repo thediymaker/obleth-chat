@@ -88,8 +88,9 @@ const IMAGE = /\.(png|jpe?g|gif|webp|svg)$/i;
 const DATA_IMAGE = /^data:image\/(png|jpeg|gif|webp|svg\+xml)[;,]/i;
 
 /** What may become of an image a deck refers to: a file of the paper's folder to read,
- *  an image already in the deck as data, or nothing. */
-export type ImageSource = { kind: "file"; path: string } | { kind: "data" } | { kind: "outside" };
+ *  an image already in the deck as data, or nothing: a file outside the folder or on
+ *  the web, or a file of the folder that a slide cannot show (a PDF, say). */
+export type ImageSource = { kind: "file"; path: string } | { kind: "data" } | { kind: "outside" } | { kind: "unshown"; path: string };
 
 /** Where an image a deck names is: inside the paper's folder (`folder`, '' for the top
  *  of the project) counted from the deck's own folder, or not. Remote addresses, paths
@@ -115,8 +116,9 @@ export function imageSource(src: string, deckFolder: string, folder: string): Im
     else parts.push(part);
   }
   const full = parts.join("/");
-  if (!full || !IMAGE.test(full)) return { kind: "outside" };
+  if (!full) return { kind: "outside" };
   if (folder && !full.startsWith(`${folder}/`)) return { kind: "outside" };
+  if (!IMAGE.test(full)) return { kind: "unshown", path: full };
   return { kind: "file", path: full };
 }
 

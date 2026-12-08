@@ -26,7 +26,8 @@ CREATE TABLE project_papers (
 CREATE INDEX project_papers_created_by_idx ON project_papers (created_by) WHERE created_by IS NOT NULL;
 
 -- A built PDF, kept where files are kept: in data, or in the bucket under object_key.
--- main_sha is the commit of main it was built from.
+-- main_sha is the commit of main it was built from; log_tail is the end of the log of
+-- the build that made it, shown with the PDF of main to everyone who reads it.
 CREATE TABLE paper_pdfs (
     id UUID PRIMARY KEY,
     paper_id UUID NOT NULL REFERENCES project_papers(id) ON DELETE CASCADE,
@@ -36,6 +37,7 @@ CREATE TABLE paper_pdfs (
     pages INTEGER CHECK (pages BETWEEN 0 AND 100000),
     main_sha TEXT CHECK (main_sha ~ '^[0-9a-f]{40}$'),
     built_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    log_tail TEXT NOT NULL DEFAULT '' CHECK (CHAR_LENGTH(log_tail) <= 20000),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CHECK ((data IS NULL) <> (object_key IS NULL))
 );
@@ -91,12 +93,13 @@ CREATE INDEX paper_builds_pdf_id_idx ON paper_builds (pdf_id) WHERE pdf_id IS NO
 -- One build runs at a time for a person.
 CREATE UNIQUE INDEX paper_builds_owner_id_running_idx ON paper_builds (owner_id) WHERE status = 'running';
 
--- The build a person asked for while another of theirs was running: one waits, and a
--- newer request takes its place.
+-- The builds a person asked for while another of theirs was running: one waits for
+-- each paper, and they run one at a time in the order they were asked for.
 CREATE TABLE paper_build_queue (
-    owner_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     paper_id UUID NOT NULL REFERENCES project_papers(id) ON DELETE CASCADE,
-    requested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    requested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (owner_id, paper_id)
 );
 CREATE INDEX paper_build_queue_paper_id_idx ON paper_build_queue (paper_id);
 

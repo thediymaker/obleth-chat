@@ -431,7 +431,8 @@ async fn writing_on_the_server_keeps_to_the_folder_and_its_limits(pool: PgPool) 
     .await
     .unwrap_err();
     assert_eq!(err.0, StatusCode::BAD_REQUEST, "not a PNG");
-    // LaTeX places PNG, JPEG and PDF: an EPS or an SVG is refused with what to do.
+    // LaTeX places PNG, JPEG and PDF: an EPS, SVG, GIF or WebP is refused with what
+    // to do.
     for (name, bytes, says) in [
         ("plot.eps", &b"%!PS-Adobe-3.0 EPSF-3.0"[..], "An EPS figure"),
         (
@@ -442,6 +443,16 @@ async fn writing_on_the_server_keeps_to_the_folder_and_its_limits(pool: PgPool) 
         (
             "plot.gif",
             &b"GIF89a"[..],
+            "LaTeX cannot place a GIF figure",
+        ),
+        (
+            "plot.webp",
+            &b"RIFF\0\0\0\0WEBPVP8 "[..],
+            "LaTeX cannot place a WebP figure",
+        ),
+        (
+            "plot.bmp",
+            &b"BM"[..],
             "A figure is a PNG, JPEG or PDF file",
         ),
     ] {
@@ -867,7 +878,7 @@ fn names(tar: &[u8]) -> Vec<String> {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn builds_run_one_at_a_time_and_a_newer_request_replaces_the_waiting_one(pool: PgPool) {
+async fn builds_run_one_at_a_time_and_each_paper_waits_its_turn(pool: PgPool) {
     let ana = person(&pool, "Ana").await;
     let ben = person(&pool, "Ben").await;
     let out = person(&pool, "Out").await;
@@ -882,7 +893,8 @@ async fn builds_run_one_at_a_time_and_a_newer_request_replaces_the_waiting_one(p
         exit: "0",
     };
 
-    // The first runs; the next two wait in turn, the newer in the older's place.
+    // The first runs; the next two each wait, in the order asked for, and asking
+    // again keeps a paper's place.
     let build::Requested::Started { run } =
         build::request(&pool, first.id, ana.who.id).await.unwrap()
     else {
@@ -896,18 +908,23 @@ async fn builds_run_one_at_a_time_and_a_newer_request_replaces_the_waiting_one(p
         build::request(&pool, third.id, ana.who.id).await.unwrap(),
         build::Requested::Waiting
     );
+    assert_eq!(
+        build::request(&pool, second.id, ana.who.id).await.unwrap(),
+        build::Requested::Waiting
+    );
     // Another person's build is theirs to run.
     assert!(matches!(
         build::request(&pool, first.id, ben.who.id).await.unwrap(),
         build::Requested::Started { .. }
     ));
-    let waiting: Uuid =
-        sqlx::query_scalar("SELECT paper_id FROM paper_build_queue WHERE owner_id = $1")
-            .bind(ana.who.id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(waiting, third.id);
+    let waiting: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT paper_id FROM paper_build_queue WHERE owner_id = $1 ORDER BY requested_at",
+    )
+    .bind(ana.who.id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(waiting, [second.id, third.id]);
 
     // Ana's unsaved text goes over main in her build.
     let base = main_of(&pool, p).await;
@@ -964,12 +981,22 @@ async fn builds_run_one_at_a_time_and_a_newer_request_replaces_the_waiting_one(p
     assert!(outcome.ok && outcome.drafts);
     assert_eq!(outcome.pages, Some(3));
 
-    // Ending the run records it and starts the waiting one.
+    // Ending the run records it and starts the one that waited longest; the other
+    // still waits.
     let next = build::finish(&pool, &files, first.id, ana.who.id, run, outcome)
         .await
         .unwrap();
     let (next_paper, next_run) = next.unwrap();
-    assert_eq!(next_paper, third.id);
+    assert_eq!(next_paper, second.id);
+    let (_, state) = call(
+        &app,
+        &ana,
+        "GET",
+        &format!("/api/projects/{p}/papers/{}/build", third.id),
+        json!(null),
+    )
+    .await;
+    assert_eq!(state["build"]["status"], "waiting");
     let (_, state) = call(
         &app,
         &ana,
@@ -1009,11 +1036,19 @@ async fn builds_run_one_at_a_time_and_a_newer_request_replaces_the_waiting_one(p
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "Ben has not built it");
 
-    // A build of main as it is becomes the PDF of main, which everyone may read.
-    let outcome = build::execute(&pool, &third, ana.who.id, PaperBuild::Tectonic, &pod).await;
+    // A build of main as it is becomes the PDF of main, which everyone may read,
+    // with the end of its log; then the last waiting build starts.
+    let outcome = build::execute(&pool, &second, ana.who.id, PaperBuild::Tectonic, &pod).await;
     assert!(!outcome.drafts);
+    let (last_paper, last_run) =
+        build::finish(&pool, &files, second.id, ana.who.id, next_run, outcome)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(last_paper, third.id);
+    let outcome = build::execute(&pool, &third, ana.who.id, PaperBuild::Tectonic, &pod).await;
     assert!(
-        build::finish(&pool, &files, third.id, ana.who.id, next_run, outcome)
+        build::finish(&pool, &files, third.id, ana.who.id, last_run, outcome)
             .await
             .unwrap()
             .is_none()
@@ -1021,7 +1056,7 @@ async fn builds_run_one_at_a_time_and_a_newer_request_replaces_the_waiting_one(p
     let (status, _, body) = raw_call(
         &app,
         &ben,
-        &format!("/api/projects/{p}/papers/{}/pdf?build=main", third.id),
+        &format!("/api/projects/{p}/papers/{}/pdf?build=main", second.id),
     )
     .await;
     assert_eq!(
@@ -1032,14 +1067,18 @@ async fn builds_run_one_at_a_time_and_a_newer_request_replaces_the_waiting_one(p
         &app,
         &ben,
         "GET",
-        &format!("/api/projects/{p}/papers/{}/state", third.id),
+        &format!("/api/projects/{p}/papers/{}/state", second.id),
         json!(null),
     )
     .await;
     assert_eq!(state["mainPdf"]["builtBy"], "Ana");
+    assert!(state["mainPdf"]["logTail"]
+        .as_str()
+        .unwrap()
+        .contains("Output written on main.xdv"));
     // Someone outside the project finds nothing at all.
     for path in [
-        format!("/api/projects/{p}/papers/{}/pdf?build=main", third.id),
+        format!("/api/projects/{p}/papers/{}/pdf?build=main", second.id),
         format!("/api/projects/{p}/papers/{}/pdf?build=mine", first.id),
     ] {
         let (status, _, _) = raw_call(&app, &out, &path).await;
@@ -1082,6 +1121,15 @@ async fn builds_run_one_at_a_time_and_a_newer_request_replaces_the_waiting_one(p
     assert_eq!(state["build"]["status"], "failed");
     assert_eq!(state["build"]["problems"][0]["path"], "paper-2/main.tex");
     assert_eq!(state["build"]["problems"][0]["line"], 23);
+    // Its log is the person's to read; main's build keeps its own.
+    assert!(state["build"]["logTail"]
+        .as_str()
+        .unwrap()
+        .contains("Undefined control sequence"));
+    assert!(state["mainPdf"]["logTail"]
+        .as_str()
+        .unwrap()
+        .contains("Output written on main.xdv"));
     let late = build::execute(&pool, &second, ana.who.id, PaperBuild::Tectonic, &pod).await;
     assert!(
         build::finish(&pool, &files, second.id, ana.who.id, run, late)

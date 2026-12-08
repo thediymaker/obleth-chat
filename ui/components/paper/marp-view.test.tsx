@@ -76,6 +76,25 @@ describe("Marp slides in the browser", () => {
     expect(within(left).getByText("https://example.com/tracker.png").nextSibling).toHaveTextContent("on the web");
   });
 
+  it("names a PDF of the folder for what it is, and lists the images past the first 60", async () => {
+    const fetched = figures();
+    const many = Array.from({ length: 62 }, (_, i) => `![](figures/p${i}.png)`).join("\n\n");
+    renderPage(<MarpView projectId="p1" paperId="pa1" folder="slides" deckFolder="slides" text={`---\nmarp: true\n---\n\n![](figures/plot.pdf)\n\n${many}\n`} mainSha="abc" title="Decode throughput" />);
+    await screen.findByTestId("marp-frame", {}, { timeout: 10_000 });
+    await waitFor(() => expect(screen.getByText(/3 images are left out/)).toBeInTheDocument());
+    await userEvent.click(screen.getByText(/3 images are left out/));
+    const left = screen.getByText(/3 images are left out/).closest("details")!;
+    expect(left).toHaveTextContent("slides show PNG, JPEG, GIF, WebP and SVG images from the paper's folder, at most 60");
+    expect(within(left).getByText("figures/plot.pdf").nextSibling).toHaveTextContent("a PDF, which a slide cannot show: save it as PNG or SVG");
+    expect(within(left).getByText("figures/p60.png").nextSibling).toHaveTextContent("past the 60 images a deck shows");
+    expect(within(left).getByText("figures/p61.png").nextSibling).toHaveTextContent("past the 60 images a deck shows");
+    // The PDF is never asked for, and only the first 60 files are read.
+    const asked = fetched.mock.calls.map(([url]) => String(url));
+    expect(asked.some((u) => u.includes("plot.pdf"))).toBe(false);
+    expect(asked).toHaveLength(60);
+    expect(asked.at(-1)).toContain("p59.png");
+  });
+
   it("prints from a frame of the app's own origin that still runs no scripts", async () => {
     figures();
     renderPage(<MarpView projectId="p1" paperId="pa1" folder="slides" deckFolder="slides" text={DECK} mainSha="abc" title="Decode throughput" />);

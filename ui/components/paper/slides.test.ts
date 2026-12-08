@@ -70,12 +70,16 @@ describe("which images a deck may show", () => {
       "file:///etc/plot.png",
       "data:text/html;base64,AAAA",
       "javascript:alert(1)",
-      "figures/notes.txt",
       ".git/x.png",
       "figures\\plot.png",
       "%2e%2e/%2e%2e/x.png",
     ])
       expect(imageSource(outside, "slides", "slides"), outside).toEqual({ kind: "outside" });
+    // A file of the folder a slide cannot show is its own case, so it can be named.
+    expect(imageSource("figures/plot.pdf", "slides", "slides")).toEqual({ kind: "unshown", path: "slides/figures/plot.pdf" });
+    expect(imageSource("figures/notes.txt", "slides", "slides")).toEqual({ kind: "unshown", path: "slides/figures/notes.txt" });
+    expect(imageSource("figures/anim.gif", "slides", "slides")).toEqual({ kind: "file", path: "slides/figures/anim.gif" });
+    expect(imageSource("figures/photo.webp", "slides", "slides")).toEqual({ kind: "file", path: "slides/figures/photo.webp" });
     // A deck at the top of the project may show any image of it.
     expect(imageSource("docs/plot.png", "", "")).toEqual({ kind: "file", path: "docs/plot.png" });
   });

@@ -15,8 +15,9 @@ use uuid::Uuid;
 pub const MAX_TEXT: usize = 500_000;
 /// The most a figure may hold.
 pub const MAX_FIGURE: usize = 10 * 1024 * 1024;
-/// The kinds of file a paper's figures may be.
-pub const FIGURE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "pdf", "svg"];
+/// The kinds of file a paper's figures may be: PNG, JPEG and PDF for LaTeX, PNG, JPEG,
+/// GIF, WebP and SVG for a Marp deck (the paper decides which; see `paper::add_figure`).
+pub const FIGURE_EXTENSIONS: [&str; 7] = ["png", "jpg", "jpeg", "pdf", "svg", "gif", "webp"];
 /// The longest path written.
 const MAX_PATH: usize = 1000;
 

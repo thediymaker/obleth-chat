@@ -2,12 +2,20 @@
 //! person's own workspace pod, in a folder of the paper's under `.obleth-papers` that
 //! is no chat's folder, with the paper's folder as it is on main and the person's
 //! unsaved text laid over it. Its files go to the pod as a tar on standard input and
-//! the PDF, the log and BibTeX's notes come back as one. The command is Tectonic by
-//! default (OBLETH_CHAT_PAPER_BUILD), run untrusted, which turns shell escape off; it
-//! fetches the packages a paper uses on the first build and keeps them in the
-//! person's volume. TeX can still read any file the pod's user can, so a co-author's
-//! source built in my pod could put my workspace's files into the PDF; co-authors are
-//! trusted, and the build keeps only a bare environment and a home of its own.
+//! the PDF, the log and BibTeX's or biber's notes come back as one. The command is
+//! latexmk with the workspace image's TeX Live by default (OBLETH_CHAT_PAPER_BUILD),
+//! with nothing fetched. The engine is pdfLaTeX unless one of the main file's first
+//! five lines is `% !TEX program = xelatex` or `lualatex`. latexmk reads no rc file,
+//! since one in the paper's folder is Perl it would run; TeX runs with shell escape off
+//! (no \write18, no `\input|`, no os.execute or io.popen in LuaLaTeX) and openout_any=p,
+//! so it writes only in the paper's sources and its output folder. Reading is not
+//! confined: TeX Live 2026 made openin_any a no-op, biber and BibTeX open a .bib by
+//! any path, and LuaLaTeX's io.open reads any file, so a co-author's source built in
+//! my pod could put my workspace's files into the PDF; co-authors are trusted, and the
+//! build keeps only a bare environment and a home of its own. The output folder is
+//! kept after a build that succeeded, so latexmk's files make the next one short.
+//! Tectonic, the other setting, runs untrusted (shell escape off) and fetches the
+//! packages a paper uses on its first build into the person's volume.
 //!
 //! One build runs at a time for a person. One asked for while another runs waits, and
 //! a newer request takes the waiting one's place, never the running one's. The last
@@ -39,7 +47,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// How long TeX may run. A first build downloads the packages the paper uses.
+/// How long a build may run (with Tectonic, a first one downloads its packages).
 pub const BUILD_SECONDS: u64 = 300;
 /// The largest PDF kept.
 pub const MAX_PDF: usize = 32 * 1024 * 1024;
@@ -58,30 +66,89 @@ pub fn folder(paper: Uuid) -> String {
     format!("/workspace/.obleth-papers/{paper}")
 }
 
-/// The build command, run in the paper's sources with the main file as $1.
-pub fn command(build: PaperBuild) -> &'static str {
+/// The TeX engine latexmk runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Engine {
+    PdfLatex,
+    XeLatex,
+    LuaLatex,
+}
+
+/// The engine a main file asks for: pdfLaTeX, unless one of its first five lines is
+/// `% !TEX program = xelatex` or `lualatex` (or `TS-program`, in any case and spacing).
+pub fn engine(main: &str) -> Engine {
+    for line in main.lines().take(5) {
+        let Some(rest) = line.trim().strip_prefix('%') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('!') else {
+            continue;
+        };
+        let words = rest.trim_start().to_ascii_lowercase();
+        let Some(rest) = words.strip_prefix("tex") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest
+            .strip_prefix("ts-program")
+            .or_else(|| rest.strip_prefix("program"))
+        else {
+            continue;
+        };
+        let Some(value) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        return match value.trim() {
+            "xelatex" => Engine::XeLatex,
+            "lualatex" => Engine::LuaLatex,
+            _ => Engine::PdfLatex,
+        };
+    }
+    Engine::PdfLatex
+}
+
+/// How many times latexmk may run the engine in one build.
+pub const MAX_RUNS: u32 = 5;
+
+/// The build command, run in the paper's sources with the main file as $1. latexmk
+/// reads no rc file, since one in the paper's folder is Perl it would run.
+pub fn command(build: PaperBuild, engine: Engine) -> String {
     match build {
         PaperBuild::Tectonic => {
-            "tectonic --untrusted --keep-logs --keep-intermediates --chatter minimal --outdir ../out \"$1\""
+            "tectonic --untrusted --keep-logs --keep-intermediates --chatter minimal --outdir ../out \"$1\"".to_owned()
         }
-        PaperBuild::Latexmk => {
-            "latexmk -pdf -interaction=nonstopmode -halt-on-error -file-line-error -no-shell-escape -outdir=../out \"$1\""
-        }
+        PaperBuild::Latexmk => format!(
+            "latexmk -norc -e '$max_repeat={MAX_RUNS}' {} -interaction=nonstopmode -halt-on-error -file-line-error -no-shell-escape -outdir=../out \"$1\"",
+            match engine {
+                Engine::PdfLatex => "-pdf",
+                Engine::XeLatex => "-pdfxe",
+                Engine::LuaLatex => "-pdflua",
+            }
+        ),
     }
 }
 
 /// Runs in the paper's build folder with the paper's files as a tar on standard input,
 /// the main file as $1 and the time limit in seconds as $2. Links are removed before
-/// TeX starts. TeX runs with nothing of the pod's environment, a home of its own, and
-/// (for TeX Live) no reading or writing above its folder. Prints a tar of what it
-/// made: its exit code, Tectonic's output, the log, BibTeX's notes and the PDF.
-fn script(build: PaperBuild) -> String {
+/// TeX starts. TeX runs with nothing of the pod's environment, a home of its own,
+/// shell escape off, (for TeX Live) no writing outside the sources and the output
+/// folder, and its log unwrapped. The output folder stays from a build that succeeded
+/// and goes after one that did not. Prints a tar of what it made: its exit code, what
+/// the build printed, the log, BibTeX's or biber's notes and the PDF.
+fn script(build: PaperBuild, engine: Engine) -> String {
+    let (cache, cache_env) = match build {
+        PaperBuild::Tectonic => (format!(" {CACHE}"), format!(" TECTONIC_CACHE_DIR={CACHE}")),
+        PaperBuild::Latexmk => (String::new(), String::new()),
+    };
     format!(
-        r#"rm -rf src out home && mkdir -p src out home {CACHE} || exit 90
+        r#"[ "$(cat out/obleth-exit 2>/dev/null)" = 0 ] || rm -rf out
+rm -rf src home out/obleth-* && mkdir -p src out home{cache} || exit 90
 tar -x -C src --no-same-owner --no-same-permissions -f - || exit 91
 find src -type l -exec rm -f {{}} +
 cd src || exit 90
-env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$PWD/../home" LANG=C.UTF-8 TECTONIC_CACHE_DIR={CACHE} openin_any=p openout_any=p \
+env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$PWD/../home" LANG=C.UTF-8{cache_env} \
+  shell_escape=f openin_any=p openout_any=p max_print_line=10000 \
   timeout -k 5 "$2" {command} > ../out/obleth-output.txt 2>&1
 echo $? > ../out/obleth-exit
 cd ../out || exit 90
@@ -94,10 +161,10 @@ tail -c 200000 "$stem.blg" > obleth-blg.txt 2>/dev/null || : > obleth-blg.txt
 tail -c 1000000 obleth-output.txt > obleth-stdout.txt
 set -- obleth-exit obleth-stdout.txt obleth-log.txt obleth-blg.txt
 [ -f obleth-too-large ] && set -- "$@" obleth-too-large
-if [ -n "$pdf" ]; then mv -f -- "$pdf" obleth.pdf && set -- "$@" obleth.pdf; fi
+if [ -n "$pdf" ]; then cp -f -- "$pdf" obleth.pdf && set -- "$@" obleth.pdf; fi
 exec tar -c -f - -- "$@"
 "#,
-        command = command(build)
+        command = command(build, engine)
     )
 }
 
@@ -294,6 +361,16 @@ async fn prepare(pool: &PgPool, paper: &Paper, owner: Uuid) -> Result<Input, Api
             .check("read")?;
         sources.push((strip(&entry.path), out.text()));
     }
+    // The main file chooses the engine, so it is read even past the first hundred.
+    if !sources.iter().any(|(path, _)| *path == paper.main_file) {
+        if let Some(entry) = entries.iter().find(|e| e.path == main_path) {
+            let out = server
+                .git(&["cat-file", "blob", &entry.sha])
+                .await?
+                .check("read")?;
+            sources.push((paper.main_file.clone(), out.text()));
+        }
+    }
     let subtree = if paper.folder.is_empty() {
         tree.clone()
     } else {
@@ -333,9 +410,14 @@ pub async fn execute(
         Err(error) => return Outcome::failed(error.1),
     };
     let seconds = BUILD_SECONDS.to_string();
+    let engine = input
+        .sources
+        .iter()
+        .find(|(path, _)| *path == paper.main_file)
+        .map_or(Engine::PdfLatex, |(_, text)| self::engine(text));
     let raw = sh
         .exec(
-            &script(build),
+            &script(build, engine),
             &[&paper.main_file, &seconds],
             Some(&input.tar),
             MAX_PDF + 4 * 1024 * 1024,
@@ -420,8 +502,8 @@ fn read_result(raw: Result<Raw, String>, build: PaperBuild) -> (Outcome, Vec<log
             BUILD_SECONDS / 60
         )),
         Some(126 | 127) => Some(match build {
-            PaperBuild::Tectonic => "Tectonic is not in your workspace. Building needs this release's workspace image",
-            PaperBuild::Latexmk => "latexmk is not in your workspace's image",
+            PaperBuild::Latexmk => "TeX Live is not in your workspace. Building needs this release's workspace image, or one of the site's own with TeX Live",
+            PaperBuild::Tectonic => "Tectonic is not in your workspace. Building with Tectonic needs a workspace image that carries it",
         }
         .to_owned()),
         _ if problems.iter().any(|p| p.severity == "error") => None,
@@ -993,6 +1075,24 @@ mod tests {
         );
         let (missing, _) = read_result(raw(&[("obleth-exit", b"127")]), PaperBuild::Tectonic);
         assert!(missing.error.unwrap().contains("workspace image"));
+        let (missing, _) = read_result(raw(&[("obleth-exit", b"127")]), PaperBuild::Latexmk);
+        assert!(missing
+            .error
+            .unwrap()
+            .starts_with("TeX Live is not in your workspace"));
+        // A build stopped at its time limit keeps what it printed for the reader.
+        let (slow, problems) = read_result(
+            raw(&[
+                ("obleth-exit", b"124"),
+                (
+                    "obleth-stdout.txt",
+                    include_bytes!("testdata/latexmk-timeout.stdout"),
+                ),
+            ]),
+            PaperBuild::Latexmk,
+        );
+        assert!(slow.error.unwrap().contains("was stopped") && problems.is_empty());
+        assert!(slow.log_tail.contains("Caught a SIGTERM"));
         let (big, _) = read_result(
             raw(&[("obleth-exit", b"0"), ("obleth-too-large", b"")]),
             PaperBuild::Tectonic,
@@ -1002,14 +1102,48 @@ mod tests {
 
     #[test]
     fn the_command_turns_shell_escape_off() {
-        assert!(command(PaperBuild::Tectonic).contains("--untrusted"));
-        assert!(command(PaperBuild::Latexmk).contains("-no-shell-escape"));
-        let script = script(PaperBuild::Tectonic);
+        assert!(command(PaperBuild::Tectonic, Engine::PdfLatex).contains("--untrusted"));
+        let latexmk = command(PaperBuild::Latexmk, Engine::PdfLatex);
+        assert!(latexmk.starts_with("latexmk -norc ") && latexmk.contains(" -pdf "));
+        assert!(latexmk.contains("-no-shell-escape") && latexmk.contains("$max_repeat=5"));
+        assert!(command(PaperBuild::Latexmk, Engine::XeLatex).contains(" -pdfxe "));
+        assert!(command(PaperBuild::Latexmk, Engine::LuaLatex).contains(" -pdflua "));
+        let tectonic = script(PaperBuild::Tectonic, Engine::PdfLatex);
         assert!(
-            script.contains("env -i ")
-                && script.contains("TECTONIC_CACHE_DIR=/workspace/.cache/tectonic")
+            tectonic.contains("env -i ")
+                && tectonic.contains("TECTONIC_CACHE_DIR=/workspace/.cache/tectonic")
         );
+        let latexmk = script(PaperBuild::Latexmk, Engine::PdfLatex);
+        assert!(latexmk.contains("shell_escape=f openin_any=p openout_any=p"));
+        assert!(!latexmk.contains("tectonic"));
         assert!(folder(Uuid::nil()).starts_with("/workspace/.obleth-papers/"));
+    }
+
+    #[test]
+    fn the_main_file_chooses_its_engine_in_its_first_lines() {
+        let with = |first: &str| engine(&format!("{first}\n\\documentclass{{article}}\n"));
+        assert_eq!(with("% !TEX program = xelatex"), Engine::XeLatex);
+        assert_eq!(with("%!TeX program=XeLaTeX"), Engine::XeLatex);
+        assert_eq!(with("  % !TEX TS-program = xelatex "), Engine::XeLatex);
+        assert_eq!(with("% !TEX program = pdflatex"), Engine::PdfLatex);
+        assert_eq!(with("% !TeX program = LuaLaTeX"), Engine::LuaLatex);
+        assert_eq!(with("% !TEX program = latex"), Engine::PdfLatex);
+        assert_eq!(with("% !TEX root = main.tex"), Engine::PdfLatex);
+        assert_eq!(with("% TEX program = xelatex"), Engine::PdfLatex);
+        assert_eq!(
+            with("\\usepackage{fontspec} % !TEX program = xelatex"),
+            Engine::PdfLatex
+        );
+        // Only the first five lines count.
+        assert_eq!(
+            engine("\n\n\n\n% !TEX program = xelatex\n"),
+            Engine::XeLatex
+        );
+        assert_eq!(
+            engine("\n\n\n\n\n% !TEX program = xelatex\n"),
+            Engine::PdfLatex
+        );
+        assert_eq!(engine(""), Engine::PdfLatex);
     }
 
     #[test]

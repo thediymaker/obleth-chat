@@ -202,9 +202,10 @@ pub fn join(folder: &str, name: &str) -> String {
 }
 
 /// The part of a project chat's system text about the project's papers and slides,
-/// when it has any: what each is and where its main file is. With research in the
-/// project too, it says how to mark a number taken from a run (see `numbers`).
-pub async fn prompt(pool: &PgPool, project: Uuid) -> Option<String> {
+/// when it has any: what each is, where its main file is, and how this chat can change
+/// one (`workspace` says the chat has a workspace). With research in the project too,
+/// it says how to mark a number taken from a run (see `numbers`).
+pub async fn prompt(pool: &PgPool, project: Uuid, workspace: bool) -> Option<String> {
     let papers: Vec<(String, String, Option<String>, String, String)> = sqlx::query_as(
         "SELECT title, kind, format, folder, main_file FROM project_papers WHERE project_id = $1 ORDER BY created_at LIMIT 10",
     )
@@ -230,6 +231,13 @@ pub async fn prompt(pool: &PgPool, project: Uuid) -> Option<String> {
         "# Papers and slides\nThis project's papers and slides are files in its code, which its people write on the project's Paper tab:\n{}",
         list.join("\n")
     );
+    // Without this, a model asked to change a paper says it is done after editing a
+    // workspace copy the Paper tab never sees, or tries to edit with no way to.
+    text.push_str(if workspace {
+        "\nTo change one, edit its files in this workspace. The Paper tab shows the project's shared code, so a change reaches it, and what others saved there reaches this workspace, when the workspace is synced with the project: say so, and sync when the person asks."
+    } else {
+        "\nThis chat has no workspace, so you cannot change their files: write the new text in your reply for the person to paste on the Paper tab."
+    });
     let research: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM research WHERE project_id = $1)")
             .bind(project)
@@ -275,6 +283,27 @@ fn clean_title(title: &str) -> Result<String, ApiError> {
         return Err(ApiError::bad("Give it a title of up to 200 characters"));
     }
     Ok(title.to_owned())
+}
+
+/// Text given for a new paper's file, when there is any: within what a text file
+/// here may hold. Empty text means the skeleton's.
+fn given<'a>(text: Option<&'a str>, what: &str) -> Result<Option<&'a str>, ApiError> {
+    match text.filter(|t| !t.trim().is_empty()) {
+        Some(text) if text.len() > write::MAX_TEXT => {
+            Err(ApiError::bad(format!("{what} may be up to 500,000 bytes")))
+        }
+        Some(text) if text.contains('\0') => Err(ApiError::bad(format!("{what} is not text"))),
+        text => Ok(text),
+    }
+}
+
+/// True while the project may list another paper or slides.
+pub async fn room(pool: &PgPool, project: Uuid) -> bool {
+    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM project_papers WHERE project_id = $1")
+        .bind(project)
+        .fetch_one(pool)
+        .await
+        .is_ok_and(|count| count < MAX_PAPERS)
 }
 
 fn clean_message(message: Option<&str>) -> Result<Option<String>, ApiError> {
@@ -328,6 +357,13 @@ pub struct NewPaper {
     /// A file already in the project to build or draw, instead of a skeleton: a .tex
     /// file for a paper, a .tex (Beamer) or .md (Marp) file for slides.
     pub main: Option<String>,
+    /// The main file's text in place of the skeleton's, as a chat's suggestion wrote
+    /// it. Only with a template.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// The text of `refs.bib` in place of the skeleton's. Only with a paper's template.
+    #[serde(default)]
+    pub references: Option<String>,
 }
 
 /// What the start route takes: a paper's or slides' start, and which of the two.
@@ -340,6 +376,8 @@ struct StartInput {
     template: Option<String>,
     folder: Option<String>,
     main: Option<String>,
+    text: Option<String>,
+    references: Option<String>,
 }
 
 /// Starts a paper: from a skeleton, as one commit on main by the person, or from a
@@ -373,6 +411,16 @@ pub async fn create_as(
         return Err(ApiError::conflict(
             "A project may have up to 10 papers and slides together. Remove one from the list first",
         ));
+    }
+    let text = given(body.text.as_deref(), "The paper's text")?;
+    let references = given(body.references.as_deref(), "The references")?;
+    if body.main.is_some() && (text.is_some() || references.is_some()) {
+        return Err(ApiError::bad(
+            "A file already in the project keeps its own text. Start from a template to give the text",
+        ));
+    }
+    if references.is_some() && slides {
+        return Err(ApiError::bad("Slides have no refs.bib to fill"));
     }
     let id = Uuid::new_v4();
     let (folder, main_file, template, format) = match (&body.template, &body.main) {
@@ -412,7 +460,7 @@ pub async fn create_as(
             (folder.to_owned(), name.to_owned(), None, format)
         }
         (Some(template), None) if !slides => {
-            let (_, name, text) = TEMPLATES
+            let (_, name, skeleton) = TEMPLATES
                 .iter()
                 .find(|(t, ..)| t == template)
                 .ok_or_else(|| ApiError::bad("Choose the article, ACM or IEEE template"))?;
@@ -421,8 +469,8 @@ pub async fn create_as(
                 default_folder: DEFAULT_FOLDER,
                 name,
                 files: vec![
-                    ("main.tex", text.as_bytes()),
-                    ("refs.bib", REFERENCES.as_bytes()),
+                    ("main.tex", text.unwrap_or(skeleton).as_bytes()),
+                    ("refs.bib", references.unwrap_or(REFERENCES).as_bytes()),
                 ],
             };
             let folder = start_from(
@@ -438,11 +486,11 @@ pub async fn create_as(
             (folder, "main.tex".to_owned(), Some(template.clone()), None)
         }
         (Some(template), None) => {
-            let (_, name, main, text) = DECKS
+            let (_, name, main, skeleton) = DECKS
                 .iter()
                 .find(|(t, ..)| t == template)
                 .ok_or_else(|| ApiError::bad("Choose the Beamer or the Marp template"))?;
-            let mut files = vec![(*main, text.as_bytes())];
+            let mut files = vec![(*main, text.unwrap_or(skeleton).as_bytes())];
             if template == "marp" {
                 files.push(MARP_FIGURE);
             }
@@ -605,6 +653,8 @@ async fn start(
         template: body.template,
         folder: body.folder,
         main: body.main,
+        text: body.text,
+        references: body.references,
     };
     let paper = create_as(&s.store.pool, &user, project, slides, body).await?;
     Ok((StatusCode::CREATED, Json(json!({"paper": paper.json()}))))

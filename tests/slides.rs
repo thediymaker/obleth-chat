@@ -169,6 +169,8 @@ fn from_template(title: &str, template: &str) -> NewPaper {
         template: Some(template.into()),
         folder: None,
         main: None,
+        text: None,
+        references: None,
     }
 }
 
@@ -356,6 +358,8 @@ async fn slides_start_from_a_beamer_or_a_marp_deck_beside_papers(pool: PgPool) {
         template: None,
         folder: None,
         main: Some(main.into()),
+        text: None,
+        references: None,
     };
     let md = paper::create(&pool, &ana.who, p, from_file("slides-2/slides.md")).await;
     assert_eq!(md.unwrap_err().0, StatusCode::BAD_REQUEST);
@@ -719,7 +723,7 @@ async fn numbers_are_checked_against_runs_over_each_persons_drafts(pool: PgPool)
 async fn a_project_chat_is_told_about_its_papers_and_slides(pool: PgPool) {
     let ana = person(&pool, "Ana").await;
     let p = project(&pool, &ana, &[]).await;
-    assert_eq!(paper::prompt(&pool, p).await, None);
+    assert_eq!(paper::prompt(&pool, p, true).await, None);
     paper::create(
         &pool,
         &ana.who,
@@ -729,12 +733,17 @@ async fn a_project_chat_is_told_about_its_papers_and_slides(pool: PgPool) {
     .await
     .unwrap();
     deck(&pool, &ana, p, "marp").await;
-    let text = paper::prompt(&pool, p).await.unwrap();
+    let text = paper::prompt(&pool, p, false).await.unwrap();
     assert!(text.contains("- “Decode throughput”: a LaTeX paper, paper/main.tex"));
+    // How this chat can change one depends on whether it has a workspace.
+    assert!(text.contains("no workspace, so you cannot change their files"));
+    let with_workspace = paper::prompt(&pool, p, true).await.unwrap();
+    assert!(with_workspace.contains("edit its files in this workspace"));
+    assert!(!with_workspace.contains("no workspace"));
     assert!(text.contains("- “Decode throughput”: Marp slides (Markdown), slides/slides.md"));
     assert!(!text.contains("marker"), "no research, no markers");
     research(&pool, p, &ana).await;
-    let text = paper::prompt(&pool, p).await.unwrap();
+    let text = paper::prompt(&pool, p, true).await.unwrap();
     assert!(text.contains(
         "`% run 3: tokens_per_s` in LaTeX or `<!-- run 3: tokens_per_s -->` in Markdown"
     ));

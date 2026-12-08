@@ -258,7 +258,8 @@ export function useNumbers(projectId: string, paperId: string, at: string) {
 export const fetchFile = (projectId: string, paperId: string, path: string) =>
   api.request<FileDetail>(`${paperPath(projectId, paperId)}/file?path=${enc(path)}`);
 
-export const startPaper = (projectId: string, body: { title: string; kind?: "paper" | "slides"; template?: TemplateId | DeckFormat; folder?: string; main?: string }) =>
+/** `text` and `references` take the place of a template's main file and refs.bib, as a chat's suggestion wrote them. */
+export const startPaper = (projectId: string, body: { title: string; kind?: "paper" | "slides"; template?: TemplateId | DeckFormat; folder?: string; main?: string; text?: string; references?: string }) =>
   api.request<{ paper: Paper }>(papersPath(projectId), { method: "POST", body });
 export const renamePaper = (projectId: string, paperId: string, title: string) =>
   api.request<{ paper: Paper }>(paperPath(projectId, paperId), { method: "PATCH", body: { title } });

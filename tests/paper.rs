@@ -182,6 +182,8 @@ async fn start(pool: &PgPool, who: &Person, project: Uuid, template: &str) -> pa
             template: Some(template.into()),
             folder: None,
             main: None,
+            text: None,
+            references: None,
         },
     )
     .await
@@ -268,6 +270,8 @@ async fn a_paper_starts_from_a_skeleton_as_one_commit(pool: PgPool) {
             template: None,
             folder: None,
             main: Some("paper-2/main.tex".into()),
+            text: None,
+            references: None,
         },
     )
     .await;
@@ -285,6 +289,8 @@ async fn a_paper_starts_from_a_skeleton_as_one_commit(pool: PgPool) {
             template: Some("article".into()),
             folder: Some("paper".into()),
             main: None,
+            text: None,
+            references: None,
         },
     )
     .await;
@@ -298,6 +304,8 @@ async fn a_paper_starts_from_a_skeleton_as_one_commit(pool: PgPool) {
             template: None,
             folder: None,
             main: Some("nowhere/x.tex".into()),
+            text: None,
+            references: None,
         },
     )
     .await;
@@ -313,6 +321,8 @@ async fn a_paper_starts_from_a_skeleton_as_one_commit(pool: PgPool) {
                 template: Some("article".into()),
                 folder: None,
                 main: None,
+                text: None,
+                references: None,
             },
         )
         .await
@@ -327,10 +337,85 @@ async fn a_paper_starts_from_a_skeleton_as_one_commit(pool: PgPool) {
             template: Some("article".into()),
             folder: None,
             main: None,
+            text: None,
+            references: None,
         },
     )
     .await;
     assert_eq!(over.unwrap_err().0, StatusCode::CONFLICT);
+}
+
+/// A chat's suggestion starts a paper with the text it wrote: the main file and the
+/// references take the skeleton's place in the one commit.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_paper_starts_with_text_given_for_it(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let p = project(&pool, &ana, &[]).await;
+    let app = app(&pool).await;
+    let papers = format!("/api/projects/{p}/papers");
+    let latex = "\\documentclass{article}\n\\begin{document}\nWaits grow~\\cite{k}.\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n";
+    let bib = "@misc{k, title={Queues}, year={2020}}\n";
+    let (status, made) = call(
+        &app,
+        &ana,
+        "POST",
+        &papers,
+        json!({"title": "Queue waits", "template": "article", "text": latex, "references": bib}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(made["paper"]["mainPath"], "paper/main.tex");
+    assert_eq!(made["paper"]["template"], "article");
+    assert_eq!(git(&pool, p, &["show", "main:paper/main.tex"]).await, latex);
+    assert_eq!(git(&pool, p, &["show", "main:paper/refs.bib"]).await, bib);
+    assert_eq!(
+        git(&pool, p, &["rev-list", "--count", "main"]).await.trim(),
+        "1"
+    );
+
+    // A deck takes its text too, and keeps the figure its skeleton comes with.
+    let deck = "---\nmarp: true\n---\n\n# Queue waits\n";
+    let (status, made) = call(
+        &app,
+        &ana,
+        "POST",
+        &papers,
+        json!({"title": "The talk", "kind": "slides", "template": "marp", "text": deck}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(
+        git(&pool, p, &["show", "main:slides/slides.md"]).await,
+        deck
+    );
+    let files = git(&pool, p, &["ls-tree", "-r", "--name-only", "main"]).await;
+    assert!(files.contains("slides/figures/placeholder.svg"));
+
+    // Empty text is the skeleton; slides have no references; a file already in the
+    // project keeps its own text; and text keeps to a text file's size.
+    let (status, made) = call(
+        &app,
+        &ana,
+        "POST",
+        &papers,
+        json!({"title": "Plain", "template": "ieee", "text": "  ", "references": ""}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let main = git(&pool, p, &["show", "main:paper-2/main.tex"]).await;
+    assert!(main.starts_with("\\documentclass[conference]{IEEEtran}"));
+    for body in [
+        json!({"title": "X", "kind": "slides", "template": "beamer", "references": bib}),
+        json!({"title": "X", "main": "paper/main.tex", "text": latex}),
+        json!({"title": "X", "template": "article", "text": "x".repeat(500_001)}),
+        json!({"title": "X", "template": "article", "references": "x".repeat(500_001)}),
+    ] {
+        let (status, _) = call(&app, &ana, "POST", &papers, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let (_, list) = call(&app, &ana, "GET", &papers, Value::Null).await;
+    assert_eq!(list["papers"].as_array().unwrap().len(), 3);
+    assert!(paper::room(&pool, p).await);
 }
 
 /// A commit with a link in it, made the way a workspace's sync would send one.

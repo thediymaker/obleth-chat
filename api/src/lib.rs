@@ -1322,7 +1322,7 @@ async fn run_generation(
     }
     // A project's papers and slides are named, with how to mark a run's number in them.
     if let Some(project) = &project {
-        if let Some(papers) = paper::prompt(&s.store.pool, project.id).await {
+        if let Some(papers) = paper::prompt(&s.store.pool, project.id, workspace.is_some()).await {
             preamble.push(papers);
         }
     }
@@ -1372,14 +1372,25 @@ async fn run_generation(
     }
     // Ongoing work can be moved into a project from a saved chat that isn't in one,
     // once per chat.
-    let offers_project = offers
+    let kept = offers
         && project.is_none()
-        && !questions::project_suggested(&turn.messages)
         && !crate::store::is_temporary(&s.store.pool, user.id, id)
             .await
             .unwrap_or(true);
+    let offers_project = kept && !questions::project_suggested(&turn.messages);
     if offers_project {
         preamble.push(questions::PROJECT_PROMPT.into());
+    }
+    // A paper or slides can be suggested where one could start: in the chat's project
+    // while it has room for another, or from a saved chat outside one, which the
+    // card's button moves into a new project.
+    let offers_paper = match &project {
+        Some(project) => offers && paper::room(&s.store.pool, project.id).await,
+        None => kept,
+    };
+    let (paper_here, paper_files) = (project.is_some(), workspace.is_some());
+    if offers_paper {
+        preamble.push(questions::paper_prompt(paper_files));
     }
     let memory_learns = memory_turn.as_ref().is_some_and(|m| m.learns());
     if let Some(prompt) = knowledge_turn
@@ -1492,6 +1503,9 @@ async fn run_generation(
     }
     if offers_project {
         tools.push(questions::project_definition());
+    }
+    if offers_paper {
+        tools.push(questions::paper_definition(paper_files));
     }
     if research_tools {
         tools.extend(research::tools::definitions());
@@ -2042,6 +2056,7 @@ async fn run_generation(
                     && c.name != questions::RESEARCH_TOOL
                     && c.name != questions::APP_TOOL
                     && c.name != questions::PROJECT_TOOL
+                    && c.name != questions::PAPER_TOOL
                     && c.name != browser::tools::HANDOFF
                     && c.name != browser::tools::REQUEST
                     && c.name != connections::device::REQUEST
@@ -2169,6 +2184,16 @@ async fn run_generation(
                     let card =
                         offers_project.then(|| questions::project_entry(&call.id, &call.arguments));
                     let shown = questions::PROJECT_SHOWN;
+                    let output =
+                        show_card(card, shown, &call.name, &mut asked, &mut activity, &mut tx);
+                    tool_result(&mut payload, &call.id, output);
+                    continue;
+                }
+                if call.name == questions::PAPER_TOOL {
+                    let card = offers_paper.then(|| {
+                        questions::paper_entry(&call.id, &call.arguments, paper_here, paper_files)
+                    });
+                    let shown = questions::PAPER_SHOWN;
                     let output =
                         show_card(card, shown, &call.name, &mut asked, &mut activity, &mut tx);
                     tool_result(&mut payload, &call.id, output);
@@ -3169,8 +3194,15 @@ async fn run_generation(
     drop(permit);
     // Suggested follow-ups would compete with the model's own questions.
     let asked = activity.iter().any(|e| {
-        ["question", "workspace", "research", "app", "project"]
-            .contains(&e["kind"].as_str().unwrap_or(""))
+        [
+            "question",
+            "workspace",
+            "research",
+            "app",
+            "project",
+            "paper",
+        ]
+        .contains(&e["kind"].as_str().unwrap_or(""))
     });
     // Follow-ups, labels and a better title, and memories from what the person said,
     // each when it is on, are scheduled together before `done`.

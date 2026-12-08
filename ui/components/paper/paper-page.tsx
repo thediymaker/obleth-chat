@@ -102,7 +102,8 @@ function fromDetail(f: FileDetail, mainSha: string): Open {
 
 export function ProjectPaper({ projectId }: { projectId: string }) {
   const { data, error, isPending, refetch } = usePapers(projectId);
-  const [chosen, setChosen] = useState<string | null>(null);
+  // A link from a chat's card names the paper it started (?paper=…).
+  const [chosen, setChosen] = useState<string | null>(() => (typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("paper")));
   const [starting, setStarting] = useState(false);
   const client = useQueryClient();
   if (isPending) return <Loading />;

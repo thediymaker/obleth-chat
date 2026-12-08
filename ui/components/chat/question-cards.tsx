@@ -3,11 +3,12 @@
 // Cards at the end of a reply that ask the person something: the
 // model's questions with a few choices each (ask_user), its offers to turn on a
 // workspace (request_workspace), to set the chat up for research (suggest_research),
-// to make an app (suggest_app) and to start a project for the chat (suggest_project).
+// to make an app (suggest_app), to start a project for the chat (suggest_project) and
+// to start a paper or slides on a project's Paper tab (suggest_paper).
 // Only the newest reply's card can be answered.
 
 import { useQueryClient } from "@tanstack/react-query";
-import { Box, Check, CircleHelp, FlaskConical, Folder, Sparkles, Terminal } from "lucide-react";
+import { Box, Check, CircleHelp, FlaskConical, Folder, ScrollText, Sparkles, Terminal } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { researchAllowed, startResearch } from "@/components/research/start";
@@ -20,7 +21,7 @@ import type { ChatStore } from "@/lib/chat/store";
 import type { ActivityEntry, Message } from "@/lib/chat/types";
 import { cn } from "@/lib/utils";
 import { useChatStore } from "./chat-provider";
-import { APP_STEP_TYPES, appsAllowed, startApp } from "./offers";
+import { APP_STEP_TYPES, appsAllowed, PAPER_STARTS, startApp, startSuggestedPaper } from "./offers";
 
 interface Question {
   header: string;
@@ -47,6 +48,7 @@ const offerOf = (m?: Message) => activityOf(m).find((e) => e.kind === "workspace
 const suggestionOf = (m?: Message) => activityOf(m).find((e) => e.kind === "research");
 const appOf = (m?: Message) => activityOf(m).find((e) => e.kind === "app");
 const projectOf = (m?: Message) => activityOf(m).find((e) => e.kind === "project");
+const paperOf = (m?: Message) => activityOf(m).find((e) => e.kind === "paper");
 const modelOf = (m?: Message) => activityOf(m).find((e) => e.kind === "model");
 const keyOf = (m: Message, index: number) => m.id || `message-${index}`;
 const answered = (form: Form, i: number) => form.picks[i]!.size > 0 || !!form.other[i]!.trim();
@@ -518,6 +520,88 @@ export function AppOffer({ m, index }: { m: Message; index: number }) {
       <p className="text-sm text-faint">
         Creates the app {entry.inProject ? "in this project" : "in a new project"}
         {entry.documents ? ", with a collection for its documents" : ""}. Try it, change it and publish it from the project’s App tab.
+      </p>
+    </Offer>
+  );
+}
+
+export function PaperOffer({ m, index }: { m: Message; index: number }) {
+  const store = useChatStore();
+  const client = useQueryClient();
+  const entry = paperOf(m);
+  const key = keyOf(m, index);
+  const [offer, setOffer] = useOffer(store, key);
+  if (!entry) return null;
+  const { made } = stateOf(store);
+  const where = made.get(key);
+  const isLast = index === (store.active?.messages?.length || 0) - 1;
+  const slides = entry.what === "slides";
+  const what = slides ? "slides" : "paper";
+  const title = (
+    <p>
+      <strong className="font-medium">{slides ? "Slides" : "Paper"}</strong> {entry.title || (slides ? "Suggested slides." : "Suggested paper.")}
+    </p>
+  );
+  if (where)
+    return (
+      <Closed icon={ScrollText}>
+        {title}
+        <p className="text-faint">
+          Started.{" "}
+          <Link className="underline underline-offset-2" href={where}>
+            Open the Paper tab
+          </Link>
+        </p>
+      </Closed>
+    );
+  if (!isLast || m.status !== "completed" || store.streaming || offer === "dismissed" || store.active?.temporary)
+    return (
+      <Closed icon={ScrollText}>
+        {title}
+        {offer === "dismissed" && <p className="text-faint">Not started. Ask whenever you want it, or start one on a project’s Paper tab.</p>}
+      </Closed>
+    );
+  const lines = entry.text ? String(entry.text).split("\n").length : 0;
+  return (
+    <Offer
+      icon={ScrollText}
+      label={slides ? "Start slides" : "Start a paper"}
+      title={entry.title}
+      busy={offer === "busy"}
+      busyLabel="Starting…"
+      acceptLabel={slides ? "Start slides" : "Start paper"}
+      onDismiss={() => setOffer("dismissed")}
+      onAccept={() =>
+        store.run(async () => {
+          const id = store.active?.id;
+          if (!id) return;
+          setOffer("busy");
+          let result: Awaited<ReturnType<typeof startSuggestedPaper>>;
+          try {
+            result = await startSuggestedPaper(store, id, entry, await conversationProjectId(client, id));
+          } catch (error) {
+            setOffer(null);
+            throw error;
+          }
+          made.set(key, `/projects/${encodeURIComponent(result.project)}/paper?paper=${encodeURIComponent(result.paper.id)}`);
+          setOffer("done");
+          store.send(`I started the ${what} “${result.paper.title}”. It is on the project’s Paper tab now.`);
+        })
+      }
+    >
+      {entry.main ? (
+        <p>
+          From <code>{entry.main}</code> in this chat’s workspace.
+        </p>
+      ) : (
+        <p>
+          {PAPER_STARTS[entry.template] || "A template"}
+          {lines > 0 ? `, with the text written for it (${lines.toLocaleString()} ${lines === 1 ? "line" : "lines"}${entry.references ? " and its references" : ""}).` : ", as the template has it."}
+        </p>
+      )}
+      <p className="text-sm text-faint">
+        Starts it on the Paper tab {entry.inProject ? "of this chat’s project" : "of a new project, which this chat moves into"}
+        {entry.main ? ", after syncing this chat’s workspace with the project" : ""}. {slides && entry.format === "marp" ? "Write the slides there and see them as you type." : "Write it there, build the PDF and comment in the margin."}
       </p>
     </Offer>
   );

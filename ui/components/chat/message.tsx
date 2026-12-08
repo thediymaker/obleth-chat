@@ -37,7 +37,7 @@ import { MemoryCards } from "@/components/memory/memory-cards";
 import { conversationProjectId } from "@/components/projects/api";
 import { PersonAvatar } from "@/components/manage/kit";
 import { codeTitle, Markdown } from "./markdown-view";
-import { AppOffer, ModelOffer, ProjectOffer, QuestionCard, ResearchOffer, WorkspaceOffer } from "./question-cards";
+import { AppOffer, ModelOffer, PaperOffer, ProjectOffer, QuestionCard, ResearchOffer, WorkspaceOffer } from "./question-cards";
 import { SteerForm, TurnAfter, TurnBefore } from "./turn-view";
 
 function IconButton({ label, onClick, children, pressed, disabled, ...rest }: { label: string; onClick: () => void; children: React.ReactNode; pressed?: boolean; disabled?: boolean; [key: string]: unknown }) {
@@ -345,7 +345,7 @@ function AnswerContent({ m, index }: { m: ChatMessage; index: number }) {
     m.status === "completed" &&
     m.reasoningContent &&
     !String(m.content || "").trim() &&
-    !(m.activity || []).some((e) => ["question", "workspace", "research", "app", "project"].includes(e.kind || ""));
+    !(m.activity || []).some((e) => ["question", "workspace", "research", "app", "project", "paper"].includes(e.kind || ""));
   const canSave = store.feature("knowledge") && !store.active?.temporary;
   const client = useQueryClient();
   // Words of the reply a source check is about are marked, and open its result.
@@ -527,6 +527,7 @@ export const MessageView = memo(
               <ResearchOffer m={m} index={index} />
               <AppOffer m={m} index={index} />
               <ProjectOffer m={m} index={index} />
+              <PaperOffer m={m} index={index} />
               <ModelOffer m={m} index={index} />
               <CompareCard m={m} />
               <BrowserCard m={m} index={index} isLast={isLast} streaming={store.streaming} />

@@ -163,6 +163,18 @@ describe("the Paper tab", () => {
     await waitFor(() => expect(calls.find((c) => c.method === "POST")?.body).toEqual({ title: "Paper", kind: "paper", template: "acm" }));
   });
 
+  it("opens the paper a link names, as a chat's card does", async () => {
+    window.history.replaceState({}, "", "/projects/p1/paper?paper=pa1");
+    try {
+      const calls = setup({ papers: [{ ...paper, id: "pa0", title: "An earlier one", folder: "old", mainPath: "old/main.tex" }, paper] });
+      renderPage(<ProjectPaper projectId="p1" />);
+      expect(await screen.findByLabelText("Text of paper/main.tex")).toHaveValue(MAIN);
+      expect(calls.some((c) => c.path.startsWith("/api/projects/p1/papers/pa0"))).toBe(false);
+    } finally {
+      window.history.replaceState({}, "", "/");
+    }
+  });
+
   it("shows the build, the files, the outline and the PDF", async () => {
     setup();
     renderPage(<ProjectPaper projectId="p1" />);

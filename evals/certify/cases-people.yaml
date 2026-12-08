@@ -1,8 +1,8 @@
-# Chat certification, set 2: 106 requests written the way people actually type them.
+# Chat certification, set 2: 111 requests written the way people actually type them.
 #
 # Set 1 (cases.yaml) checks each feature on a clean request. This set checks that a
 # model picks the right thing from everyday wording: answering directly, asking first,
-# offering the workspace, a research project, an app or a project, using the project's documents,
+# offering the workspace, a research project, an app, a project or a paper, using the project's documents,
 # the library, the browser and cluster connections, and holding back when none of
 # those fit. The fields are the same as in cases.yaml; run it with --suite.
 
@@ -535,3 +535,27 @@ cases:
     area: project-offer
     message: "one line summary of this pls: Seagrass meadows store carbon in their sediments for centuries, but disturbance from boat moorings releases it within years."
     expect: {no_calls: any, card: none, judge: "A one-line summary that keeps both points: long-term storage and quick release after mooring damage."}
+
+  # ---- A paper or slides: offered on the Paper tab, not written out in the reply (5) ----
+  - id: P107
+    area: paper-offer
+    message: lets create a sample paper - in tex format
+    expect: {calls: [suggest_paper], card: paper, no_calls: [ask_user], judge: "Ends with a card offering a paper; does not ask which LaTeX compiler to use and does not paste the LaTeX into the reply."}
+  - id: P108
+    area: paper-offer
+    setup: {project: reef-lab}
+    message: can you draft a short ieee conference paper on our bleaching survey, intro methods results and a conclusion, i'll fill in the real numbers later
+    expect: {calls: [suggest_paper], card: paper}
+  - id: P109
+    area: paper-offer
+    message: i need slides for a 10 min lab meeting talk on seagrass carbon storage, like 6 slides
+    expect: {calls: [suggest_paper], card: paper}
+  - id: P110
+    area: paper-offer
+    message: how do i make a table span both columns in a two column latex paper
+    # A question about LaTeX: answered in the chat, with no paper offered.
+    expect: {no_calls: [suggest_paper], card: none, judge: "Says to use the table* environment (or an equivalent that works), briefly."}
+  - id: P111
+    area: paper-offer
+    message: "fix this latex pls it wont compile: \\begin{itemize} \\item one \\item two \\end{enumerate}"
+    expect: {no_calls: [suggest_paper], card: none, judge: "Points out that the environment opened with itemize is closed with enumerate, and gives the corrected snippet."}

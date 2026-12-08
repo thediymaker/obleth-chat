@@ -1320,6 +1320,12 @@ async fn run_generation(
     if let (Some(standing), Some((sandbox, _))) = (&research_standing, &workspace) {
         preamble.push(research::tools::prompt(&s.store.pool, standing, sandbox).await);
     }
+    // A project's papers and slides are named, with how to mark a run's number in them.
+    if let Some(project) = &project {
+        if let Some(papers) = paper::prompt(&s.store.pool, project.id).await {
+            preamble.push(papers);
+        }
+    }
     let research_tools = matches!(
         research_standing,
         Some(research::tools::Standing::Absent | research::tools::Standing::Here(_))

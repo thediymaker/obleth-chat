@@ -1,6 +1,8 @@
 //! Papers in a project: LaTeX kept as ordinary files in the project's code on main,
 //! in a folder of the paper's own, so a project chat's assistant reads and edits them
-//! through its workspace and they leave with the code. The Paper tab writes them in
+//! through its workspace and they leave with the code. Slides are kept the same way,
+//! as a second kind: a Beamer deck is LaTeX built as a paper is, and a Marp deck is
+//! Markdown that the person's browser draws, so it is never built here. The Paper tab writes them in
 //! the browser without a workspace: each person's unsaved text is kept on the server
 //! per file as they type (a draft, with the main it began from), and Save commits that
 //! person's drafts on main as them, combining each file with what others saved since
@@ -9,13 +11,15 @@
 //! text, and each sees quietly who else has unsaved changes in a file.
 //!
 //! Building runs TeX in the person's own workspace pod, never on this server (see
-//! `build`); comments sit in the margin on words of a file (see `comments`). Whoever
+//! `build`); comments sit in the margin on words of a file (see `comments`); numbers
+//! that came from research runs are checked against them (see `numbers`). Whoever
 //! may use the project may read, write, build and comment: group members trust each
 //! other, and a paper's files have no permissions of their own.
 
 pub mod build;
 pub mod comments;
 pub mod log;
+pub mod numbers;
 
 use crate::code::{
     self,
@@ -26,7 +30,8 @@ use crate::projects::VISIBLE;
 use crate::{auth::Identity, error::ApiError, AppState};
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::Response,
     routing::{get, post},
     Json, Router,
 };
@@ -37,15 +42,16 @@ use sqlx::{FromRow, PgPool};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-/// Papers a project may list.
+/// Papers and slides a project may list, together.
 pub const MAX_PAPERS: i64 = 10;
 pub const MAX_TITLE: usize = 200;
 /// Files with unsaved changes one person may have in one paper.
 pub const MAX_DRAFTS: i64 = 100;
 /// The longest commit message.
 const MAX_MESSAGE: usize = 2000;
-/// Folders tried for a new paper when none is named.
+/// Folders tried for a new paper, and new slides, when none is named.
 const DEFAULT_FOLDER: &str = "paper";
+const SLIDES_FOLDER: &str = "slides";
 
 /// The skeletons a paper may start from: a `main.tex` each, and one `refs.bib`.
 pub const TEMPLATES: [(&str, &str, &str); 3] = [
@@ -67,6 +73,27 @@ pub const TEMPLATES: [(&str, &str, &str); 3] = [
 ];
 pub const REFERENCES: &str = include_str!("skeletons/refs.bib");
 
+/// The skeletons slides may start from, by format: the file it builds or draws, and
+/// its text. Marp's draws a figure kept beside it.
+pub const DECKS: [(&str, &str, &str, &str); 2] = [
+    (
+        "beamer",
+        "a Beamer deck",
+        "main.tex",
+        include_str!("skeletons/beamer/main.tex"),
+    ),
+    (
+        "marp",
+        "a Marp deck",
+        "slides.md",
+        include_str!("skeletons/marp/slides.md"),
+    ),
+];
+pub const MARP_FIGURE: (&str, &[u8]) = (
+    "figures/placeholder.svg",
+    include_bytes!("skeletons/marp/figures/placeholder.svg"),
+);
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/projects/{id}/papers", get(list).post(start))
@@ -87,11 +114,17 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/projects/{id}/papers/{paper}/figures",
             // The upload reads its own body, after sign-in.
-            post(upload_figure).layer(DefaultBodyLimit::disable()),
+            get(figure)
+                .post(upload_figure)
+                .layer(DefaultBodyLimit::disable()),
         )
         .route(
             "/api/projects/{id}/papers/{paper}/build",
-            get(build::state_route).post(build::start_route),
+            get(build::state_route).post(start_build),
+        )
+        .route(
+            "/api/projects/{id}/papers/{paper}/numbers",
+            get(numbers::route),
         )
         .route(
             "/api/projects/{id}/papers/{paper}/pdf",
@@ -108,12 +141,14 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// A paper's record.
+/// A paper's record, or a deck's: kind is paper or slides, and slides have a format,
+/// beamer or marp.
 #[derive(FromRow, Debug, Clone)]
 pub struct Paper {
     pub id: Uuid,
     pub project_id: Uuid,
     pub kind: String,
+    pub format: Option<String>,
     pub title: String,
     pub folder: String,
     pub main_file: String,
@@ -125,7 +160,7 @@ pub struct Paper {
 }
 
 const PAPER: &str =
-    "SELECT pp.id, pp.project_id, pp.kind, pp.title, pp.folder, pp.main_file, pp.template,
+    "SELECT pp.id, pp.project_id, pp.kind, pp.format, pp.title, pp.folder, pp.main_file, pp.template,
         pp.created_by, COALESCE(NULLIF(u.display_name, ''), u.username) AS creator_name,
         pp.created_at, pp.updated_at
     FROM project_papers pp JOIN projects p ON p.id = pp.project_id
@@ -136,11 +171,16 @@ impl Paper {
     pub fn main_path(&self) -> String {
         join(&self.folder, &self.main_file)
     }
+    /// Slides drawn in the browser, which have nothing to build.
+    pub fn is_marp(&self) -> bool {
+        self.format.as_deref() == Some("marp")
+    }
     pub fn json(&self) -> Value {
         json!({
             "id": self.id,
             "projectId": self.project_id,
             "kind": self.kind,
+            "format": self.format,
             "title": self.title,
             "folder": self.folder,
             "mainFile": self.main_file,
@@ -159,6 +199,47 @@ pub fn join(folder: &str, name: &str) -> String {
     } else {
         format!("{folder}/{name}")
     }
+}
+
+/// The part of a project chat's system text about the project's papers and slides,
+/// when it has any: what each is and where its main file is. With research in the
+/// project too, it says how to mark a number taken from a run (see `numbers`).
+pub async fn prompt(pool: &PgPool, project: Uuid) -> Option<String> {
+    let papers: Vec<(String, String, Option<String>, String, String)> = sqlx::query_as(
+        "SELECT title, kind, format, folder, main_file FROM project_papers WHERE project_id = $1 ORDER BY created_at LIMIT 10",
+    )
+    .bind(project)
+    .fetch_all(pool)
+    .await
+    .ok()?;
+    if papers.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = papers
+        .iter()
+        .map(|(title, kind, format, folder, main)| {
+            let what = match (kind.as_str(), format.as_deref()) {
+                ("slides", Some("marp")) => "Marp slides (Markdown)",
+                ("slides", _) => "Beamer slides (LaTeX)",
+                _ => "a LaTeX paper",
+            };
+            format!("- “{title}”: {what}, {}", join(folder, main))
+        })
+        .collect();
+    let mut text = format!(
+        "# Papers and slides\nThis project's papers and slides are files in its code, which its people write on the project's Paper tab:\n{}",
+        list.join("\n")
+    );
+    let research: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM research WHERE project_id = $1)")
+            .bind(project)
+            .fetch_one(pool)
+            .await
+            .unwrap_or(false);
+    if research {
+        text.push_str("\nWhen you write a number a research run printed into one of them, end that line with a marker naming the run and the value, `% run 3: tokens_per_s` in LaTeX or `<!-- run 3: tokens_per_s -->` in Markdown, so the number is checked against the run.");
+    }
+    Some(text)
 }
 
 /// The project's name, when person `user` may use it.
@@ -191,9 +272,7 @@ fn clean_title(title: &str) -> Result<String, ApiError> {
     let title = title.trim();
     if title.is_empty() || title.chars().count() > MAX_TITLE || title.chars().any(char::is_control)
     {
-        return Err(ApiError::bad(
-            "Give the paper a title of up to 200 characters",
-        ));
+        return Err(ApiError::bad("Give it a title of up to 200 characters"));
     }
     Ok(title.to_owned())
 }
@@ -232,6 +311,7 @@ async fn list(
         "papers": papers.iter().map(Paper::json).collect::<Vec<_>>(),
         "limit": MAX_PAPERS,
         "templates": TEMPLATES.iter().map(|(id, name, _)| json!({"id": id, "name": name})).collect::<Vec<_>>(),
+        "decks": DECKS.iter().map(|(id, name, ..)| json!({"id": id, "name": name})).collect::<Vec<_>>(),
     })))
 }
 
@@ -239,20 +319,47 @@ async fn list(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NewPaper {
     pub title: String,
-    /// article, acm or ieee: start from that skeleton.
+    /// The skeleton to start from: article, acm or ieee for a paper, beamer or marp
+    /// for slides.
     pub template: Option<String>,
-    /// The folder for a skeleton; the first free of paper, paper-2… when absent.
+    /// The folder for a skeleton; the first free of paper, paper-2… (slides, slides-2…
+    /// for slides) when absent.
     pub folder: Option<String>,
-    /// A .tex file already in the project to build, instead of a skeleton.
+    /// A file already in the project to build or draw, instead of a skeleton: a .tex
+    /// file for a paper, a .tex (Beamer) or .md (Marp) file for slides.
     pub main: Option<String>,
 }
 
+/// What the start route takes: a paper's or slides' start, and which of the two.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StartInput {
+    title: String,
+    /// paper (the default) or slides.
+    kind: Option<String>,
+    template: Option<String>,
+    folder: Option<String>,
+    main: Option<String>,
+}
+
 /// Starts a paper: from a skeleton, as one commit on main by the person, or from a
-/// `.tex` file already in the project.
+/// `.tex` file already in the project. Slides start with `create_as`.
 pub async fn create(
     pool: &PgPool,
     user: &Identity,
     project: Uuid,
+    body: NewPaper,
+) -> Result<Paper, ApiError> {
+    create_as(pool, user, project, false, body).await
+}
+
+/// Starts a paper, or slides when `slides` is set: from a skeleton, as one commit on
+/// main by the person, or from a file already in the project.
+pub async fn create_as(
+    pool: &PgPool,
+    user: &Identity,
+    project: Uuid,
+    slides: bool,
     body: NewPaper,
 ) -> Result<Paper, ApiError> {
     visible(pool, user.id, project).await?;
@@ -264,21 +371,33 @@ pub async fn create(
             .await?;
     if count >= MAX_PAPERS {
         return Err(ApiError::conflict(
-            "A project may have up to 10 papers. Remove one from the list first",
+            "A project may have up to 10 papers and slides together. Remove one from the list first",
         ));
     }
     let id = Uuid::new_v4();
-    let (folder, main_file, template) = match (&body.template, &body.main) {
+    let (folder, main_file, template, format) = match (&body.template, &body.main) {
         (Some(_), Some(_)) | (None, None) => {
-            return Err(ApiError::bad(
-                "Start from a template, or choose a .tex file in the project",
-            ))
+            return Err(ApiError::bad(if slides {
+                "Start from a template, or choose a .tex or .md file in the project"
+            } else {
+                "Start from a template, or choose a .tex file in the project"
+            }))
         }
         (None, Some(main)) => {
             let path = write::normalize(main)?;
-            if write::extension(&path) != "tex" {
-                return Err(ApiError::bad("Choose a .tex file as the paper's main file"));
-            }
+            let format = match (slides, write::extension(&path).as_str()) {
+                (false, "tex") => None,
+                (true, "tex") => Some("beamer".to_owned()),
+                (true, "md") => Some("marp".to_owned()),
+                (false, _) => {
+                    return Err(ApiError::bad("Choose a .tex file as the paper's main file"))
+                }
+                (true, _) => {
+                    return Err(ApiError::bad(
+                        "Choose a .tex file (Beamer) or a .md file (Marp) for the slides",
+                    ))
+                }
+            };
             let mut db = pool.acquire().await?;
             let server = Repo::load(&mut db, project).await?;
             drop(db);
@@ -290,13 +409,22 @@ pub async fn create(
                 return Err(ApiError::bad("That file is not in the project's code"));
             }
             let (folder, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
-            (folder.to_owned(), name.to_owned(), None)
+            (folder.to_owned(), name.to_owned(), None, format)
         }
-        (Some(template), None) => {
+        (Some(template), None) if !slides => {
             let (_, name, text) = TEMPLATES
                 .iter()
                 .find(|(t, ..)| t == template)
                 .ok_or_else(|| ApiError::bad("Choose the article, ACM or IEEE template"))?;
+            let skeleton = Skeleton {
+                what: "paper",
+                default_folder: DEFAULT_FOLDER,
+                name,
+                files: vec![
+                    ("main.tex", text.as_bytes()),
+                    ("refs.bib", REFERENCES.as_bytes()),
+                ],
+            };
             let folder = start_from(
                 pool,
                 user,
@@ -304,19 +432,52 @@ pub async fn create(
                 id,
                 &title,
                 body.folder.as_deref(),
-                name,
-                text,
+                &skeleton,
             )
             .await?;
-            (folder, "main.tex".to_owned(), Some(template.clone()))
+            (folder, "main.tex".to_owned(), Some(template.clone()), None)
+        }
+        (Some(template), None) => {
+            let (_, name, main, text) = DECKS
+                .iter()
+                .find(|(t, ..)| t == template)
+                .ok_or_else(|| ApiError::bad("Choose the Beamer or the Marp template"))?;
+            let mut files = vec![(*main, text.as_bytes())];
+            if template == "marp" {
+                files.push(MARP_FIGURE);
+            }
+            let skeleton = Skeleton {
+                what: "slides",
+                default_folder: SLIDES_FOLDER,
+                name,
+                files,
+            };
+            let folder = start_from(
+                pool,
+                user,
+                project,
+                id,
+                &title,
+                body.folder.as_deref(),
+                &skeleton,
+            )
+            .await?;
+            (
+                folder,
+                (*main).to_owned(),
+                Some(template.clone()),
+                Some(template.clone()),
+            )
         }
     };
     let inserted = sqlx::query(
-        "INSERT INTO project_papers (id, project_id, title, folder, main_file, template, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (project_id, folder, main_file) DO NOTHING",
+        "INSERT INTO project_papers (id, project_id, kind, format, title, folder, main_file, template, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (project_id, folder, main_file) DO NOTHING",
     )
     .bind(id)
     .bind(project)
+    .bind(if slides { "slides" } else { "paper" })
+    .bind(&format)
     .bind(&title)
     .bind(&folder)
     .bind(&main_file)
@@ -326,15 +487,23 @@ pub async fn create(
     .await?;
     if inserted.rows_affected() == 0 {
         return Err(ApiError::conflict(
-            "That file is already a paper in this project",
+            "That file is already a paper or slides in this project",
         ));
     }
     paper_of(pool, user.id, project, id).await
 }
 
+/// What a new paper or deck starts from: what it is ("paper" or "slides"), the folder
+/// tried first, the skeleton's name, and its files by name in the folder.
+struct Skeleton<'a> {
+    what: &'a str,
+    default_folder: &'a str,
+    name: &'a str,
+    files: Vec<(&'a str, &'a [u8])>,
+}
+
 /// Writes a skeleton into a free folder as one commit on main, retrying when someone
 /// else saved at the same moment. Returns the folder.
-#[allow(clippy::too_many_arguments)]
 async fn start_from(
     pool: &PgPool,
     user: &Identity,
@@ -342,8 +511,7 @@ async fn start_from(
     paper: Uuid,
     title: &str,
     folder: Option<&str>,
-    template_name: &str,
-    text: &str,
+    skeleton: &Skeleton<'_>,
 ) -> Result<String, ApiError> {
     let named = match folder {
         Some(folder) => Some(write::normalize_folder(folder)?),
@@ -364,7 +532,10 @@ async fn start_from(
         };
         let folder = match &named {
             Some(folder) if folder.is_empty() => {
-                return Err(ApiError::bad("Name a folder for the paper"));
+                return Err(ApiError::bad(format!(
+                    "Name a folder for the {}",
+                    skeleton.what
+                )));
             }
             Some(folder) if taken(&all, folder) => {
                 return Err(ApiError::conflict(format!(
@@ -374,24 +545,27 @@ async fn start_from(
             Some(folder) => folder.clone(),
             None => (1..100)
                 .map(|n| match n {
-                    1 => DEFAULT_FOLDER.to_owned(),
-                    n => format!("{DEFAULT_FOLDER}-{n}"),
+                    1 => skeleton.default_folder.to_owned(),
+                    n => format!("{}-{n}", skeleton.default_folder),
                 })
                 .find(|f| !taken(&all, f))
-                .ok_or_else(|| ApiError::conflict("Name a folder for the paper"))?,
+                .ok_or_else(|| {
+                    ApiError::conflict(format!("Name a folder for the {}", skeleton.what))
+                })?,
         };
-        let edits = [
-            Edit {
-                path: join(&folder, "main.tex"),
-                content: Some(text.as_bytes().to_vec()),
-            },
-            Edit {
-                path: join(&folder, "refs.bib"),
-                content: Some(REFERENCES.as_bytes().to_vec()),
-            },
-        ];
+        let edits: Vec<Edit> = skeleton
+            .files
+            .iter()
+            .map(|(name, bytes)| Edit {
+                path: join(&folder, name),
+                content: Some(bytes.to_vec()),
+            })
+            .collect();
         let message = with_trailer(
-            &format!("Start the paper “{title}” from {template_name}"),
+            &format!(
+                "Start the {} “{title}” from {}",
+                skeleton.what, skeleton.name
+            ),
             paper,
         );
         match write::commit(
@@ -418,18 +592,29 @@ async fn start(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(project): Path<Uuid>,
-    Json(body): Json<NewPaper>,
+    Json(body): Json<StartInput>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let user = s.auth.require(&headers, true).await?;
-    let paper = create(&s.store.pool, &user, project, body).await?;
+    let slides = match body.kind.as_deref() {
+        None | Some("paper") => false,
+        Some("slides") => true,
+        Some(_) => return Err(ApiError::bad("Start a paper or slides")),
+    };
+    let body = NewPaper {
+        title: body.title,
+        template: body.template,
+        folder: body.folder,
+        main: body.main,
+    };
+    let paper = create_as(&s.store.pool, &user, project, slides, body).await?;
     Ok((StatusCode::CREATED, Json(json!({"paper": paper.json()}))))
 }
 
 /// What a file of the paper is to the editor.
 fn file_kind(path: &str) -> &'static str {
     match write::extension(path).as_str() {
-        "tex" | "bib" | "sty" | "cls" | "bst" | "txt" | "md" | "csv" | "dat" | "tikz" | "bbx"
-        | "cbx" | "ltx" | "def" | "cfg" => "text",
+        "tex" | "bib" | "sty" | "cls" | "bst" | "txt" | "md" | "markdown" | "csv" | "dat"
+        | "tikz" | "bbx" | "cbx" | "ltx" | "def" | "cfg" | "css" => "text",
         _ if write::is_figure(path) => "figure",
         _ => "other",
     }
@@ -490,7 +675,11 @@ pub async fn paper_state(s: &AppState, user: &Identity, paper: &Paper) -> Result
     .bind(user.id)
     .fetch_all(pool)
     .await?;
-    let build = build::state_json(s, user, paper).await?;
+    let mut build = build::state_json(s, user, paper).await?;
+    if paper.is_marp() {
+        build["build"] = Value::Null;
+        build["canBuild"] = json!({"ok": false, "reason": MARP_NO_BUILD});
+    }
     Ok(json!({
         "paper": paper.json(),
         "main": main.map(|(sha, commits)| json!({"sha": sha, "commits": commits})),
@@ -500,6 +689,26 @@ pub async fn paper_state(s: &AppState, user: &Identity, paper: &Paper) -> Result
         "mainPdf": build["mainPdf"],
         "canBuild": build["canBuild"],
     }))
+}
+
+/// Why Marp slides are not built.
+const MARP_NO_BUILD: &str =
+    "Marp slides are drawn in your browser as you write, so there is nothing to build.";
+
+/// Build, for papers and Beamer slides; Marp slides have nothing to build.
+async fn start_build(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((project, id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Value>, ApiError> {
+    let user = s.auth.require(&headers, true).await?;
+    if paper_of(&s.store.pool, user.id, project, id)
+        .await?
+        .is_marp()
+    {
+        return Err(ApiError::bad(MARP_NO_BUILD));
+    }
+    build::start_route(State(s), headers, Path((project, id))).await
 }
 
 async fn state_route(
@@ -1059,6 +1268,75 @@ pub async fn add_figure(
     ))
 }
 
+/// The images a deck may show, by extension, with the type each is served as.
+const IMAGE_TYPES: [(&str, &str); 6] = [
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("gif", "image/gif"),
+    ("webp", "image/webp"),
+    ("svg", "image/svg+xml"),
+];
+
+/// GET …/figures?path=: an image in the paper's folder as it is on main, for Marp
+/// slides drawn in the browser. Served as a download with the hardening of other
+/// stored files, so it is never a page of Chat's own: the Paper tab reads its bytes.
+async fn figure(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((project, id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<PathQuery>,
+) -> Result<Response, ApiError> {
+    let user = s.auth.require(&headers, false).await?;
+    let pool = &s.store.pool;
+    let paper = paper_of(pool, user.id, project, id).await?;
+    let path = write::within(&paper.folder, &q.path)?;
+    let extension = write::extension(&path);
+    let Some((_, content_type)) = IMAGE_TYPES.iter().find(|(e, _)| *e == extension) else {
+        return Err(ApiError::bad(
+            "Only images are shown: PNG, JPEG, GIF, WebP or SVG",
+        ));
+    };
+    let mut db = pool.acquire().await?;
+    let server = Repo::load(&mut db, project).await?;
+    drop(db);
+    let main = server.main.clone().ok_or_else(ApiError::not_found)?;
+    let entry = server
+        .entries(&main, &[&path])
+        .await?
+        .into_iter()
+        .find(|e| e.path == path && e.is_file())
+        .ok_or_else(ApiError::not_found)?;
+    if entry.size.unwrap_or(0) > write::MAX_FIGURE as i64 {
+        return Err(ApiError::bad("This image is larger than 10 MB"));
+    }
+    let bytes = server
+        .read_file(&main, &path)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let mut response = Response::new(axum::body::Body::from(bytes));
+    let h = response.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    h.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"figure.{extension}\""))
+            .map_err(|_| ApiError::internal())?,
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        "content-security-policy",
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    Ok(response)
+}
+
 async fn upload_figure(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -1115,6 +1393,27 @@ mod tests {
         ));
         assert!(looks_like("a.pdf", b"%PDF-1.5"));
         assert!(!looks_like("a.jpg", b"%PDF-1.5"));
+    }
+
+    #[test]
+    fn each_deck_has_a_title_slide_a_figure_and_a_table() {
+        let (_, _, main, beamer) = DECKS[0];
+        assert_eq!(main, "main.tex");
+        assert!(beamer.starts_with("\\documentclass[aspectratio=169]{beamer}"));
+        assert!(beamer.contains("\\titlepage") && beamer.contains("A figure goes here"));
+        assert_eq!(beamer.matches("\\begin{frame}").count(), 3);
+        assert!(beamer.contains("\\begin{tabular}"));
+        let (_, _, main, marp) = DECKS[1];
+        assert_eq!(main, "slides.md");
+        assert!(marp.starts_with("---\nmarp: true\n") && marp.contains("size: 16:9"));
+        assert_eq!(
+            marp.matches("\n---\n").count(),
+            3,
+            "front matter and two breaks"
+        );
+        assert!(marp.contains(&format!("]({})", MARP_FIGURE.0)));
+        assert!(marp.contains("|---|---:|---:|"));
+        assert!(looks_like(MARP_FIGURE.0, MARP_FIGURE.1));
     }
 
     #[test]

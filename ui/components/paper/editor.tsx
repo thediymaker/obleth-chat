@@ -1,9 +1,10 @@
 "use client";
 
-// The Paper tab's editor: CodeMirror 6 with TeX highlighting, loaded only on this tab.
-// Line numbers, search, Ctrl-S / ⌘S saves, the build's problems marked on their lines,
-// and comments' words marked in the text. The text is the person's own: nobody else
-// types into it.
+// The Paper tab's editor: CodeMirror 6 with TeX or Markdown highlighting, loaded only
+// on this tab. Line numbers, search, Ctrl-S / ⌘S saves, Ctrl-Alt-N / ⌘⌥N inserts a
+// run's number, the build's problems marked on their lines, comments' words marked in
+// the text, and lines whose numbers are tied to runs marked quietly. The text is the
+// person's own: nobody else types into it.
 
 import { useEffect, useRef } from "react";
 import { cn } from "@/lib/utils";
@@ -19,6 +20,12 @@ export interface EditorProblem {
   severity: "error" | "warning";
   message: string;
 }
+/** A line whose numbers are tied to runs: `look` when one of them needs looking at. */
+export interface EditorLineMark {
+  line: number;
+  look: boolean;
+  title: string;
+}
 export interface Selection {
   from: number;
   to: number;
@@ -31,6 +38,11 @@ export interface EditorHandle {
   jump(line: number): void;
   /** Selects a range and shows it. */
   select(from: number, to: number): void;
+  /** Where the cursor is. */
+  cursor(): number;
+  /** Replaces the text as typing would (it can be undone, and it is kept as a draft),
+   *  changing only what differs, and puts the cursor at `cursor`. */
+  edit(text: string, cursor?: number): void;
 }
 
 interface Props {
@@ -39,8 +51,13 @@ interface Props {
   value: string;
   readOnly?: boolean;
   label: string;
+  /** How the text is highlighted: LaTeX, or Markdown for Marp slides. */
+  language?: "tex" | "markdown";
   problems: EditorProblem[];
   marks: EditorMark[];
+  lineMarks?: EditorLineMark[];
+  /** The insert-a-run's-number command. */
+  onInsert?: () => void;
   onChange: (text: string) => void;
   onSave: () => void;
   onSelect: (selection: Selection | null) => void;
@@ -52,17 +69,46 @@ interface Props {
 type Modules = Awaited<ReturnType<typeof load>>;
 
 async function load() {
-  const [state, view, commands, search, language, stex, lint, highlight] = await Promise.all([
+  const [state, view, commands, search, language, stex, simple, lint, highlight] = await Promise.all([
     import("@codemirror/state"),
     import("@codemirror/view"),
     import("@codemirror/commands"),
     import("@codemirror/search"),
     import("@codemirror/language"),
     import("@codemirror/legacy-modes/mode/stex"),
+    import("@codemirror/legacy-modes/mode/simple-mode"),
     import("@codemirror/lint"),
     import("@lezer/highlight"),
   ]);
-  return { state, view, commands, search, language, stex, lint, highlight };
+  return { state, view, commands, search, language, stex, simple, lint, highlight };
+}
+
+/** Markdown as Marp reads it, from the modes already here: headings, rules (slide
+ *  breaks), code, HTML comments (directives and run markers), links and emphasis. */
+function markdown(m: Modules) {
+  return m.simple.simpleMode({
+    start: [
+      { regex: /<!--/, token: "comment", push: "comment" },
+      { regex: / {0,3}#{1,6}\s.*/, token: "header", sol: true },
+      { regex: / {0,3}([-*_])( *\1){2,} *$/, token: "meta", sol: true },
+      { regex: / {0,3}(`{3,}|~{3,}).*/, token: "meta", sol: true, push: "code" },
+      { regex: /`[^`]*`/, token: "string" },
+      { regex: /!?\[[^\]]*\]\([^)]*\)/, token: "link" },
+      { regex: /(\*\*|__)(?=\S).*?\S\1/, token: "strong" },
+      { regex: /(\*|_)(?=[^\s*_]).*?[^\s*_]\1/, token: "emphasis" },
+      { regex: /\s*([-*+]|\d+[.)])\s/, token: "keyword", sol: true },
+      { regex: /[^<`!\[*_]+/, token: null },
+      { regex: /./, token: null },
+    ],
+    comment: [
+      { regex: /.*?-->/, token: "comment", pop: true },
+      { regex: /.*/, token: "comment" },
+    ],
+    code: [
+      { regex: / {0,3}(`{3,}|~{3,})\s*$/, token: "meta", sol: true, pop: true },
+      { regex: /.*/, token: "string" },
+    ],
+  });
 }
 
 /** Colours from the app's own tokens, so the editor follows light and dark. */
@@ -75,6 +121,7 @@ function theme(m: Modules) {
     { tag: [t.atom, t.number, t.string], color: "var(--chart-2)" },
     { tag: [t.variableName, t.typeName], color: "var(--chart-3)" },
     { tag: [t.heading, t.strong], fontWeight: "600" },
+    { tag: [t.link, t.meta], color: "var(--chart-1)" },
     { tag: t.emphasis, fontStyle: "italic" },
     { tag: t.invalid, color: "var(--destructive-foreground)" },
   ]);
@@ -101,6 +148,8 @@ function theme(m: Modules) {
     },
     ".cm-paper-comment": { backgroundColor: "color-mix(in srgb, var(--amber) 22%, transparent)", borderBottom: "1px solid var(--amber)", cursor: "pointer" },
     ".cm-paper-comment-active": { backgroundColor: "color-mix(in srgb, var(--amber) 45%, transparent)" },
+    ".cm-paper-number": { boxShadow: "inset 2px 0 0 var(--faint)" },
+    ".cm-paper-number-look": { boxShadow: "inset 2px 0 0 var(--amber)", backgroundColor: "color-mix(in srgb, var(--amber) 7%, transparent)" },
     ".cm-lintRange-error": { backgroundImage: "none", textDecoration: "underline wavy var(--destructive-foreground)" },
     ".cm-lintRange-warning": { backgroundImage: "none", textDecoration: "underline wavy var(--amber)" },
     ".cm-tooltip": { backgroundColor: "var(--popover)", color: "var(--popover-foreground)", border: "1px solid var(--border)", borderRadius: "6px" },
@@ -114,7 +163,13 @@ export function PaperEditor(props: Props) {
   const host = useRef<HTMLDivElement>(null);
   const live = useRef(props);
   live.current = props;
-  const ready = useRef<{ m: Modules; view: InstanceType<Modules["view"]["EditorView"]>; set: (marks: EditorMark[]) => unknown; readOnly: unknown } | null>(null);
+  const ready = useRef<{
+    m: Modules;
+    view: InstanceType<Modules["view"]["EditorView"]>;
+    set: (marks: EditorMark[]) => unknown;
+    setLines: (marks: EditorLineMark[]) => unknown;
+    readOnly: unknown;
+  } | null>(null);
   const keyRef = useRef(props.docKey);
 
   // Made once; text, problems and marks arrive by effects below.
@@ -143,6 +198,25 @@ export function PaperEditor(props: Props) {
         },
         provide: (field) => EditorView.decorations.from(field),
       });
+      // Lines tied to runs, each marked as a whole.
+      const setLines = StateEffect.define<EditorLineMark[]>();
+      const lineField = StateField.define({
+        create: () => Decoration.none,
+        update(set, tr) {
+          let next = set.map(tr.changes);
+          for (const effect of tr.effects) {
+            if (!effect.is(setLines)) continue;
+            const doc = tr.state.doc;
+            const ranges = effect.value
+              .filter((mark) => mark.line >= 1 && mark.line <= doc.lines)
+              .sort((a, b) => a.line - b.line)
+              .map((mark) => Decoration.line({ class: cn("cm-paper-number", mark.look && "cm-paper-number-look"), attributes: { title: mark.title } }).range(doc.line(mark.line).from));
+            next = Decoration.set(ranges, true);
+          }
+          return next;
+        },
+        provide: (field) => EditorView.decorations.from(field),
+      });
       const readOnly = new Compartment();
       const state = EditorState.create({
         doc: live.current.value,
@@ -156,9 +230,10 @@ export function PaperEditor(props: Props) {
           m.search.search({ top: true }),
           m.search.highlightSelectionMatches(),
           m.lint.lintGutter(),
-          m.language.StreamLanguage.define(m.stex.stex),
+          m.language.StreamLanguage.define(live.current.language === "markdown" ? markdown(m) : m.stex.stex),
           EditorView.lineWrapping,
           markField,
+          lineField,
           readOnly.of(EditorState.readOnly.of(!!live.current.readOnly)),
           keymap.of([
             {
@@ -166,6 +241,15 @@ export function PaperEditor(props: Props) {
               preventDefault: true,
               run: () => {
                 live.current.onSave();
+                return true;
+              },
+            },
+            {
+              key: "Mod-Alt-n",
+              preventDefault: true,
+              run: () => {
+                if (!live.current.onInsert) return false;
+                live.current.onInsert();
                 return true;
               },
             },
@@ -205,7 +289,13 @@ export function PaperEditor(props: Props) {
         ],
       });
       const view = new EditorView({ state, parent: host.current });
-      ready.current = { m, view, set: (marks) => view.dispatch({ effects: setMarks.of(marks) }), readOnly };
+      ready.current = {
+        m,
+        view,
+        set: (marks) => view.dispatch({ effects: setMarks.of(marks) }),
+        setLines: (marks) => view.dispatch({ effects: setLines.of(marks) }),
+        readOnly,
+      };
       keyRef.current = live.current.docKey;
       live.current.handle.current = {
         jump(line) {
@@ -217,6 +307,22 @@ export function PaperEditor(props: Props) {
         select(from, to) {
           const length = view.state.doc.length;
           view.dispatch({ selection: { anchor: Math.min(from, length), head: Math.min(to, length) }, effects: EditorView.scrollIntoView(Math.min(from, length), { y: "center" }) });
+        },
+        cursor: () => view.state.selection.main.head,
+        edit(text, cursor) {
+          const old = view.state.doc.toString();
+          let start = 0;
+          while (start < old.length && start < text.length && old[start] === text[start]) start++;
+          let end = 0;
+          while (end < old.length - start && end < text.length - start && old[old.length - 1 - end] === text[text.length - 1 - end]) end++;
+          const at = Math.min(cursor ?? start + (text.length - start - end), text.length);
+          view.dispatch({
+            changes: { from: start, to: old.length - end, insert: text.slice(start, text.length - end) },
+            selection: { anchor: at },
+            effects: EditorView.scrollIntoView(at, { y: "nearest" }),
+            userEvent: "input",
+          });
+          view.focus();
         },
       };
       apply();
@@ -255,10 +361,11 @@ export function PaperEditor(props: Props) {
       });
     view.dispatch(m.lint.setDiagnostics(view.state, diagnostics));
     r.set(live.current.marks);
+    r.setLines(live.current.lineMarks || []);
     view.dispatch({ effects: (r.readOnly as InstanceType<Modules["state"]["Compartment"]>).reconfigure(m.state.EditorState.readOnly.of(!!live.current.readOnly)) });
   }
 
-  useEffect(apply, [props.problems, props.marks, props.readOnly, props.docKey]);
+  useEffect(apply, [props.problems, props.marks, props.lineMarks, props.readOnly, props.docKey]);
 
   return <div ref={host} className={cn("h-full min-h-0 overflow-hidden", props.className)} data-testid="paper-editor" />;
 }

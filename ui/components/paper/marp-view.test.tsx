@@ -1,0 +1,91 @@
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { renderPage } from "@/components/manage/test-utils";
+import { MarpView } from "./marp-view";
+import { DECK_POLICY } from "./slides";
+
+const SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"><rect width="4" height="2"/></svg>';
+
+/** A deck that tries what a frame must not do, beside a figure of its own folder. */
+const DECK = `---
+marp: true
+theme: uncover
+style: |
+  section { background-image: url("https://example.com/tracker.png"); }
+---
+
+# Results <script>alert(1)</script>
+
+<img src="x" onerror="alert(1)">
+
+![w:400](figures/plot.svg)
+
+![](https://example.com/remote.png)
+
+![](../paper/outside.png)
+
+---
+
+## ${"A very long slide title about decode throughput on one node ".repeat(3)}
+`;
+
+beforeAll(() => {
+  // jsdom lays nothing out: the pane is 524 pixels wide here.
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 524 });
+  globalThis.ResizeObserver ??= class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver;
+});
+
+/** The figure route, as the page reads it. */
+const figures = () => vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(SVG, { headers: { "content-type": "image/svg+xml" } }));
+
+afterEach(() => vi.restoreAllMocks());
+
+describe("Marp slides in the browser", () => {
+  it("draws the deck in a frame without scripts that loads nothing, with the folder's figures handed in", async () => {
+    const fetched = figures();
+    renderPage(<MarpView projectId="p1" paperId="pa1" folder="slides" deckFolder="slides" text={DECK} mainSha="abc" title="Decode throughput" />);
+    const frame = (await screen.findByTestId("marp-frame", {}, { timeout: 10_000 })) as HTMLIFrameElement;
+    expect(frame.getAttribute("sandbox")).toBe("");
+    expect(frame.getAttribute("referrerpolicy")).toBe("no-referrer");
+    // Two 16:9 slides at the pane's width, with the space around them.
+    expect(frame.style.height).toBe(`${Math.ceil(12 + 2 * (500 * (720 / 1280) + 12))}px`);
+    await waitFor(() => expect(frame.getAttribute("srcdoc")).toContain(`data:image/svg+xml;base64,${btoa(SVG)}`));
+    const doc = frame.getAttribute("srcdoc")!;
+    expect(doc).toContain(`<meta http-equiv="Content-Security-Policy" content="${DECK_POLICY}">`);
+    const page = new DOMParser().parseFromString(doc, "text/html");
+    expect(page.querySelectorAll("script, iframe, link, object, embed")).toHaveLength(0);
+    expect([...page.querySelectorAll("*")].flatMap((el) => [...el.attributes].map((a) => a.name)).filter((name) => name.startsWith("on"))).toEqual([]);
+    expect([...page.querySelectorAll("img[src]")].map((img) => img.getAttribute("src")!.slice(0, 26))).toEqual(["data:image/svg+xml;base64,"]);
+    // The theme's own images are data already, and stay.
+    expect(doc).toContain("data:image/svg+xml;utf8,");
+    expect(doc).not.toMatch(/example\.com|outside\.png|@import/);
+    // Only the folder's figure was asked for, from the figure route.
+    expect(fetched.mock.calls.map(([url]) => url)).toEqual(["/api/projects/p1/papers/pa1/figures?path=slides%2Ffigures%2Fplot.svg"]);
+
+    expect(screen.getByText("Slide 1 of 2")).toBeInTheDocument();
+    await userEvent.click(screen.getByText(/3 images are left out/));
+    const left = screen.getByText(/3 images are left out/).closest("details")!;
+    expect(within(left).getByText("https://example.com/remote.png").nextSibling).toHaveTextContent("on the web");
+    expect(within(left).getByText("../paper/outside.png").nextSibling).toHaveTextContent("outside the folder");
+    // The deck's own CSS named one too.
+    expect(within(left).getByText("https://example.com/tracker.png").nextSibling).toHaveTextContent("on the web");
+  });
+
+  it("prints from a frame of the app's own origin that still runs no scripts", async () => {
+    figures();
+    renderPage(<MarpView projectId="p1" paperId="pa1" folder="slides" deckFolder="slides" text={DECK} mainSha="abc" title="Decode throughput" />);
+    await screen.findByTestId("marp-frame", {}, { timeout: 10_000 });
+    await userEvent.click(screen.getByRole("button", { name: "Print or save as PDF" }));
+    const print = (await screen.findByTestId("marp-print")) as HTMLIFrameElement;
+    expect(print.getAttribute("sandbox")!.split(" ").sort()).toEqual(["allow-modals", "allow-same-origin"]);
+    const doc = print.getAttribute("srcdoc")!;
+    expect(doc).toContain(`content="${DECK_POLICY}"`);
+    expect(doc).toContain("@page{size:1280px 720px;margin:0}");
+    expect(doc).not.toMatch(/<script/i);
+  });
+});

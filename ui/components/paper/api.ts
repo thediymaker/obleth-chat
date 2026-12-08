@@ -1,13 +1,15 @@
 "use client";
 
-// A project's papers (api/src/paper): the list, one paper's files and state, each
-// file with the person's draft, Save, figures, builds and comments. The Paper tab
-// learns of other people's saves, drafts and builds by polling the light state route.
+// A project's papers and slides (api/src/paper): the list, one paper's files and
+// state, each file with the person's draft, Save, figures, builds, comments, and the
+// numbers tied to research runs. The Paper tab learns of other people's saves, drafts
+// and builds by polling the light state route.
 
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 
 export type TemplateId = "article" | "acm" | "ieee";
+export type DeckFormat = "beamer" | "marp";
 export interface Person {
   id: string;
   name: string;
@@ -15,12 +17,14 @@ export interface Person {
 export interface Paper {
   id: string;
   projectId: string;
-  kind: "paper";
+  kind: "paper" | "slides";
+  /** How slides are written; null for a paper. */
+  format: DeckFormat | null;
   title: string;
   folder: string;
   mainFile: string;
   mainPath: string;
-  template: TemplateId | null;
+  template: TemplateId | DeckFormat | null;
   createdBy: Person | null;
   createdAt: string;
   updatedAt: string;
@@ -29,6 +33,7 @@ export interface PaperList {
   papers: Paper[];
   limit: number;
   templates: { id: TemplateId; name: string }[];
+  decks?: { id: DeckFormat; name: string }[];
 }
 export interface PaperFile {
   path: string;
@@ -112,6 +117,52 @@ export type SaveResult =
   | { state: "saved"; main: string; saved: string[]; message: string }
   | { state: "unchanged"; main?: string }
   | { state: "conflict"; main: string; conflicts: Conflict[] };
+/** A change to one line, in the editor's own units (UTF-16). */
+export interface LineEdit {
+  from: number;
+  to: number;
+  text: string;
+}
+export interface NumberFix {
+  label: string;
+  /** Last first, so each applies to the line as it was. */
+  edits: LineEdit[];
+}
+export type NumberOutcome = "matches" | "differs" | "no-run" | "no-value" | "unfinished";
+/** One marker at the end of a line, checked against its run. */
+export interface NumberItem {
+  path: string;
+  line: number;
+  /** The line as the check read it; a fix applies only while the line is still this. */
+  lineText: string;
+  sentence: string;
+  marker: { text: string; run: number; name: string | null };
+  outcome: NumberOutcome;
+  /** The value's name as the runs print it. */
+  name: string;
+  /** What the run printed under it. */
+  printed: string | null;
+  status: string | null;
+  /** The number of the line that matches, or the nearest one. */
+  number: { written: string; relative: number | null } | null;
+  fix: NumberFix | null;
+  newer: { run: number; printed: string; fix: NumberFix } | null;
+}
+export interface RunValues {
+  number: number;
+  title: string;
+  status: string;
+  values: { name: string; value: string }[];
+}
+export type Numbers =
+  | { available: false }
+  | {
+      available: true;
+      metric: string;
+      counts: { total: number; matches: number; differs: number; noRun: number; noValue: number; unfinished: number; newer: number };
+      items: NumberItem[];
+      runs: RunValues[];
+    };
 export interface Comment {
   id: string;
   parentId: string | null;
@@ -140,6 +191,7 @@ export const papersPath = (projectId: string) => `/api/projects/${enc(projectId)
 export const paperPath = (projectId: string, paperId: string) => `${papersPath(projectId)}/${enc(paperId)}`;
 export const pdfUrl = (projectId: string, paperId: string, build: "mine" | "main", download = false) =>
   `${paperPath(projectId, paperId)}/pdf?build=${build}${download ? "&download=true" : ""}`;
+export const figureUrl = (projectId: string, paperId: string, path: string) => `${paperPath(projectId, paperId)}/figures?path=${enc(path)}`;
 
 export const paperKeys = {
   list: (projectId: string) => ["papers", projectId] as const,
@@ -147,6 +199,8 @@ export const paperKeys = {
   state: (projectId: string, paperId: string) => ["paper-state", projectId, paperId] as const,
   file: (projectId: string, paperId: string, path: string) => ["paper-file", projectId, paperId, path] as const,
   comments: (projectId: string, paperId: string) => ["paper-comments", projectId, paperId] as const,
+  numbers: (projectId: string, paperId: string) => ["paper-numbers", projectId, paperId] as const,
+  figure: (projectId: string, paperId: string, path: string) => ["paper-figure", projectId, paperId, path] as const,
 };
 
 export function usePapers(projectId: string) {
@@ -185,10 +239,21 @@ export function useComments(projectId: string, paperId: string | null) {
   });
 }
 
+/** The paper's numbers checked against its runs, read again when `at` changes (main
+ *  moved, or the person's drafts were kept). */
+export function useNumbers(projectId: string, paperId: string, at: string) {
+  return useQuery({
+    queryKey: [...paperKeys.numbers(projectId, paperId), at],
+    queryFn: () => api.request<Numbers>(`${paperPath(projectId, paperId)}/numbers`),
+    placeholderData: (previous) => previous,
+    refetchInterval: 60_000,
+  });
+}
+
 export const fetchFile = (projectId: string, paperId: string, path: string) =>
   api.request<FileDetail>(`${paperPath(projectId, paperId)}/file?path=${enc(path)}`);
 
-export const startPaper = (projectId: string, body: { title: string; template?: TemplateId; folder?: string; main?: string }) =>
+export const startPaper = (projectId: string, body: { title: string; kind?: "paper" | "slides"; template?: TemplateId | DeckFormat; folder?: string; main?: string }) =>
   api.request<{ paper: Paper }>(papersPath(projectId), { method: "POST", body });
 export const renamePaper = (projectId: string, paperId: string, title: string) =>
   api.request<{ paper: Paper }>(paperPath(projectId, paperId), { method: "PATCH", body: { title } });

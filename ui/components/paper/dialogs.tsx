@@ -1,7 +1,7 @@
 "use client";
 
-// The Paper tab's dialogs: starting a paper, saving, and choosing what to keep when
-// someone else saved changes to the same lines.
+// The Paper tab's dialogs: starting a paper or slides, saving, and choosing what to
+// keep when someone else saved changes to the same lines.
 
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { type Conflict, LIMITS, type Paper, startPaper, type TemplateId } from "./api";
+import { type Conflict, type DeckFormat, LIMITS, type Paper, startPaper, type TemplateId } from "./api";
 
 const TEMPLATES: readonly (readonly [string, string, string])[] = [
   ["article", "Plain article", "A one-column article with an abstract, four sections and a bibliography."],
@@ -18,57 +18,106 @@ const TEMPLATES: readonly (readonly [string, string, string])[] = [
   ["ieee", "IEEE conference paper", "IEEEtran in conference mode, two columns, with IEEE references."],
   ["existing", "Use files already in the project", "Pick a .tex file in the project's code as the paper's main file."],
 ];
+const DECKS: readonly (readonly [string, string, string])[] = [
+  ["beamer", "Beamer (LaTeX)", "16:9 slides built to a PDF in your workspace, as a paper is: a title slide, a slide with a figure and one with a table."],
+  ["marp", "Marp (Markdown)", "16:9 slides written in Markdown and drawn in your browser as you type, with the same three slides. Print them or save them as a PDF from the browser."],
+  ["existing", "Use files already in the project", "Pick a .tex file (Beamer) or a .md file (Marp) in the project's code."],
+];
+const KINDS: readonly (readonly [string, string, string])[] = [
+  ["paper", "Paper", "A LaTeX paper, built to a PDF."],
+  ["slides", "Slides", "A talk's slides, in Beamer or Marp."],
+];
+
+/** What a paper or deck is, for lists: "Paper", "Slides · Beamer", "Slides · Marp". */
+export function kindName(paper: Pick<Paper, "kind" | "format">): string {
+  if (paper.kind !== "slides") return "Paper";
+  return paper.format === "marp" ? "Slides · Marp" : "Slides · Beamer";
+}
 
 export function StartPaperDialog({ open, onOpenChange, projectId, onStarted }: { open: boolean; onOpenChange: (open: boolean) => void; projectId: string; onStarted: (paper: Paper) => void }) {
-  const [kind, setKind] = useState("article");
+  const [what, setWhat] = useState<"paper" | "slides">("paper");
+  const [paperStart, setPaperStart] = useState("article");
+  const [deckStart, setDeckStart] = useState("marp");
   const [main, setMain] = useState("");
+  const slides = what === "slides";
+  const kind = slides ? deckStart : paperStart;
   const files = useQuery({
-    queryKey: ["paper-tex-files", projectId],
+    queryKey: ["paper-source-files", projectId],
     queryFn: () => api.request<{ files: { path: string }[] }>(`/api/projects/${encodeURIComponent(projectId)}/code/files`),
     enabled: open && kind === "existing",
   });
-  const tex = (files.data?.files || []).map((f) => f.path).filter((p) => p.toLowerCase().endsWith(".tex"));
+  const sources = (files.data?.files || []).map((f) => f.path).filter((p) => (slides ? /\.(tex|md)$/i : /\.tex$/i).test(p));
+  const chosenMain = sources.includes(main) ? main : sources[0];
   const { busy, error, onSubmit } = useSubmit(async (data) => {
     const title = String(data.get("paper-title") || "").trim();
     const folder = String(data.get("paper-folder") || "").trim();
     const body =
       kind === "existing"
-        ? { title, main: main || tex[0] }
-        : { title, template: kind as TemplateId, ...(folder ? { folder } : {}) };
+        ? { title, kind: what, main: chosenMain }
+        : { title, kind: what, template: kind as TemplateId | DeckFormat, ...(folder ? { folder } : {}) };
     const made = await startPaper(projectId, body);
     onStarted(made.paper);
     onOpenChange(false);
   });
   return (
-    <FormDialog open={open} onOpenChange={onOpenChange} title="Start a paper" description="Its files go in the project's code, where the project's chats can read and edit them too." wide>
+    <FormDialog open={open} onOpenChange={onOpenChange} title="Start a paper or slides" description="Their files go in the project's code, where the project's chats can read and edit them too." wide>
       <form onSubmit={onSubmit} className="grid gap-4">
-        <TextField id="paper-title" label="Title" defaultValue="Paper" required maxLength={LIMITS.title} />
+        <Field id="paper-what" label="What">
+          <div role="radiogroup" aria-label="What" className="grid grid-cols-2 gap-2">
+            {KINDS.map(([id, title, note]) => (
+              <button
+                key={id}
+                type="button"
+                role="radio"
+                aria-checked={what === id}
+                onClick={() => setWhat(id as "paper" | "slides")}
+                className={cn("grid min-w-0 gap-0.5 rounded-md border p-2.5 text-left hover:bg-accent", what === id && "border-line-strong bg-secondary")}
+              >
+                <strong className="text-md font-medium">{title}</strong>
+                <small className="text-xs text-muted-foreground">{note}</small>
+              </button>
+            ))}
+          </div>
+        </Field>
+        {/* The title box starts again with its kind's name when the kind changes. */}
+        <TextField key={what} id="paper-title" label="Title" defaultValue={slides ? "Slides" : "Paper"} required maxLength={LIMITS.title} />
         <Field id="paper-start" label="Start from">
-          <RadioCards label="Start from" name="paper-start" value={kind} onChange={setKind} options={TEMPLATES} />
+          {slides ? (
+            <RadioCards label="Start from" name="deck-start" value={deckStart} onChange={setDeckStart} options={DECKS} />
+          ) : (
+            <RadioCards label="Start from" name="paper-start" value={paperStart} onChange={setPaperStart} options={TEMPLATES} />
+          )}
         </Field>
         {kind === "existing" ? (
-          <Field id="paper-main" label="Main file" help={tex.length ? "The file that is built. Its folder becomes the paper's folder." : undefined}>
+          <Field id="paper-main" label="Main file" help={sources.length ? (slides ? "The file that is built or drawn. Its folder becomes the slides' folder." : "The file that is built. Its folder becomes the paper's folder.") : undefined}>
             {files.isPending ? (
               <p className="text-md text-muted-foreground">Reading the project's files…</p>
-            ) : tex.length ? (
-              <select id="paper-main" value={main || tex[0]} onChange={(e) => setMain(e.target.value)} className="h-9 w-full min-w-0 truncate rounded-md border border-input bg-transparent px-2 text-md">
-                {tex.map((path) => (
+            ) : sources.length ? (
+              <select id="paper-main" value={chosenMain} onChange={(e) => setMain(e.target.value)} className="h-9 w-full min-w-0 truncate rounded-md border border-input bg-transparent px-2 text-md">
+                {sources.map((path) => (
                   <option key={path} value={path}>
                     {path}
                   </option>
                 ))}
               </select>
             ) : (
-              <p className="text-md text-muted-foreground">There is no .tex file in the project's code yet. Start from a template instead.</p>
+              <p className="text-md text-muted-foreground">{slides ? "There is no .tex or .md file in the project's code yet." : "There is no .tex file in the project's code yet."} Start from a template instead.</p>
             )}
           </Field>
         ) : (
-          <TextField id="paper-folder" label="Folder" placeholder="paper" help="Where its files go in the project. Leave it empty for the first free one of paper, paper-2…" maxLength={200} />
+          <TextField
+            key={`folder-${what}`}
+            id="paper-folder"
+            label="Folder"
+            placeholder={slides ? "slides" : "paper"}
+            help={slides ? "Where their files go in the project. Leave it empty for the first free one of slides, slides-2…" : "Where its files go in the project. Leave it empty for the first free one of paper, paper-2…"}
+            maxLength={200}
+          />
         )}
         <FormError message={error} />
         <FormActions>
-          <Button type="submit" disabled={busy || (kind === "existing" && !tex.length)}>
-            Start the paper
+          <Button type="submit" disabled={busy || (kind === "existing" && !sources.length)}>
+            {slides ? "Start the slides" : "Start the paper"}
           </Button>
         </FormActions>
       </form>

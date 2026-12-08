@@ -617,20 +617,35 @@ async fn begin(s: &AppState, gateway: Gateway, st: &Starting) -> Result<(Uuid, U
     Ok((chat, generation.unwrap_or_default()))
 }
 
-/// A turn that could not start: skipped when the person must sign in again or Chat
-/// is full, failed otherwise.
+/// A turn that could not start: skipped when the person must sign in again, their
+/// own allowance is used up or Chat is full, failed otherwise.
 pub(super) fn not_started(error: &ApiError) -> Ending {
-    if error.code() == Some(code::SIGN_IN_AGAIN) {
-        return Ending {
-            counts: false,
-            ..Ending::new(Outcome::Skipped, "You need to sign in")
-        };
+    let skipped = |summary: String| Ending {
+        counts: false,
+        ..Ending::new(Outcome::Skipped, summary)
+    };
+    match error.code() {
+        Some(code::SIGN_IN_AGAIN) => return skipped("You need to sign in".into()),
+        Some(code::AT_ONCE) => {
+            return skipped(
+                "You had as many responses going as your account allows; it runs at the next time"
+                    .into(),
+            )
+        }
+        Some(code::DAILY_ALLOWANCE) => {
+            // The message's first sentence says which allowance.
+            let why = error
+                .1
+                .split(". ")
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('.');
+            return skipped(format!("{why}; it runs at the next time"));
+        }
+        _ => {}
     }
     if error.0 == StatusCode::TOO_MANY_REQUESTS {
-        return Ending {
-            counts: false,
-            ..Ending::new(Outcome::Skipped, "Chat was busy; it runs at the next time")
-        };
+        return skipped("Chat was busy; it runs at the next time".into());
     }
     Ending::new(Outcome::Failed, error.1.clone())
 }

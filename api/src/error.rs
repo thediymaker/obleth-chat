@@ -22,6 +22,10 @@ pub mod code {
     pub const SIGN_IN_AGAIN: &str = "sign_in_again";
     /// The action needs a sign-in from the last few minutes (403).
     pub const STALE_SIGN_IN: &str = "stale_sign_in";
+    /// The person has as many replies going as their account allows at once (429).
+    pub const AT_ONCE: &str = "at_once";
+    /// The person's own daily requests or tokens are used up (429).
+    pub const DAILY_ALLOWANCE: &str = "daily_allowance";
 }
 
 impl ApiError {

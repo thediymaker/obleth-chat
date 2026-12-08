@@ -1086,3 +1086,70 @@ async fn deleting_a_routine_deletes_its_quiet_runs_unopened_chats(pool: PgPool) 
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_run_the_persons_own_daily_allowance_refuses_is_skipped_and_says_so(pool: PgPool) {
+    let f = fixture(pool).await;
+    let admin = login(&f.app).await;
+    turn_on(&f, &admin).await;
+    let id = make(&f, &admin, routine("Queue check", "Check my queue", false)).await;
+    sqlx::query(
+        "INSERT INTO user_limit_overrides (user_id, limits)
+         SELECT id, $1 FROM users WHERE username = 'test-admin'",
+    )
+    .bind(json!({"dailyRequests": 1}))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    one_run(&f, &admin, &id, false).await;
+    let run = run_now(&f, &admin, &id).await;
+    let (status, summary, chat) = ended(&f.pool, run).await;
+    assert_eq!(
+        (status.as_str(), summary.as_str(), chat),
+        (
+            "skipped",
+            "Your daily Chat request limit has been reached; it runs at the next time",
+            None
+        )
+    );
+    let failures: i32 = sqlx::query_scalar("SELECT failures FROM routines WHERE id = $1")
+        .bind(Uuid::parse_str(&id).unwrap())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(failures, 0, "a skip is not a failure");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn renew_never_brings_the_end_date_closer(pool: PgPool) {
+    let f = fixture(pool).await;
+    let admin = login(&f.app).await;
+    turn_on(&f, &admin).await;
+    let today: chrono::NaiveDate =
+        sqlx::query_scalar("SELECT (NOW() AT TIME ZONE 'Europe/Berlin')::date")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    let mut far = routine("Far", "Check my queue", false);
+    far["endsOn"] = json!(today + chrono::Duration::days(60));
+    let far = make(&f, &admin, far).await;
+    let mut near = routine("Near", "Check my queue", false);
+    near["endsOn"] = json!(today + chrono::Duration::days(2));
+    let near = make(&f, &admin, near).await;
+    for (id, ends) in [(far, 60), (near, 30)] {
+        let (status, body) = call(
+            &f.app,
+            "POST",
+            &format!("/api/routines/{id}/renew"),
+            json!({}),
+            &admin,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["routine"]["endsOn"],
+            json!(today + chrono::Duration::days(ends)),
+            "{body}"
+        );
+    }
+}

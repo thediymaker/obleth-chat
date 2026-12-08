@@ -675,7 +675,8 @@ pub async fn set_paused(
     Ok(())
 }
 
-/// Moves the end date to the default days from today; an ended routine runs again.
+/// Moves the end date to the default days from today, never closer than it is; an
+/// ended routine runs again.
 pub async fn renew(
     pool: &PgPool,
     owner: Uuid,
@@ -692,7 +693,7 @@ pub async fn renew(
     .await?;
     let next = schedule::next_run(pool, &routine.schedule, &routine.zone, id, Utc::now()).await?;
     sqlx::query(
-        "UPDATE routines SET ends_at = $3,
+        "UPDATE routines SET ends_at = GREATEST(ends_at, $3),
            next_run_at = CASE WHEN status = 'ended' THEN $4 ELSE next_run_at END,
            status = CASE WHEN status = 'ended' THEN 'on' ELSE status END,
            failures = CASE WHEN status = 'ended' THEN 0 ELSE failures END,

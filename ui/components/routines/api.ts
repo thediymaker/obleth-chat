@@ -8,7 +8,7 @@
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { api } from "@/lib/api";
-import { useFeature } from "@/lib/queries";
+import { useFeature, type Model } from "@/lib/queries";
 
 export type ScheduleKind = "daily" | "weekdays" | "weekly" | "hours";
 export interface Schedule {
@@ -169,6 +169,15 @@ export const browserZone = () => {
 
 export const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
 export const HOURS = [1, 2, 3, 4, 6, 8, 12] as const;
+
+/** Whether a model of /api/models calls tools: only one the catalog says cannot is
+ *  taken not to, as the server does when it gives a run its tools. */
+export function callsTools(models: Model[] | undefined, id: string): boolean {
+  const model = models?.find((m) => m.id === id);
+  return (model?.metadata as { supportsFunctionCalling?: boolean | null } | undefined)?.supportsFunctionCalling !== false;
+}
+export const NO_TOOLS_QUIET = "This model cannot call tools, so its runs cannot say there is nothing to report: every run shows in your chats.";
+export const NO_TOOLS_NOTES = "This routine's model cannot call tools, so its runs read these notes but cannot change them.";
 
 /** "08:00" as "8:00". */
 export const clock = (time: string) => time.replace(/^0(\d)/, "$1");

@@ -45,3 +45,9 @@ test("without a gateway it cannot be turned on", () => {
   expect((screen.getByLabelText("Turn on routines") as HTMLButtonElement).disabled).toBe(true);
   expect(screen.getByText(/connect one first/)).toBeTruthy();
 });
+
+test("a shortest gap of 24 hours reads as routines every few hours not offered", () => {
+  render(<RoutinesCard routines={{ ...installed, minHours: 24 }} onSaved={vi.fn()} />);
+  expect(screen.getByLabelText("Shortest gap").textContent).toBe("Not offered");
+  expect(screen.getByText(/Not offered leaves people daily and weekly routines only/)).toBeTruthy();
+});

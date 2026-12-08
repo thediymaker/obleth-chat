@@ -130,6 +130,35 @@ fn a_schedule_names_its_times_and_days() {
 }
 
 #[test]
+fn a_shortest_gap_no_hourly_choice_meets_offers_no_routines_every_few_hours() {
+    assert!(super::schedule::hours_offered(12));
+    assert!(!super::schedule::hours_offered(13));
+    assert!(!super::schedule::hours_offered(24));
+    for every in [Some(12), Some(24), None] {
+        let hours = Schedule {
+            kind: Kind::Hours,
+            every,
+            ..daily(8, 0)
+        };
+        assert_eq!(
+            hours.check(24),
+            Err(
+                "Routines every few hours are not offered on this server. Choose another schedule."
+                    .into()
+            ),
+            "{every:?}"
+        );
+    }
+    assert!(Schedule {
+        kind: Kind::Hours,
+        every: Some(12),
+        ..daily(8, 0)
+    }
+    .check(12)
+    .is_ok());
+}
+
+#[test]
 fn each_routine_starts_a_fixed_few_minutes_after_its_slot() {
     let mut seen = std::collections::HashSet::new();
     for _ in 0..200 {
@@ -403,14 +432,24 @@ async fn a_routine_past_its_end_date_ends_and_does_not_run() {
     assert!(r.next_run_at.is_some_and(|at| at > Utc::now()));
     let days = (r.ends_at - Utc::now()).num_hours() as f64 / 24.0;
     assert!((29.0..=31.1).contains(&days), "{days}");
-    // At most the longest an administrator allows.
+    // Renewing never brings the end closer, also when the longest allowed is shorter.
     let short = Settings {
         max_days: 7,
         ..settings_default()
     };
+    let before = r.ends_at;
+    renew(pool, ana, id, &short).await.unwrap();
+    assert_eq!(one(pool, ana, id).await.unwrap().ends_at, before);
+    // At most the longest an administrator allows.
+    sqlx::query("UPDATE routines SET ends_at = NOW() + INTERVAL '1 day' WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
     renew(pool, ana, id, &short).await.unwrap();
     let r = one(pool, ana, id).await.unwrap();
-    assert!((r.ends_at - Utc::now()).num_days() <= 8);
+    let days = (r.ends_at - Utc::now()).num_days();
+    assert!((6..=8).contains(&days), "{days}");
     db.close().await;
 }
 
@@ -620,6 +659,38 @@ fn quiet_or_reported_comes_from_the_tool_call_not_the_text() {
         "Done. All 3 jobs ran."
     );
     assert_eq!(run::first_line(""), "Finished");
+}
+
+#[test]
+fn a_launch_refused_for_the_persons_own_allowance_says_so_and_load_says_busy() {
+    use crate::error::code;
+    let skipped = |error: ApiError| {
+        let e = run::not_started(&error);
+        assert_eq!((e.outcome, e.counts), (Outcome::Skipped, false), "{e:?}");
+        e.summary
+    };
+    assert_eq!(
+        skipped(ApiError::too_many(
+            "Chat is at capacity. Try again shortly."
+        )),
+        "Chat was busy; it runs at the next time"
+    );
+    assert_eq!(
+        skipped(
+            ApiError::too_many(
+                "Your daily token allowance cannot reserve this output budget. Lower Maximum output tokens or wait until 00:00 UTC."
+            )
+            .with_code(code::DAILY_ALLOWANCE)
+        ),
+        "Your daily token allowance cannot reserve this output budget; it runs at the next time"
+    );
+    assert_eq!(
+        skipped(
+            ApiError::too_many("Your account allows 12 responses at once. Stop or wait for a response before starting another.")
+                .with_code(code::AT_ONCE)
+        ),
+        "You had as many responses going as your account allows; it runs at the next time"
+    );
 }
 
 #[tokio::test]

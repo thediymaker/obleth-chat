@@ -5,7 +5,7 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { polyfillLayout } from "@/components/chat/test-queries";
-import { mockApi, renderPage } from "@/components/manage/test-utils";
+import { choose, mockApi, renderPage } from "@/components/manage/test-utils";
 import { ApiError } from "@/lib/api";
 import { dayFromToday, nextWords, renewable, scheduleWords, stateWords, type Routine, type RoutineDetail, type RoutineLimits } from "./api";
 import { RoutineDialog, routineBody } from "./routine-dialog";
@@ -240,5 +240,49 @@ describe("the dialog", () => {
     expect(screen.getByText(/Weekdays at about 8:00, in /)).toBeInTheDocument();
     expect(screen.getByLabelText("Time limit")).toHaveValue(10);
     expect(screen.getByLabelText("Ends on")).toHaveValue(dayFromToday(30));
+  });
+
+  const models = (path: string) =>
+    path === "/api/models"
+      ? { models: [{ id: "m1", name: "Model One", metadata: { supportsFunctionCalling: false } }, { id: "m2", name: "Model Two", metadata: { supportsFunctionCalling: null } }] }
+      : path === "/api/preferences"
+        ? { preferences: { defaultModel: "m2" } }
+        : { projects: [], connections: [], collections: [] };
+
+  test("with no gap the server allows, every few hours is not offered, and an hourly routine says why it cannot be saved", async () => {
+    mockApi(models, { routines: true });
+    const none = { ...limits, minHours: 24 };
+    const { unmount } = renderPage(<RoutineDialog open onOpenChange={vi.fn()} limits={none} />);
+    await waitFor(() => expect(screen.getByLabelText("Model").textContent).toContain("Model Two"));
+    await userEvent.click(screen.getByLabelText("When"));
+    expect(await screen.findByRole("option", { name: "Once a week" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "Every few hours" })).toBeNull();
+    unmount();
+    renderPage(<RoutineDialog open onOpenChange={vi.fn()} limits={none} routine={routine({ schedule: { kind: "hours", time: "06:00", weekday: null, everyHours: 6 } })} />);
+    expect(await screen.findByText(/Routines every few hours are not offered on this server, so this one cannot be saved as it is/)).toBeInTheDocument();
+    expect(screen.queryByLabelText("Every")).toBeNull();
+  });
+
+  test("a model that cannot call tools says what the quiet setting and the notes cannot do", async () => {
+    mockApi(models, { routines: true });
+    renderPage(<RoutineDialog open onOpenChange={vi.fn()} limits={limits} />);
+    await waitFor(() => expect(screen.getByLabelText("Model").textContent).toContain("Model Two"));
+    expect(screen.queryByText(/This model cannot call tools/)).toBeNull();
+    await choose(screen.getByLabelText("Model"), "Model One");
+    expect(await screen.findByText(/This model cannot call tools, so its runs cannot say there is nothing to report/)).toBeInTheDocument();
+  });
+});
+
+describe("notes with a model that cannot call tools", () => {
+  test("say the runs read them but cannot change them", async () => {
+    mockApi(
+      (path) =>
+        path === "/api/models"
+          ? { models: [{ id: "m1", name: "Model One", metadata: { supportsFunctionCalling: false } }] }
+          : { routine: routine(), grants: [], runs: [], more: false, limits },
+      { routines: true },
+    );
+    renderPage(<RoutinePage id="r1" />);
+    expect(await screen.findByText("This routine's model cannot call tools, so its runs read these notes but cannot change them.")).toBeInTheDocument();
   });
 });

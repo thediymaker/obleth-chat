@@ -15,6 +15,12 @@ pub const SPREAD_SECS: i64 = 5 * 60;
 /// at the same times every day.
 pub const HOURS: [u32; 7] = [1, 2, 3, 4, 6, 8, 12];
 
+/// Whether any gap of `HOURS` meets the administrator's shortest gap: when none does
+/// (a shortest gap of 24 hours), routines every few hours are not offered.
+pub fn hours_offered(min_hours: u32) -> bool {
+    HOURS.iter().any(|h| *h >= min_hours)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Daily,
@@ -64,6 +70,10 @@ impl Schedule {
         match (self.kind, self.weekday, self.every) {
             (Kind::Weekly, Some(day), None) if (1..=7).contains(&day) => Ok(()),
             (Kind::Weekly, ..) => Err("Choose the day of the week".into()),
+            (Kind::Hours, ..) if !hours_offered(min_hours) => Err(
+                "Routines every few hours are not offered on this server. Choose another schedule."
+                    .into(),
+            ),
             (Kind::Hours, None, Some(every)) if HOURS.contains(&every) => {
                 if every < min_hours {
                     Err(format!("Routines here run at most every {min_hours} hours"))

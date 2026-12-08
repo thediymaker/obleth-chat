@@ -10,12 +10,12 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { KINDS, type Connection } from "@/components/connections/connections";
 import { useCollections } from "@/components/knowledge/api";
-import { CheckField, Columns, Field, FormActions, FormDialog, FormError, SelectField, TextAreaField, TextField, useSubmit } from "@/components/manage/kit";
+import { CheckField, Columns, Field, FormActions, FormDialog, FormError, Note, SelectField, TextAreaField, TextField, useSubmit } from "@/components/manage/kit";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import { useCapabilities, useModels, usePreferences, useProjects } from "@/lib/queries";
-import { browserZone, dayFromToday, HOURS, refreshRoutines, routinePath, scheduleWords, WEEKDAYS, type Routine, type RoutineBody, type RoutineDetail, type RoutineLimits, type Schedule, type ScheduleKind } from "./api";
+import { browserZone, callsTools, dayFromToday, HOURS, NO_TOOLS_QUIET, refreshRoutines, routinePath, scheduleWords, WEEKDAYS, type Routine, type RoutineBody, type RoutineDetail, type RoutineLimits, type Schedule, type ScheduleKind } from "./api";
 
 const KIND_OPTIONS: [ScheduleKind, string][] = [
   ["daily", "Every day"],
@@ -73,15 +73,23 @@ export function ScheduleFields({ schedule, limits }: { schedule?: Schedule; limi
   // A routine keeps the zone it was made in until it is saved from another one.
   const zone = browserZone();
   const hours = HOURS.filter((h) => h >= limits.minHours);
+  // With no gap the server allows, every few hours is offered only to a routine that
+  // already runs so, to say why it cannot be saved as it is.
+  const kinds = hours.length > 0 || schedule?.kind === "hours" ? KIND_OPTIONS : KIND_OPTIONS.filter(([k]) => k !== "hours");
   const preview = scheduleWords({ kind, time, weekday: Number(weekday), everyHours: Number(every) });
   return (
     <Columns>
-      <SelectField id="routine-kind" label="When" options={KIND_OPTIONS} value={kind} onChange={(e) => setKind(e.target.value as ScheduleKind)} />
+      <SelectField id="routine-kind" label="When" options={kinds} value={kind} onChange={(e) => setKind(e.target.value as ScheduleKind)} />
       <Field id="routine-time" label={kind === "hours" ? "Starting at" : "At"} help={`${preview}, in ${zone}.`}>
         <Input id="routine-time" name="routine-time" type="time" required value={time} onChange={(e) => setTime(e.target.value)} />
       </Field>
       {kind === "weekly" && <SelectField id="routine-weekday" label="Day" options={WEEKDAYS.map((d, i) => [String(i + 1), d] as const)} value={weekday} onChange={(e) => setWeekday(e.target.value)} />}
-      {kind === "hours" && (
+      {kind === "hours" && hours.length === 0 && (
+        <Note role="status" className="sm:col-span-2">
+          Routines every few hours are not offered on this server, so this one cannot be saved as it is. Choose another schedule to save it.
+        </Note>
+      )}
+      {kind === "hours" && hours.length > 0 && (
         <SelectField
           id="routine-every"
           label="Every"
@@ -94,13 +102,20 @@ export function ScheduleFields({ schedule, limits }: { schedule?: Schedule; limi
   );
 }
 
-/** The model each run uses: the routine's, else the person's default. */
-export function ModelField({ value }: { value?: string }) {
+/** The models the person may pick, and the one the form starts on: the routine's,
+ *  else the person's default. */
+function useModelChoice(value?: string) {
   const models = (useModels().data ?? []).filter((m) => m.id);
   const preferences = (usePreferences().data as { preferences?: { defaultModel?: string } } | undefined)?.preferences;
   const model = value ?? (models.some((m) => m.id === preferences?.defaultModel) ? preferences!.defaultModel! : (models[0]?.id ?? "auto"));
+  return { models, model };
+}
+
+/** The model each run uses: the routine's, else the person's default. */
+export function ModelField({ value, onChange }: { value?: string; onChange?: (model: string) => void }) {
+  const { models, model } = useModelChoice(value);
   // Picked again once the models and the person's default have loaded.
-  return <SelectField key={model} id="routine-model" label="Model" options={models.map((m) => [m.id, m.name || m.id] as const)} defaultValue={model} />;
+  return <SelectField key={model} id="routine-model" label="Model" options={models.map((m) => [m.id, m.name || m.id] as const)} defaultValue={model} onChange={(e) => onChange?.(e.target.value)} />;
 }
 
 /** Which connections are off and which collections are on, as the form keeps them. */
@@ -171,6 +186,9 @@ export function RoutineDialog({ open, onOpenChange, routine, limits, onSaved }: 
   const projects = useProjects().data?.projects ?? [];
   const uses = useUses(routine);
   const zone = browserZone();
+  const choice = useModelChoice(routine?.model);
+  const [picked, setPicked] = useState<string | null>(null);
+  const tools = callsTools(choice.models, picked ?? choice.model);
   const { busy, error, onSubmit } = useSubmit(async (form) => {
     const body = routineBody(form, uses.off, uses.picked, zone);
     const saved = routine
@@ -197,9 +215,19 @@ export function RoutineDialog({ open, onOpenChange, routine, limits, onSaved }: 
           help="Written as you would write a message. Nobody is there to answer questions while it runs."
         />
         <ScheduleFields schedule={routine?.schedule} limits={limits} />
-        <CheckField id="routine-quiet" label="Only tell me when there is something to report" defaultChecked={routine?.quiet ?? false} description="A run with nothing new is kept in the routine's history, but it does not show in your chats or in the count." />
+        <CheckField
+          id="routine-quiet"
+          label="Only tell me when there is something to report"
+          defaultChecked={routine?.quiet ?? false}
+          description={
+            <>
+              A run with nothing new is kept in the routine's history, but it does not show in your chats or in the count.
+              {!tools && <span className="mt-1 block text-amber">{NO_TOOLS_QUIET}</span>}
+            </>
+          }
+        />
         <Columns>
-          <ModelField value={routine?.model} />
+          <ModelField value={routine?.model} onChange={setPicked} />
           <SelectField id="routine-project" label="Project" options={[["", "No project"] as const, ...projects.map((p) => [p.id, p.name] as const)]} defaultValue={routine?.projectId ?? ""} help="Each run's chat goes in it, with what a project chat gets." />
         </Columns>
         <UsesFields open={open} routine={routine} uses={uses} />

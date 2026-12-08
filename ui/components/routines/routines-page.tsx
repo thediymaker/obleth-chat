@@ -18,11 +18,14 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import { ago, count, when } from "@/lib/format";
+import { useModels } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import {
+  callsTools,
   dayWords,
   daysUntil,
   nextWords,
+  NO_TOOLS_NOTES,
   refreshRoutines,
   renewable,
   routineHref,
@@ -358,6 +361,7 @@ function RunRow({ run, routine }: { run: RoutineRun; routine: Routine }) {
 
 function NotesSection({ r }: { r: Routine }) {
   const client = useQueryClient();
+  const tools = callsTools(useModels().data, r.model);
   const [text, setText] = useState(r.notes);
   const [busy, setBusy] = useState(false);
   const changed = text.trim() !== r.notes;
@@ -375,6 +379,7 @@ function NotesSection({ r }: { r: Routine }) {
   return (
     <Section title="Notes" description="What one run leaves for the next, such as the papers it already told you about. Runs read and replace them; you can too.">
       <Textarea aria-label="Notes" value={text} maxLength={8000} rows={6} onChange={(e) => setText(e.target.value)} placeholder="Nothing yet. The first run starts them." className="font-mono text-sm" />
+      {!tools && <Note className="text-amber">{NO_TOOLS_NOTES}</Note>}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-xs text-muted-foreground">
           {text.length.toLocaleString()} of 8,000 characters{r.notesAt && ` · changed ${ago(r.notesAt)}`}

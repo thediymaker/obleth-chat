@@ -307,13 +307,14 @@ async fn reserve_kind_in(
     // turn is open.
     let counted = leased.is_none_or(|(purpose, _)| purpose == "follow_up");
     if counted && active >= limits.concurrent_requests {
-        return Err(ApiError::too_many(format!("Your account allows {} responses at once. Stop or wait for a response before starting another.",limits.concurrent_requests)));
+        return Err(ApiError::too_many(format!("Your account allows {} responses at once. Stop or wait for a response before starting another.",limits.concurrent_requests)).with_code(crate::error::code::AT_ONCE));
     }
     let (requests,tokens,reserved):(i64,i64,i64)=sqlx::query_as(&format!("SELECT COUNT(*),COALESCE(SUM(COALESCE(total_tokens,charged_tokens)),0)::bigint,COALESCE(SUM(CASE WHEN status='reserved' AND {LIVE} THEN reserved_output_tokens ELSE 0 END),0)::bigint FROM generation_usage g WHERE user_id=$1 AND created_at >= (date_trunc('day',NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')")).bind(owner).fetch_one(&mut **tx).await?;
     if limits.daily_requests.is_some_and(|limit| requests >= limit) {
         return Err(ApiError::too_many(
             "Your daily Chat request limit has been reached. It resets at 00:00 UTC.",
-        ));
+        )
+        .with_code(crate::error::code::DAILY_ALLOWANCE));
     }
     if limits.daily_tokens.is_some_and(|limit| {
         tokens
@@ -321,7 +322,7 @@ async fn reserve_kind_in(
             .saturating_add(i64::from(max_tokens))
             > limit
     }) {
-        return Err(ApiError::too_many("Your daily token allowance cannot reserve this output budget. Lower Maximum output tokens or wait until 00:00 UTC."));
+        return Err(ApiError::too_many("Your daily token allowance cannot reserve this output budget. Lower Maximum output tokens or wait until 00:00 UTC.").with_code(crate::error::code::DAILY_ALLOWANCE));
     }
     sqlx::query("INSERT INTO generation_usage(generation_id,user_id,reserved_output_tokens,context_bytes,purpose,reservation_expires,model)VALUES($1,$2,$3,$4,$5,CASE WHEN $6 THEN NOW()+make_interval(secs=>$7) ELSE NULL END,$8)").bind(generation).bind(owner).bind(i64::from(max_tokens)).bind(context_bytes).bind(leased.map_or("chat", |(purpose, _)| purpose)).bind(leased.is_some()).bind(leased.map_or(0, |(_, secs)| secs) as f64).bind(model).execute(&mut **tx).await?;
     Ok(())

@@ -23,6 +23,7 @@ Each release's section is also its GitHub Release notes.
 **Fixes**
 
 - **A long argument no longer widens a reply on a phone.** An approval card with a long unbroken line, such as a path in a job script or a transfer, made the steps panel wider than the screen, so the reply could be dragged sideways and its right edge was cut off. The panel now keeps to the reply's width and the argument scrolls inside it.
+- **A long account name no longer runs past the sidebar's edge.** The name at the bottom of the sidebar is cut with an ellipsis at the sidebar's width; before, a name longer than the sidebar pushed the button, and its menu arrow, over the page.
 
 **Upgrade notes**
 

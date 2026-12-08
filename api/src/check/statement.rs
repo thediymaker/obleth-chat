@@ -575,6 +575,7 @@ mod tests {
             parent: None,
             status: status.into(),
             values: values.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            experiment: None,
         };
         Runs {
             research: Uuid::from_u128(9),

@@ -187,18 +187,27 @@ const COMPARISONS: [&str; 18] = [
     "matched",
 ];
 
-/// A number as written: its value, the size of its last digit, and a trailing %.
+/// A number as written: its value, the size of its last digit, and a trailing % (or
+/// LaTeX's `\%`).
 #[derive(Clone, Debug, PartialEq)]
-struct Number {
-    value: f64,
-    unit: f64,
-    percent: bool,
-    written: String,
+pub struct Number {
+    pub value: f64,
+    pub unit: f64,
+    pub percent: bool,
+    pub written: String,
 }
 
 impl Number {
+    /// The number as written without its percent sign.
+    pub fn digits(&self) -> &str {
+        self.written
+            .strip_suffix("\\%")
+            .or_else(|| self.written.strip_suffix('%'))
+            .unwrap_or(&self.written)
+    }
+
     /// Whether `actual` rounds to this number at the digits written.
-    fn matches(&self, actual: f64) -> bool {
+    pub fn matches(&self, actual: f64) -> bool {
         let close = |written: f64, actual: f64| {
             (written - actual).abs() <= self.unit / 2.0 + 1e-9 * actual.abs().max(1.0)
         };
@@ -238,10 +247,53 @@ pub struct Facts {
     pub parent: Option<String>,
     pub status: String,
     pub values: BTreeMap<String, f64>,
+    /// The experiment (node of the tree) the run ran.
+    pub experiment: Option<uuid::Uuid>,
 }
 
-/// Reads a number starting at `i`: digits with optional thousands commas, a decimal part,
-/// an exponent and a %. None when `i` starts no number or is inside a word ("fp8", "v2").
+/// Units that may follow a number without a space ("12ms", "1.5x"), read as the
+/// number with its unit after it rather than as a word.
+const GLUED_UNITS: [&str; 22] = [
+    "ms", "s", "us", "µs", "ns", "min", "h", "x", "kb", "mb", "gb", "tb", "kib", "mib", "gib",
+    "tib", "gbps", "mbps", "tok/s", "tokens/s", "it/s", "w",
+];
+
+/// A thousands separator at `j` followed by a group of three digits: a comma, or
+/// LaTeX's `{,}` or thin space `\,`. Returns its length.
+fn separator_at(chars: &[char], j: usize) -> Option<usize> {
+    let len = match chars.get(j..j + 3) {
+        Some(['{', ',', '}']) => 3,
+        _ => match chars.get(j..j + 2) {
+            Some(['\\', ',']) => 2,
+            _ if chars.get(j) == Some(&',') => 1,
+            _ => return None,
+        },
+    };
+    let group = chars.get(j + len..j + len + 3)?;
+    (group.iter().all(char::is_ascii_digit)
+        && !chars.get(j + len + 3).is_some_and(char::is_ascii_digit))
+    .then_some(len)
+}
+
+/// The length of a unit from GLUED_UNITS starting at `j` and ending the word.
+fn glued_unit(chars: &[char], j: usize) -> Option<usize> {
+    let mut k = j;
+    while chars.get(k).is_some_and(|c| c.is_alphabetic() || *c == '/') {
+        k += 1;
+    }
+    if chars
+        .get(k)
+        .is_some_and(|c| c.is_alphanumeric() || *c == '_')
+    {
+        return None;
+    }
+    let word: String = chars[j..k].iter().collect::<String>().to_lowercase();
+    GLUED_UNITS.contains(&word.as_str()).then_some(k - j)
+}
+
+/// Reads a number starting at `i`: digits with optional thousands separators, a decimal
+/// part, an exponent, a % and a unit right after it ("12ms"). None when `i` starts no
+/// number or is inside a word ("fp8", "v2").
 fn number_at(chars: &[char], i: usize) -> Option<(Number, usize)> {
     let before = i.checked_sub(1).map(|j| chars[j]);
     if before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.') {
@@ -260,14 +312,8 @@ fn number_at(chars: &[char], i: usize) -> Option<(Number, usize)> {
         if c.is_ascii_digit() {
             digits.push(*c);
             j += 1;
-        } else if *c == ','
-            && j > start
-            && chars
-                .get(j + 1..j + 4)
-                .is_some_and(|d| d.iter().all(char::is_ascii_digit))
-            && !chars.get(j + 4).is_some_and(char::is_ascii_digit)
-        {
-            j += 1;
+        } else if let Some(len) = separator_at(chars, j).filter(|_| j > start) {
+            j += len;
         } else {
             break;
         }
@@ -313,13 +359,20 @@ fn number_at(chars: &[char], i: usize) -> Option<(Number, usize)> {
             j = k;
         }
     }
-    if chars.get(j).is_some_and(|c| c.is_alphabetic() || *c == '_') {
+    if chars.get(j).is_some_and(|c| c.is_alphabetic() || *c == '_')
+        && glued_unit(chars, j).is_none()
+    {
         return None;
     }
-    let percent = chars.get(j) == Some(&'%');
-    if percent {
+    let percent = if chars.get(j) == Some(&'%') {
         j += 1;
-    }
+        true
+    } else if chars.get(j..j + 2) == Some(&['\\', '%']) {
+        j += 2;
+        true
+    } else {
+        false
+    };
     let mut value = digits.parse::<f64>().ok()? * 10f64.powi(exponent);
     if negative {
         value = -value;
@@ -336,14 +389,15 @@ fn number_at(chars: &[char], i: usize) -> Option<(Number, usize)> {
     ))
 }
 
-fn tokens(text: &str) -> Vec<Token> {
+/// The tokens of a text, each with where it starts and ends, counted in characters.
+fn scan(text: &str) -> Vec<(Token, usize, usize)> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = vec![];
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         if let Some((number, end)) = number_at(&chars, i) {
-            out.push(Token::Num(number));
+            out.push((Token::Num(number), i, end));
             i = end;
         } else if c.is_alphabetic() || c == '_' {
             let start = i;
@@ -354,15 +408,58 @@ fn tokens(text: &str) -> Vec<Token> {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
-            out.push(Token::Word(
-                word.trim_end_matches(['.', '/']).to_lowercase(),
+            out.push((
+                Token::Word(word.trim_end_matches(['.', '/']).to_lowercase()),
+                start,
+                i,
             ));
         } else {
             if !c.is_whitespace() {
-                out.push(Token::Mark(c));
+                out.push((Token::Mark(c), i, i + 1));
             }
             i += 1;
         }
+    }
+    out
+}
+
+fn tokens(text: &str) -> Vec<Token> {
+    scan(text).into_iter().map(|(t, _, _)| t).collect()
+}
+
+/// A number in a text, read as a statement's numbers are, with where its digits start
+/// and end in characters (a percent sign after them is not included).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub number: Number,
+    pub start: usize,
+    pub end: usize,
+    /// The word before it, in lower case ("run" in "run 3").
+    pub word_before: Option<String>,
+}
+
+/// Every number in `text`, in order. A number inside a word ("fp8") is not one.
+pub fn numbers(text: &str) -> Vec<Found> {
+    let scanned = scan(text);
+    let mut out = vec![];
+    for (k, (token, start, _)) in scanned.iter().enumerate() {
+        let Token::Num(number) = token else { continue };
+        let before = k
+            .checked_sub(1)
+            .and_then(|b| match &scanned[b].0 {
+                Token::Mark('#') => b.checked_sub(1).map(|b| &scanned[b].0),
+                t => Some(t),
+            })
+            .and_then(|t| match t {
+                Token::Word(w) => Some(w.clone()),
+                _ => None,
+            });
+        out.push(Found {
+            start: *start,
+            end: start + number.digits().chars().count(),
+            number: number.clone(),
+            word_before: before,
+        });
     }
     out
 }
@@ -508,7 +605,7 @@ fn read(text: &str, keys: &[String]) -> Option<Claim> {
     })
 }
 
-fn shorten(text: &str) -> String {
+pub(crate) fn shorten(text: &str) -> String {
     let text = text.trim().trim_start_matches(['-', '*', '•', ' ']).trim();
     if text.chars().count() <= MAX_TEXT {
         return text.to_owned();
@@ -518,7 +615,7 @@ fn shorten(text: &str) -> String {
 }
 
 /// Splits a line into sentences at ., ! or ? followed by a capital letter.
-fn sentences(line: &str) -> Vec<&str> {
+pub(crate) fn sentences(line: &str) -> Vec<&str> {
     let mut out = vec![];
     let mut start = 0;
     let bytes: Vec<(usize, char)> = line.char_indices().collect();
@@ -768,7 +865,7 @@ pub async fn facts(
     pool: &PgPool,
     research: &Research,
 ) -> Option<(BTreeMap<i32, Facts>, String, Vec<String>)> {
-    let rows = sqlx::query("SELECT r.number, r.status, r.metric, r.metrics, e.title, p.title AS parent FROM research_runs r JOIN experiments e ON e.id=r.experiment_id LEFT JOIN experiments p ON p.id=e.parent_id WHERE r.research_id=$1 ORDER BY r.number")
+    let rows = sqlx::query("SELECT r.number, r.status, r.metric, r.metrics, r.experiment_id, e.title, p.title AS parent FROM research_runs r JOIN experiments e ON e.id=r.experiment_id LEFT JOIN experiments p ON p.id=e.parent_id WHERE r.research_id=$1 ORDER BY r.number")
         .bind(research.id)
         .fetch_all(pool)
         .await
@@ -793,6 +890,7 @@ pub async fn facts(
                 parent: r.get("parent"),
                 status: r.get("status"),
                 values,
+                experiment: r.get("experiment_id"),
             },
         );
     }
@@ -991,6 +1089,7 @@ mod tests {
             parent: None,
             status: status.into(),
             values: values.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            experiment: None,
         }
     }
 

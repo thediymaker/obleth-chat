@@ -101,7 +101,7 @@ test("a transfer Chat no longer has stops the card asking, and a passing error i
   expect(screen.getByText("Chat is busy")).toBeInTheDocument();
   await act(async () => void vi.advanceTimersByTime(15_000));
   expect(apiRequest).toHaveBeenCalledTimes(2);
-  expect(screen.getByText("Chat no longer has this transfer, so this card stops following it.")).toBeInTheDocument();
+  expect(screen.getByText("Chat cannot follow this transfer for you, so this card shows what was last known.")).toBeInTheDocument();
   await act(async () => void vi.advanceTimersByTime(600_000));
   expect(apiRequest).toHaveBeenCalledTimes(2);
 });

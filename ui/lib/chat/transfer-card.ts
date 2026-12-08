@@ -194,12 +194,12 @@ export function needWords(need: GlobusNeed): { title: string; text: string; butt
 }
 
 /** Why a transfer's card stops asking Chat, from an error answer: Globus taken off
- *  the server (feature_off), or no record of the transfer for this person (404).
+ *  the server (feature_off), or no record of the transfer for this person, as for a reader of a shared chat (404).
  *  Null for an error that may pass, which is asked again later. */
 export function goneWords(error: unknown): string | null {
   if (!(error instanceof ApiError)) return null;
   if (error.code === "feature_off") return `${error.message.replace(/\.$/, "")}. This card no longer follows the transfer.`;
-  if (error.status === 404) return "Chat no longer has this transfer, so this card stops following it.";
+  if (error.status === 404) return "Chat cannot follow this transfer for you, so this card shows what was last known.";
   return null;
 }
 

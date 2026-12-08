@@ -676,7 +676,8 @@ pub async fn set_paused(
 }
 
 /// Moves the end date to the default days from today, never closer than it is; an
-/// ended routine runs again.
+/// ended routine runs again. A routine keeps a schedule the server stopped offering
+/// only to the end date it has: with one it is not renewed.
 pub async fn renew(
     pool: &PgPool,
     owner: Uuid,
@@ -684,6 +685,11 @@ pub async fn renew(
     settings: &Settings,
 ) -> Result<(), ApiError> {
     let routine = one(pool, owner, id).await?;
+    if routine.schedule.check(settings.min_hours as u32).is_err() {
+        return Err(ApiError::bad(
+            "This routine runs more often than this server now allows. Choose another schedule, then renew it.",
+        ));
+    }
     let today = today(pool, &routine.zone).await?;
     let ends_at = end_of(
         pool,

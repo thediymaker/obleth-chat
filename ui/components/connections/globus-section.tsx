@@ -61,7 +61,7 @@ function AppForm({ view, onDone }: { view: GlobusView; onDone?: () => void }) {
     const answer = await api.request<GlobusView>("/api/globus/app", { method: "PUT", body: { clientId: String(form.get("globus-client") || "").trim(), ...(secret ? { clientSecret: secret } : {}) } });
     queries.setQueryData(globusKey, answer);
     if (answer.checked === false)
-      toast(`${view.configured ? "Globus app saved" : "Globus is set up"}, but Globus could not be reached to check the client ID and secret. If connecting fails, check both at app.globus.org.`);
+      toast(`${view.configured ? "Globus app saved" : "Globus is set up"}, but the client ID and secret could not be checked with Globus. If connecting fails, check both at app.globus.org.`);
     else toast(view.configured ? "Globus app saved" : "Globus is set up. People can connect their accounts now.");
     onDone?.();
   });

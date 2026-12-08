@@ -454,6 +454,41 @@ async fn a_routine_past_its_end_date_ends_and_does_not_run() {
 }
 
 #[tokio::test]
+async fn a_routine_is_not_renewed_with_a_schedule_no_longer_offered() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let ana = person(pool, "ana").await;
+    let id = routine(pool, ana, Utc::now() + Duration::hours(1)).await;
+    sqlx::query("UPDATE routines SET schedule = 'hours', every_hours = 4 WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    renew(pool, ana, id, &settings_default()).await.unwrap();
+    // The administrator raises the shortest gap: the routine keeps its end date.
+    let slower = Settings {
+        min_hours: 8,
+        ..settings_default()
+    };
+    let before: DateTime<Utc> = sqlx::query_scalar("SELECT ends_at FROM routines WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let refused = renew(pool, ana, id, &slower).await.unwrap_err();
+    assert!(refused.1.contains("more often than this server now allows"));
+    let after: DateTime<Utc> = sqlx::query_scalar("SELECT ends_at FROM routines WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn routines_pause_when_their_person_stops_using_chat() {
     let Some(db) = Database::new().await else {
         return;

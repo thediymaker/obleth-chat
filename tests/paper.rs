@@ -878,6 +878,50 @@ fn names(tar: &[u8]) -> Vec<String> {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_build_left_waiting_by_a_run_that_stopped_is_offered_again(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let p = project(&pool, &ana, &[]).await;
+    let first = start(&pool, &ana, p, "article").await;
+    let second = start(&pool, &ana, p, "ieee").await;
+    assert!(matches!(
+        build::request(&pool, first.id, ana.who.id).await.unwrap(),
+        build::Requested::Started { .. }
+    ));
+    assert_eq!(
+        build::request(&pool, second.id, ana.who.id).await.unwrap(),
+        build::Requested::Waiting
+    );
+    let app = app(&pool).await;
+    let address = format!("/api/projects/{p}/papers/{}/build", second.id);
+    let (_, state) = call(&app, &ana, "GET", &address, json!(null)).await;
+    assert_eq!(state["build"]["status"], "waiting");
+
+    // The replica running the first build is gone: its claim runs out.
+    sqlx::query("UPDATE paper_builds SET claimed_until = NOW() - INTERVAL '1 minute' WHERE owner_id = $1 AND status = 'running'")
+        .bind(ana.who.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, state) = call(&app, &ana, "GET", &address, json!(null)).await;
+    assert!(
+        state["build"].is_null() || state["build"]["waiting"] == false,
+        "nothing runs ahead of it, so it does not show as waiting: {state}"
+    );
+    // Asking again starts it, and it no longer waits.
+    assert!(matches!(
+        build::request(&pool, second.id, ana.who.id).await.unwrap(),
+        build::Requested::Started { .. }
+    ));
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM paper_build_queue WHERE owner_id = $1")
+            .bind(ana.who.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn builds_run_one_at_a_time_and_each_paper_waits_its_turn(pool: PgPool) {
     let ana = person(&pool, "Ana").await;
     let ben = person(&pool, "Ben").await;

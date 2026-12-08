@@ -53,7 +53,7 @@ test("when Globus cannot be reached to check them, the app is saved and the toas
   await userEvent.type(await screen.findByLabelText("Client ID"), "8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70");
   await userEvent.type(screen.getByLabelText("Client secret"), "s3cret");
   await userEvent.click(screen.getByRole("button", { name: "Set up Globus" }));
-  await waitFor(() => expect(toast).toHaveBeenCalledWith("Globus is set up, but Globus could not be reached to check the client ID and secret. If connecting fails, check both at app.globus.org."));
+  await waitFor(() => expect(toast).toHaveBeenCalledWith("Globus is set up, but the client ID and secret could not be checked with Globus. If connecting fails, check both at app.globus.org."));
 });
 
 test("the section says a transfer asks first unless the chat is in Auto mode or allowed for that chat", async () => {

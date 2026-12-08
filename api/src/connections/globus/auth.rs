@@ -563,10 +563,11 @@ struct AppInput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppCheck {
     Accepted,
-    /// Globus refused them: 400, 401 or 403 (the status for a wrong secret is not
-    /// documented, so each of the three counts).
+    /// Globus refused them: 401, or a 400 or 403 that names the client. The status
+    /// for a wrong secret is not documented, and a 400 can also be about the grant
+    /// or the scope, which says nothing of the secret.
     Refused,
-    /// Globus could not be reached, or answered anything else.
+    /// Globus could not be reached, or its answer does not say.
     Unchecked,
 }
 
@@ -574,7 +575,15 @@ pub enum AppCheck {
 pub fn app_check(answer: &Result<(u16, Value), ()>) -> AppCheck {
     match answer {
         Ok((200..=299, _)) => AppCheck::Accepted,
-        Ok((400 | 401 | 403, _)) => AppCheck::Refused,
+        Ok((401, _)) => AppCheck::Refused,
+        Ok((400 | 403, body))
+            if matches!(
+                body["error"].as_str(),
+                Some("invalid_client" | "unauthorized_client")
+            ) =>
+        {
+            AppCheck::Refused
+        }
         _ => AppCheck::Unchecked,
     }
 }
@@ -1156,7 +1165,10 @@ mod tests {
                 AppCheck::Refused
             );
         }
+        assert_eq!(app_check(&Ok((401, Value::Null))), AppCheck::Refused);
         for unchecked in [
+            Ok((400, json!({"error": "invalid_scope"}))),
+            Ok((403, Value::Null)),
             Ok((500, Value::Null)),
             Ok((503, Value::Null)),
             Ok((429, Value::Null)),

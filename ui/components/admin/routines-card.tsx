@@ -57,7 +57,7 @@ export function RoutinesCard({ routines: r, onSaved }: { routines: RoutineSettin
       <form onSubmit={onSubmit} className="grid gap-4">
         <CheckField id="routines-enabled" label="Turn on routines" defaultChecked={r.enabled} disabled={!r.gateway} description={r.gateway ? "Off, nothing runs and the Routines page is hidden. Routines people made stay for when it is back on." : "Routines ask models through the gateway; connect one first."} />
         <Columns>
-          <SelectField id="routines-min-hours" label="Shortest gap" options={GAPS} defaultValue={String(r.minHours)} help="For routines that run every few hours. Not offered leaves people daily and weekly routines only." />
+          <SelectField id="routines-min-hours" label="Shortest gap" options={GAPS} defaultValue={String(r.minHours)} help="For routines that run every few hours. Not offered leaves people daily and weekly routines only. Routines already made keep their schedule until their end date." />
           <TextField id="routines-per-person" label="Routines per person" type="number" min={1} max={100} required defaultValue={r.perPerson} />
           <TextField id="routines-max-days" label="Longest end date" type="number" min={1} max={365} required defaultValue={r.maxDays} help="Days from when a routine is made or renewed. New ones end after 30 days, or this, if shorter." />
           <TextField id="routines-idle-days" label="Pause after unused for" type="number" min={1} max={365} required defaultValue={r.idleDays} help="Days without opening Chat or sending a message. The person resumes them." />

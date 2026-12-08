@@ -837,8 +837,11 @@ pub async fn state_json(s: &AppState, user: &Identity, paper: &Paper) -> Result<
     .bind(user.id)
     .fetch_optional(pool)
     .await?;
+    // A build waits behind one that runs. Left behind by a run that stopped with its
+    // replica, it does not show as waiting: Build is offered and starts it.
     let waiting: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM paper_build_queue WHERE owner_id = $1 AND paper_id = $2)",
+        "SELECT EXISTS (SELECT 1 FROM paper_build_queue WHERE owner_id = $1 AND paper_id = $2)
+            AND EXISTS (SELECT 1 FROM paper_builds WHERE owner_id = $1 AND status = 'running' AND claimed_until > NOW())",
     )
     .bind(user.id)
     .bind(paper.id)

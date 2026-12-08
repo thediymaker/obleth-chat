@@ -766,9 +766,13 @@ function AskCard({ s, now }: { s: ActivityEntry; now: number }) {
       <div className="flex flex-wrap items-center gap-2">
         <Decisions s={s} size="sm" />
       </div>
+      {change?.items.some((c) => c.transfer) && <p className="text-xs text-muted-foreground">{TRANSFER_FOR_CHAT}</p>}
     </div>
   );
 }
+
+/** What "Allow for this chat" covers on a Globus transfer: the tool, not these two collections. */
+export const TRANSFER_FOR_CHAT = "Allow for this chat lets every later transfer in this chat start without asking, between any collections.";
 
 /** The workers of a delegate step as lanes: each one's steps as they happen, and the one picked in full.
  *  The worker picked for the detail panel is kept on the store. */

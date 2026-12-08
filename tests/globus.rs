@@ -76,6 +76,8 @@ struct Globus {
     throttle: usize,
     /// Loses the answer to the first transfer submitted.
     lose_first_submit: bool,
+    /// Globus Auth answers everything with 503.
+    auth_down: bool,
     submitted: HashMap<String, String>,
     tasks: HashMap<String, Value>,
     looks: HashMap<String, usize>,
@@ -153,6 +155,9 @@ async fn globus(
         (StatusCode::from_u16(status).unwrap(), Json(body)).into_response()
     };
     if let Some(rest) = path.strip_prefix("/v2/oauth2/") {
+        if stand.auth_down {
+            return fail(503, json!({"error":"unavailable"}));
+        }
         // The app authenticates with HTTP Basic, its secret as it is.
         let basic = format!(
             "Basic {}",
@@ -172,6 +177,12 @@ async fn globus(
                     Some(answer) => Json(answer).into_response(),
                     None => fail(400, json!({"error":"invalid_grant"})),
                 }
+            }
+            "token" if form.get("grant_type").map(String::as_str) == Some("client_credentials") => {
+                if form.get("scope").map(String::as_str) != Some("urn:globus:auth:scope:transfer.api.globus.org:all") {
+                    return fail(400, json!({"error":"invalid_scope"}));
+                }
+                Json(json!({"resource_server":"transfer.api.globus.org","access_token":"app-check-token","expires_in":172800,"scope":"urn:globus:auth:scope:transfer.api.globus.org:all","token_type":"Bearer"})).into_response()
             }
             "token" if form.get("grant_type").map(String::as_str) == Some("refresh_token") => {
                 let refresh = form.get("refresh_token").cloned().unwrap_or_default();
@@ -549,15 +560,24 @@ async fn connect(f: &Fixture, session: &(String, String), code: &str) {
     assert!(to.ends_with("globus=connected"), "{to}");
 }
 
+/// The requests Chat made, without the checks of the app's id and secret on saving.
 fn requests(f: &Fixture, method: &str, path: &str) -> Vec<Value> {
     f.stand
         .lock()
         .unwrap()
         .requests
         .iter()
-        .filter(|r| r["method"] == method && r["path"] == path)
+        .filter(|r| r["method"] == method && r["path"] == path && !app_check(r))
         .cloned()
         .collect()
+}
+
+/// A check of the app's id and secret: its client-credentials grant, or the revoking
+/// of the token that grant gave.
+fn app_check(request: &Value) -> bool {
+    let body = form(request["body"].as_str().unwrap_or("").as_bytes());
+    body.get("grant_type").map(String::as_str) == Some("client_credentials")
+        || body.get("token").map(String::as_str) == Some("app-check-token")
 }
 
 /// Starts a reply in a new chat; the handle yields the streamed response.
@@ -1624,4 +1644,156 @@ async fn removing_globus_revokes_everyones_tokens(pool: PgPool) {
     assert_eq!(left, 0);
     let (_, seen) = call(&f.app, "GET", "/api/globus", Value::Null, &ada).await;
     assert_eq!(seen, json!({"configured": false}));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_app_globus_refuses_is_not_saved_and_one_globus_cannot_check_is_saved_unchecked(
+    pool: PgPool,
+) {
+    let f = fixture(pool.clone()).await;
+    let admin = login(&f.app, "test-admin").await;
+    let saved = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM connections WHERE kind='globus'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    // A wrong secret: Globus refuses the client-credentials grant, and nothing is kept.
+    let (status, refused) = call(
+        &f.app,
+        "PUT",
+        "/api/globus/app",
+        json!({"clientId":CLIENT_ID,"clientSecret":"not-the-secret"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(
+        refused["error"]["message"],
+        "Globus did not accept this client ID and secret. Check both at app.globus.org and enter them again."
+    );
+    assert_eq!(saved().await, 0);
+    let checks: Vec<Value> = f
+        .stand
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|r| app_check(r))
+        .cloned()
+        .collect();
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(checks[0]["path"], "/v2/oauth2/token");
+    let asked = form(checks[0]["body"].as_str().unwrap().as_bytes());
+    assert_eq!(
+        asked.get("scope").map(String::as_str),
+        Some("urn:globus:auth:scope:transfer.api.globus.org:all")
+    );
+    assert!(checks[0]["authorization"]
+        .as_str()
+        .unwrap()
+        .starts_with("Basic "));
+
+    // The right ones are checked and saved, and the token the check got is revoked.
+    let (status, set) = call(
+        &f.app,
+        "PUT",
+        "/api/globus/app",
+        json!({"clientId":CLIENT_ID,"clientSecret":CLIENT_SECRET}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    assert_eq!(
+        (set["configured"].clone(), set["checked"].clone()),
+        (json!(true), json!(true))
+    );
+    assert!(f
+        .stand
+        .lock()
+        .unwrap()
+        .revoked
+        .contains(&"app-check-token".to_owned()));
+    // Saving again without a secret checks the saved one; a wrong new one changes nothing.
+    let (status, again) = call(
+        &f.app,
+        "PUT",
+        "/api/globus/app",
+        json!({"clientId":CLIENT_ID}),
+        &admin,
+    )
+    .await;
+    assert_eq!(
+        (status, again["checked"].clone()),
+        (StatusCode::OK, json!(true)),
+        "{again}"
+    );
+    let (status, _) = call(
+        &f.app,
+        "PUT",
+        "/api/globus/app",
+        json!({"clientId":CLIENT_ID,"clientSecret":"not-the-secret"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, kept) = call(
+        &f.app,
+        "PUT",
+        "/api/globus/app",
+        json!({"clientId":CLIENT_ID}),
+        &admin,
+    )
+    .await;
+    assert_eq!(
+        (status, kept["checked"].clone()),
+        (StatusCode::OK, json!(true)),
+        "{kept}"
+    );
+
+    // Globus Auth down: saved, and the answer says it was not checked.
+    sqlx::query("DELETE FROM connections WHERE kind='globus'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    f.stand.lock().unwrap().auth_down = true;
+    let (status, unchecked) = call(
+        &f.app,
+        "PUT",
+        "/api/globus/app",
+        json!({"clientId":CLIENT_ID,"clientSecret":"maybe-the-secret"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unchecked}");
+    assert_eq!(
+        (
+            unchecked["configured"].clone(),
+            unchecked["checked"].clone()
+        ),
+        (json!(true), json!(false))
+    );
+    assert_eq!(saved().await, 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_transfer_card_asked_after_globus_was_taken_off_says_globus_is_no_longer_set_up(
+    pool: PgPool,
+) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    let ada = person(&f, &admin, "ada").await;
+    // Removing the app deletes the records of transfers with it, so any card's id is unknown.
+    let card = format!("/api/globus/transfers/{}", Uuid::new_v4());
+    let (status, _) = call(&f.app, "GET", &card, Value::Null, &ada).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "while Globus is set up");
+    let (status, _) = call(&f.app, "DELETE", "/api/globus/app", Value::Null, &admin).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, gone) = call(&f.app, "GET", &card, Value::Null, &ada).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{gone}");
+    assert_eq!(gone["error"]["code"], "feature_off");
+    assert_eq!(
+        gone["error"]["message"],
+        "Globus is no longer set up on this server"
+    );
 }

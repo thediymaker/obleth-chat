@@ -306,12 +306,55 @@ impl Connections {
         app: &App,
         form: &[(&str, &str)],
     ) -> Result<(u16, Value), ()> {
+        self.globus_token_request_as(&app.client_id, &app.secret, form)
+            .await
+    }
+
+    /// Whether Globus takes an app's client id and secret: a client-credentials grant
+    /// at the token endpoint, whose token is revoked again at once.
+    async fn globus_check_app(&self, client_id: &str, secret: &str) -> AppCheck {
+        let answer = self
+            .globus_token_request_as(
+                client_id,
+                secret,
+                &[
+                    ("grant_type", "client_credentials"),
+                    ("scope", TRANSFER_SCOPE),
+                ],
+            )
+            .await;
+        let check = app_check(&answer);
+        if let (AppCheck::Accepted, Ok((_, body))) = (check, &answer) {
+            if let (Ok(url), Some(token)) = (
+                self.globus.auth.join("v2/oauth2/token/revoke"),
+                body["access_token"].as_str(),
+            ) {
+                let _ = self
+                    .clients
+                    .any
+                    .post(url)
+                    .basic_auth(client_id, Some(secret))
+                    .form(&[("token", token)])
+                    .timeout(AUTH_TIMEOUT)
+                    .send()
+                    .await;
+            }
+        }
+        check
+    }
+
+    async fn globus_token_request_as(
+        &self,
+        client_id: &str,
+        secret: &str,
+        form: &[(&str, &str)],
+    ) -> Result<(u16, Value), ()> {
         let url = self.globus.auth.join("v2/oauth2/token").map_err(|_| ())?;
         let response = self
             .clients
             .any
             .post(url)
-            .basic_auth(&app.client_id, Some(&app.secret))
+            .basic_auth(client_id, Some(secret))
             .form(form)
             .timeout(AUTH_TIMEOUT)
             .send()
@@ -516,8 +559,30 @@ struct AppInput {
     client_secret: Option<String>,
 }
 
-/// Sets up Globus, or changes its app. A new client id ends everyone's Globus
-/// sign-ins: their tokens belong to the old app, so they connect again.
+/// What Globus said to the app's client id and secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppCheck {
+    Accepted,
+    /// Globus refused them: 400, 401 or 403 (the status for a wrong secret is not
+    /// documented, so each of the three counts).
+    Refused,
+    /// Globus could not be reached, or answered anything else.
+    Unchecked,
+}
+
+/// What a client-credentials grant's answer says of the app's id and secret.
+pub fn app_check(answer: &Result<(u16, Value), ()>) -> AppCheck {
+    match answer {
+        Ok((200..=299, _)) => AppCheck::Accepted,
+        Ok((400 | 401 | 403, _)) => AppCheck::Refused,
+        _ => AppCheck::Unchecked,
+    }
+}
+
+/// Sets up Globus, or changes its app, once Globus has taken the client id and
+/// secret; when Globus cannot be reached they are saved and the answer says they
+/// were not checked. A new client id ends everyone's Globus sign-ins: their tokens
+/// belong to the old app, so they connect again.
 async fn save_app(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -547,7 +612,19 @@ async fn save_app(
             .map(super::super::mcp::Tool::to_json)
             .collect(),
     );
-    match connections.globus_app().await? {
+    let existing = connections.globus_app().await?;
+    let tried = match (&secret, &existing) {
+        (Some(secret), _) => secret.clone(),
+        (None, Some(app)) => app.secret.clone(),
+        (None, None) => return Err(ApiError::bad("Enter the app's client secret")),
+    };
+    let check = connections.globus_check_app(&client_id, &tried).await;
+    if check == AppCheck::Refused {
+        return Err(ApiError::bad(
+            "Globus did not accept this client ID and secret. Check both at app.globus.org and enter them again.",
+        ));
+    }
+    match existing {
         None => {
             let secret = secret.ok_or_else(|| ApiError::bad("Enter the app's client secret"))?;
             let id = Uuid::new_v4();
@@ -615,7 +692,9 @@ async fn save_app(
             .await;
         }
     }
-    Ok(Json(view(&s, &connections, &user).await?))
+    let mut answer = view(&s, &connections, &user).await?;
+    answer["checked"] = json!(check == AppCheck::Accepted);
+    Ok(Json(answer))
 }
 
 /// Takes Globus off the server. Everyone's tokens are revoked at Globus in the
@@ -1067,6 +1146,25 @@ async fn disconnect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_credentials_answer_says_whether_globus_took_the_app() {
+        assert_eq!(app_check(&Ok((200, json!({})))), AppCheck::Accepted);
+        for refused in [400, 401, 403] {
+            assert_eq!(
+                app_check(&Ok((refused, json!({"error": "invalid_client"})))),
+                AppCheck::Refused
+            );
+        }
+        for unchecked in [
+            Ok((500, Value::Null)),
+            Ok((503, Value::Null)),
+            Ok((429, Value::Null)),
+            Err(()),
+        ] {
+            assert_eq!(app_check(&unchecked), AppCheck::Unchecked);
+        }
+    }
 
     #[test]
     fn the_transfer_token_is_found_by_its_resource_server() {

@@ -6,6 +6,7 @@
 // A step Globus turned down leaves a card of its own (`globus-consent`): what Globus
 // needs from the person, with a button that sends them through Globus again.
 
+import { ApiError } from "@/lib/api";
 import type { ActivityEntry } from "./types";
 
 export interface Collection {
@@ -190,6 +191,16 @@ export function needWords(need: GlobusNeed): { title: string; text: string; butt
     };
   }
   return { title: `Allow Chat to reach ${what}`, text: "Globus asks for your consent before Chat can use this collection for you. Then ask again in this chat.", button: "Continue to Globus" };
+}
+
+/** Why a transfer's card stops asking Chat, from an error answer: Globus taken off
+ *  the server (feature_off), or no record of the transfer for this person (404).
+ *  Null for an error that may pass, which is asked again later. */
+export function goneWords(error: unknown): string | null {
+  if (!(error instanceof ApiError)) return null;
+  if (error.code === "feature_off") return `${error.message.replace(/\.$/, "")}. This card no longer follows the transfer.`;
+  if (error.status === 404) return "Chat no longer has this transfer, so this card stops following it.";
+  return null;
 }
 
 /** How long a card waits before it asks again: ten seconds at first, then half as long again each time, at most a minute. */

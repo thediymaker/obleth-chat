@@ -1589,6 +1589,9 @@ fn modified(entry: &Value) -> String {
     }
 }
 
+/// What a transfer's card says once the administrator has removed Globus.
+pub const NOT_SET_UP: &str = "Globus is no longer set up on this server";
+
 /// The live card of one of the person's transfers: what Chat last read, or what
 /// Globus says now when that is more than a few seconds old and the task goes on.
 pub async fn transfer_card(
@@ -1601,14 +1604,20 @@ pub async fn transfer_card(
         .connections
         .clone()
         .ok_or_else(|| ApiError::feature_off("Connections are not configured"))?;
-    let recorded: Recorded = sqlx::query_as(&format!(
+    let recorded: Option<Recorded> = sqlx::query_as(&format!(
         "SELECT {RECORDED} FROM globus_transfers WHERE id=$1 AND owner_id=$2"
     ))
     .bind(id)
     .bind(user.id)
     .fetch_optional(&connections.pool)
-    .await?
-    .ok_or_else(ApiError::not_found)?;
+    .await?;
+    // Removing the app takes the records of transfers with it: the card hears why.
+    let Some(recorded) = recorded else {
+        if connections.globus_app().await?.is_none() {
+            return Err(ApiError::feature_off(NOT_SET_UP));
+        }
+        return Err(ApiError::not_found());
+    };
     let fresh = recorded
         .checked_at
         .is_some_and(|at| (chrono::Utc::now() - at).to_std().unwrap_or_default() < CARD_FRESH);

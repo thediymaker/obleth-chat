@@ -34,6 +34,8 @@ export interface GlobusView {
   people?: number;
   /** After Disconnect: whether Globus took the revocation. */
   revoked?: boolean;
+  /** After saving the app: whether Globus was reached to check its client ID and secret. */
+  checked?: boolean;
 }
 
 export const globusKey = ["globus"] as const;
@@ -49,7 +51,7 @@ export function useGlobus() {
   });
 }
 
-const ABOUT = "Move data between storage systems with Globus. In a chat, the model can find collections, look in folders and start transfers as your Globus account; starting or cancelling a transfer asks you first. Globus moves the data: Chat holds none of it.";
+const ABOUT = "Move data between storage systems with Globus. In a chat, the model can find collections, look in folders and start transfers as your Globus account; starting or cancelling a transfer asks you first, unless the chat is in Auto mode or you allowed it for that chat. Globus moves the data: Chat holds none of it.";
 
 /** The administrator's form: the app's client ID and secret, and the address to register. */
 function AppForm({ view, onDone }: { view: GlobusView; onDone?: () => void }) {
@@ -58,7 +60,9 @@ function AppForm({ view, onDone }: { view: GlobusView; onDone?: () => void }) {
     const secret = String(form.get("globus-secret") || "");
     const answer = await api.request<GlobusView>("/api/globus/app", { method: "PUT", body: { clientId: String(form.get("globus-client") || "").trim(), ...(secret ? { clientSecret: secret } : {}) } });
     queries.setQueryData(globusKey, answer);
-    toast(view.configured ? "Globus app saved" : "Globus is set up. People can connect their accounts now.");
+    if (answer.checked === false)
+      toast(`${view.configured ? "Globus app saved" : "Globus is set up"}, but Globus could not be reached to check the client ID and secret. If connecting fails, check both at app.globus.org.`);
+    else toast(view.configured ? "Globus app saved" : "Globus is set up. People can connect their accounts now.");
     onDone?.();
   });
   return (

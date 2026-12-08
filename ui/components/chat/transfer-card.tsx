@@ -11,7 +11,7 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
-import { globusNeeds, needWords, nextDelay, transferCards, transferEnded, transferView, type GlobusNeed, type Transfer, type TransferRef, type TransferTone } from "@/lib/chat/transfer-card";
+import { globusNeeds, goneWords, needWords, nextDelay, transferCards, transferEnded, transferView, type GlobusNeed, type Transfer, type TransferRef, type TransferTone } from "@/lib/chat/transfer-card";
 import type { Message } from "@/lib/chat/types";
 import { cn } from "@/lib/utils";
 
@@ -35,11 +35,14 @@ const STATE: Record<TransferTone, string> = {
   cancelled: "text-muted-foreground",
 };
 
-/** Follows a transfer until it ends: what the step left, then what Chat says now. */
+/** Follows a transfer until it ends: what the step left, then what Chat says now. An
+ *  answer that Chat no longer has the transfer, as when Globus was taken off the
+ *  server, stops it with the reason. */
 function useTransfer(start: Transfer): { transfer: Transfer; problem: string } {
   const [transfer, setTransfer] = useState(start);
   const [problem, setProblem] = useState("");
-  const ended = transferEnded(transfer);
+  const [stopped, setStopped] = useState(false);
+  const ended = transferEnded(transfer) || stopped;
   const delay = useRef<number | null>(null);
   useEffect(() => {
     if (ended) return;
@@ -52,7 +55,14 @@ function useTransfer(start: Transfer): { transfer: Transfer; problem: string } {
         if (answer.card?.transfer) setTransfer((was) => ({ ...was, ...answer.card!.transfer! }));
         setProblem(answer.error || "");
       } catch (e) {
-        if (!gone) setProblem((e as Error).message);
+        if (gone) return;
+        const gave = goneWords(e);
+        if (gave) {
+          setProblem(gave);
+          setStopped(true);
+          return;
+        }
+        setProblem((e as Error).message);
       }
       if (gone) return;
       delay.current = nextDelay(delay.current);

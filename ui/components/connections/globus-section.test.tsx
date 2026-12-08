@@ -1,10 +1,13 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { toast } from "sonner";
 import { vi } from "vitest";
+import { ApiError } from "@/lib/api";
 import { mockApi, renderPage } from "@/components/manage/test-utils";
 import { GlobusSection, type GlobusView } from "./globus-section";
 
 vi.mock("@/lib/session", () => import("@/components/manage/test-utils"));
+vi.mock("sonner", () => ({ toast: vi.fn() }));
 vi.mock("next/navigation", () => ({ usePathname: () => "/settings/mcp", useRouter: () => ({ push: vi.fn() }) }));
 
 const set = (more: Partial<GlobusView> = {}): GlobusView => ({ configured: true, connectionId: "g1", enabled: true, optedOut: false, account: { state: "none" }, ...more });
@@ -31,6 +34,32 @@ test("an administrator registers the app with the redirect address shown, and th
   expect(await screen.findByText("8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70")).toBeInTheDocument();
   expect(screen.getByText(/0 people connected/)).toBeInTheDocument();
   expect(screen.queryByLabelText("Client secret")).toBeNull();
+});
+
+test("a client ID and secret Globus refuses are not saved, and the form says so", async () => {
+  mockApi((path, options) => (options.method === "PUT" ? new ApiError("Globus did not accept this client ID and secret. Check both at app.globus.org and enter them again.", 400) : { configured: false, ...admin() }), { connections: true });
+  renderPage(<GlobusSection />, { user: { role: "admin" } });
+  await userEvent.type(await screen.findByLabelText("Client ID"), "8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70");
+  await userEvent.type(screen.getByLabelText("Client secret"), "wrong");
+  await userEvent.click(screen.getByRole("button", { name: "Set up Globus" }));
+  expect(await screen.findByText(/Globus did not accept this client ID and secret/)).toBeInTheDocument();
+  expect(screen.getByLabelText("Client secret")).toBeInTheDocument();
+});
+
+test("when Globus cannot be reached to check them, the app is saved and the toast says they were not checked", async () => {
+  vi.mocked(toast).mockClear();
+  mockApi((path, options) => (options.method === "PUT" ? { ...set(), ...admin({ clientId: "8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70", hasSecret: true, people: 0 }), checked: false } : { configured: false, ...admin() }), { connections: true });
+  renderPage(<GlobusSection />, { user: { role: "admin" } });
+  await userEvent.type(await screen.findByLabelText("Client ID"), "8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70");
+  await userEvent.type(screen.getByLabelText("Client secret"), "s3cret");
+  await userEvent.click(screen.getByRole("button", { name: "Set up Globus" }));
+  await waitFor(() => expect(toast).toHaveBeenCalledWith("Globus is set up, but Globus could not be reached to check the client ID and secret. If connecting fails, check both at app.globus.org."));
+});
+
+test("the section says a transfer asks first unless the chat is in Auto mode or allowed for that chat", async () => {
+  mockApi(() => set(), { connections: true });
+  renderPage(<GlobusSection />, { user: { role: "user" } });
+  expect(await screen.findByText(/starting or cancelling a transfer asks you first, unless the chat is in Auto mode or you allowed it for that chat/)).toBeInTheDocument();
 });
 
 test("an address Globus will not take is pointed out", async () => {

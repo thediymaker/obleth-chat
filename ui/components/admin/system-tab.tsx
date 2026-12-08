@@ -657,7 +657,7 @@ export function SystemTab() {
     [Lock, "Accounts and sign-in", "/accounts", "Local accounts and single sign-on"],
     [BookOpen, "Knowledge", "/enable-knowledge", "Collections and saved items in S3"],
     [Terminal, "Workspaces and the browser", "/enable-workspaces", workspaceStatus(health.data)],
-    [Link2, "Connections and clusters", "/enable-connections", "MCP servers, Slurm and Kubernetes"],
+    [Link2, "Connections and clusters", "/enable-connections", "MCP servers, Slurm, Kubernetes and Globus"],
     [Shield, "Reverse proxies", "/reverse-proxies", "Client addresses and sign-in limits"],
     [BarChart3, "Operate Chat", "/operations", "Health checks, metrics and backups"],
     [Settings, "Environment variables", "/environment-variables", "Every setting in one list"],

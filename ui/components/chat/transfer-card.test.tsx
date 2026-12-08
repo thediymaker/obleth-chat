@@ -11,6 +11,7 @@ vi.mock("./chat-provider", () => ({ useChatStore: () => ({}) }));
 import type { Message } from "@/lib/chat/types";
 import { renderWithQueries } from "./test-queries";
 import { TransferCards } from "./transfer-card";
+import { ApiError } from "@/lib/api";
 import { TransferAsk } from "./turn-view";
 
 const LONG = "Research Computing Archive · Long-term Storage for Genomics and Imaging Projects (Tier 2)";
@@ -78,6 +79,30 @@ test("a moving transfer asks Chat after ten seconds, then less often, and stops 
   await act(async () => void vi.advanceTimersByTime(1_000));
   expect(screen.getByRole("article", { name: "Transfer Run 7 to archive: Finished" })).toBeInTheDocument();
   await act(async () => void vi.advanceTimersByTime(300_000));
+  expect(apiRequest).toHaveBeenCalledTimes(2);
+});
+
+test("once Globus is no longer set up, the card says so and stops asking", async () => {
+  vi.useFakeTimers();
+  apiRequest.mockRejectedValue(new ApiError("Globus is no longer set up on this server", 503, "feature_off"));
+  renderWithQueries(<TransferCards m={message([step({ kind: "globus-transfer", connectionId: "g", transfer: transfer() })])} />);
+  await act(async () => void vi.advanceTimersByTime(10_000));
+  expect(apiRequest).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("article", { name: "Transfer Run 7 to archive: Moving" }).textContent).toContain("Globus is no longer set up on this server. This card no longer follows the transfer.");
+  await act(async () => void vi.advanceTimersByTime(600_000));
+  expect(apiRequest).toHaveBeenCalledTimes(1);
+});
+
+test("a transfer Chat no longer has stops the card asking, and a passing error is asked again", async () => {
+  vi.useFakeTimers();
+  apiRequest.mockRejectedValueOnce(new ApiError("Chat is busy", 503)).mockRejectedValue(new ApiError("Not found", 404));
+  renderWithQueries(<TransferCards m={message([step({ kind: "globus-transfer", connectionId: "g", transfer: transfer() })])} />);
+  await act(async () => void vi.advanceTimersByTime(10_000));
+  expect(screen.getByText("Chat is busy")).toBeInTheDocument();
+  await act(async () => void vi.advanceTimersByTime(15_000));
+  expect(apiRequest).toHaveBeenCalledTimes(2);
+  expect(screen.getByText("Chat no longer has this transfer, so this card stops following it.")).toBeInTheDocument();
+  await act(async () => void vi.advanceTimersByTime(600_000));
   expect(apiRequest).toHaveBeenCalledTimes(2);
 });
 

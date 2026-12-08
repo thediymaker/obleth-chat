@@ -1,5 +1,6 @@
 // A routine's run in its chat: the approval card can allow the step for the routine,
-// and a step the run stopped at offers the same once the run has ended.
+// and a step the run stopped at offers the same once the run has ended. Also what
+// Allow for this chat covers on a Globus transfer's card.
 
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
@@ -57,5 +58,20 @@ describe("a routine's run", () => {
     fireEvent.click(screen.getByRole("button", { name: "Allow for this routine" }));
     await waitFor(() => expect(apiRequest).toHaveBeenCalledWith("/api/routines/r1/grants", { method: "POST", body: { connectionId: "k1", tool: "add_note" } }));
     expect(await screen.findByText(/Allowed for “Morning queue check”/)).toBeTruthy();
+  });
+});
+
+describe("a Globus transfer's Allow card", () => {
+  const transfer = { from: { id: "a", name: "Lab scratch" }, to: { id: "b", name: "Archive" }, items: [{ from: "/run-7/", to: "/~/run-7/", folder: true }], notes: [] };
+  it("says Allow for this chat covers every later transfer in the chat, between any collections", async () => {
+    view({ id: "a1", role: "assistant", content: "", status: "streaming", activity: [{ ...step, tool: "globus__transfer", service: "globus", connection: "Globus", status: "awaiting", change: { items: [{ verb: "Transfer", what: "Run 7", transfer }] } } as never] });
+    expect(await screen.findByRole("button", { name: "Allow for this chat" })).toBeTruthy();
+    expect(screen.getByText("Allow for this chat lets every later transfer in this chat start without asking, between any collections.")).toBeTruthy();
+  });
+
+  it("is not on a card that moves no data", async () => {
+    view({ id: "a1", role: "assistant", content: "", status: "streaming", activity: [{ ...step, status: "awaiting" } as never] });
+    expect(await screen.findByRole("button", { name: "Allow for this chat" })).toBeTruthy();
+    expect(screen.queryByText(/every later transfer/)).toBeNull();
   });
 });

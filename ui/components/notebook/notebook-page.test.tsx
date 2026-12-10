@@ -161,6 +161,17 @@ test("a source opens to its guide, and its questions are asked in the chat", asy
   expect(screen.getByRole("link", { name: /Open the file/ })).toHaveAttribute("href", "/api/knowledge/documents/serving/file");
 });
 
+test("the whole row with its chevron opens a source's guide", async () => {
+  h.request.mockResolvedValue(notebook());
+  show("c1");
+  const row = await screen.findByRole("button", { name: /serving\.pdf/ });
+  const chevron = row.querySelector("svg.lucide-chevron-down");
+  expect(chevron).not.toBeNull();
+  await userEvent.click(chevron!);
+  expect(row).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByText("How a serving stack batches requests.")).toBeInTheDocument();
+});
+
 test("a clicked citation shows its quoted passage instead of opening the file", async () => {
   h.request.mockResolvedValue(notebook());
   show("c1");

@@ -357,24 +357,26 @@ function SourceRow({
     <li data-source={d.id}>
       <div className="flex items-start gap-2.5 rounded-md px-1.5 py-1.5 hover:bg-accent">
         <Checkbox className="mt-0.5" checked={d.ticked} onCheckedChange={(v) => onTick(v === true)} aria-label={`Use ${name}`} />
-        <button type="button" className="grid min-w-0 flex-1 gap-0.5 text-left" aria-expanded={open} onClick={onOpen}>
-          <span className={cn("line-clamp-2 text-md leading-snug break-words", d.ticked ? "text-foreground" : "text-text-2")} title={d.name}>
-            {name}
+        <button type="button" className="flex min-w-0 flex-1 items-start gap-2.5 text-left" aria-expanded={open} onClick={onOpen}>
+          <span className="grid min-w-0 flex-1 gap-0.5">
+            <span className={cn("line-clamp-2 text-md leading-snug break-words", d.ticked ? "text-foreground" : "text-text-2")} title={d.name}>
+              {name}
+            </span>
+            {again?.status === "reading" ? (
+              <span role="status" className="text-xs text-signal">
+                Reading the page again…
+              </span>
+            ) : ready ? (
+              <span className="text-xs text-muted-foreground">{sourceMeta(d)}</span>
+            ) : (
+              <span className="justify-self-start">
+                <Status d={d} />
+              </span>
+            )}
+            {again?.status === "failed" && <span className="text-xs text-amber">Could not read it again: {again.error || "the page did not load."}</span>}
           </span>
-          {again?.status === "reading" ? (
-            <span role="status" className="text-xs text-signal">
-              Reading the page again…
-            </span>
-          ) : ready ? (
-            <span className="text-xs text-muted-foreground">{sourceMeta(d)}</span>
-          ) : (
-            <span className="justify-self-start">
-              <Status d={d} />
-            </span>
-          )}
-          {again?.status === "failed" && <span className="text-xs text-amber">Could not read it again: {again.error || "the page did not load."}</span>}
+          <ChevronDown className={cn("mt-1 size-3.5 shrink-0 text-faint transition-transform", open && "rotate-180")} aria-hidden="true" />
         </button>
-        <ChevronDown className={cn("mt-1 size-3.5 shrink-0 text-faint transition-transform", open && "rotate-180")} aria-hidden="true" />
       </div>
       {open && (
         <div className="mb-1.5 ml-8 grid gap-2 rounded-md border bg-card px-3 py-2.5 text-sm" data-guide>

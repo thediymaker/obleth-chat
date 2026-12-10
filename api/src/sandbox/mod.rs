@@ -57,7 +57,9 @@ pub struct SandboxConfig {
     pub preview_scheme: String,
     pub chat_origin: String,
     pub idle: Duration,
-    pub retention: Duration,
+    /// How long after its last use a person's volume is deleted. `None`, the default,
+    /// keeps every volume: Chat deletes one only where an administrator set a time.
+    pub retention: Option<Duration>,
 }
 
 /// The server is not set up for workspaces.
@@ -143,7 +145,8 @@ impl SandboxConfig {
             preview_domain,
             preview_suffix,
             idle: minutes("OBLETH_CHAT_SANDBOX_IDLE_MINUTES", 60)?,
-            retention: minutes("OBLETH_CHAT_SANDBOX_RETENTION_MINUTES", 60 * 24 * 7)?,
+            retention: number("OBLETH_CHAT_SANDBOX_RETENTION_MINUTES", 5..=60 * 24 * 3650)?
+                .map(|minutes: u64| Duration::from_secs(minutes * 60)),
         }))
     }
 }
@@ -259,6 +262,8 @@ struct Inner {
     /// The last reading of every pod's CPU and memory, kept a few seconds so that many
     /// open pages ask the cluster once between them.
     usage: tokio::sync::Mutex<Option<(Instant, PodUsage)>>,
+    /// Volumes without a record that the log already named, so each is named once.
+    unknown_volumes: Mutex<std::collections::HashSet<String>>,
 }
 
 /// CPU in millicores and memory in bytes, by pod name.
@@ -287,6 +292,7 @@ impl Sandboxes {
                 grants: std::sync::OnceLock::new(),
                 password_sessions: std::sync::atomic::AtomicBool::new(true),
                 usage: tokio::sync::Mutex::default(),
+                unknown_volumes: Mutex::default(),
             }),
         })
     }
@@ -834,7 +840,8 @@ impl Sandboxes {
     }
 
     /// obleth.io/pod names the owner's pod record. Objects that carry the earlier
-    /// per-conversation obleth.io/sandbox label instead are retired by the reconciler.
+    /// per-conversation obleth.io/sandbox label instead have no record: the reconciler
+    /// removes such pods and leaves such volumes.
     fn labels(slug: &str) -> Value {
         json!({"app.kubernetes.io/managed-by":"obleth-chat","app.kubernetes.io/name":"obleth-sandbox","obleth.io/pod":slug})
     }
@@ -945,8 +952,9 @@ impl Sandboxes {
         Ok(())
     }
 
-    /// Deletes a conversation's project, and the owner's pod and volume with it when
-    /// it was the last one.
+    /// Deletes a conversation's project: its folder and its checkpoints, at once while
+    /// the pod runs and otherwise the next time it does. The owner's volume stays, with
+    /// everything else in it, and their pod stops when no chat has a workspace left.
     pub async fn destroy(&self, sandbox: &Sandbox) -> Result<()> {
         if sandbox.status == "running" {
             tools::stop_server(self, sandbox).await;
@@ -954,21 +962,15 @@ impl Sandboxes {
             self.exec(sandbox, &["sh", "-c", script, "sh", &sandbox.slug], None)
                 .await?;
         }
-        let pool = &self.inner.pool;
         sqlx::query("DELETE FROM sandboxes WHERE id=$1")
             .bind(sandbox.id)
-            .execute(pool)
+            .execute(&self.inner.pool)
             .await?;
-        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sandboxes WHERE pod_id=$1")
-            .bind(sandbox.pod_id)
-            .fetch_one(pool)
-            .await?;
-        if remaining == 0 {
-            self.destroy_pod(sandbox.pod_id, &sandbox.pod_slug).await?;
-        }
-        Ok(())
+        self.chats_deleted(sandbox.owner_id).await
     }
 
+    /// Deletes a person's pod and volume. Only the retention an administrator set
+    /// comes here.
     async fn destroy_pod(&self, id: Uuid, slug: &str) -> Result<()> {
         let name = pod_name(slug);
         self.inner.kube.delete("pods", &name).await?;
@@ -984,10 +986,10 @@ impl Sandboxes {
     }
 
     /// One replica at a time: stop idle dev servers and idle pods (keeping their
-    /// volumes), remove volumes past retention, measure disks, mark records stopped
+    /// volumes), remove volumes past the retention when one is set, measure disks, mark records stopped
     /// whose pod is gone or moved, settle starts whose replica stopped before they
-    /// finished, and delete cluster objects whose pod record no
-    /// longer exists. The transaction only holds the lock: writes go through the pool
+    /// finished, and delete pods without a record and the volumes of records Chat
+    /// deleted. The transaction only holds the lock: writes go through the pool
     /// and commit at once, because `stop_stale` and the pod check update the same rows
     /// on other connections and would otherwise wait on this transaction for good.
     async fn reconcile(&self) -> Result<()> {
@@ -1003,15 +1005,16 @@ impl Sandboxes {
         }
         let kube = &self.inner.kube;
         let idle = self.inner.config.idle.as_secs() as f64;
-        let retention = self.inner.config.retention.as_secs() as f64;
-        let expired: Vec<(Uuid, String)> = sqlx::query_as(
-            "SELECT id,slug FROM sandbox_pods WHERE last_used_at<NOW()-make_interval(secs=>$1)",
-        )
-        .bind(retention)
-        .fetch_all(&mut *tx)
-        .await?;
-        for (id, slug) in expired {
-            self.destroy_pod(id, &slug).await?;
+        if let Some(retention) = self.inner.config.retention {
+            let expired: Vec<(Uuid, String)> = sqlx::query_as(
+                "SELECT id,slug FROM sandbox_pods WHERE last_used_at<NOW()-make_interval(secs=>$1)",
+            )
+            .bind(retention.as_secs() as f64)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (id, slug) in expired {
+                self.destroy_pod(id, &slug).await?;
+            }
         }
         let idle_pods: Vec<(Uuid, String)> = sqlx::query_as("SELECT id,slug FROM sandbox_pods WHERE status IN ('running','error') AND last_used_at<NOW()-make_interval(secs=>$1)")
             .bind(idle).fetch_all(&mut *tx).await?;
@@ -1062,6 +1065,11 @@ impl Sandboxes {
         let known: Vec<String> = sqlx::query_scalar("SELECT slug FROM sandbox_pods")
             .fetch_all(&mut *tx)
             .await?;
+        // Volumes whose record Chat deleted: with the account, or by the retention.
+        let released: Vec<String> = sqlx::query_scalar("SELECT slug FROM sandbox_volumes_released")
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut listed: Vec<String> = Vec::new();
         for kind in ["pods", "persistentvolumeclaims"] {
             for object in kube
                 // Browser pods share the labels for network policy but are not workspaces.
@@ -1075,12 +1083,41 @@ impl Sandboxes {
                 let slug = labels
                     .and_then(|l| l.get("obleth.io/pod"))
                     .and_then(Value::as_str);
-                let name = object.pointer("/metadata/name").and_then(Value::as_str);
-                let orphan = slug.is_none_or(|slug| !known.iter().any(|k| k == slug));
-                if let (true, Some(name)) = (orphan, name) {
+                let Some(name) = object.pointer("/metadata/name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if kind == "persistentvolumeclaims" {
+                    listed.extend(slug.map(str::to_owned));
+                }
+                if slug.is_some_and(|slug| known.iter().any(|k| k == slug)) {
+                    continue;
+                }
+                // A pod holds nothing. A volume holds a person's files: it goes only when
+                // Chat recorded that its record went, and is otherwise left where it is.
+                if kind == "pods" || slug.is_some_and(|slug| released.iter().any(|r| r == slug)) {
                     kube.delete(kind, name).await?;
+                } else if self
+                    .inner
+                    .unknown_volumes
+                    .lock()
+                    .unwrap()
+                    .insert(name.to_owned())
+                {
+                    tracing::warn!(
+                            volume = name,
+                            "a workspace volume has no record in Chat's database and was left alone; delete it by hand if nobody needs its files"
+                        );
                 }
             }
+        }
+        // A released volume that is gone, or was never made, needs no record any more.
+        // One still listed keeps it until its deletion went through, and a new one stays
+        // an hour, for a volume the cluster was still making when its record went.
+        for slug in released.iter().filter(|slug| !listed.contains(slug)) {
+            sqlx::query("DELETE FROM sandbox_volumes_released WHERE slug=$1 AND released_at<NOW()-INTERVAL '1 hour'")
+                .bind(slug)
+                .execute(pool)
+                .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -1354,8 +1391,8 @@ async fn list(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<Valu
 }
 
 /// The person's own workspace pod now: whether it runs, the CPU and memory it uses
-/// against what it may, the disk its files take, and when it sleeps if left alone.
-/// Numbers are missing when the pod is not running or the cluster keeps no metrics.
+/// against what it may, the disk its files take, when it sleeps if left alone, and
+/// how long an unused volume is kept where that is limited. Numbers are missing when the pod is not running or the cluster keeps no metrics.
 async fn usage(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let (sandboxes, user) = manager(&s, &headers, false).await?;
     let config = sandboxes.config();
@@ -1371,10 +1408,15 @@ async fn usage(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<Val
         "diskBytes": config.disk_limit,
     });
     let idle_minutes = config.idle.as_secs() / 60;
+    // Null unless an administrator set a time after which an unused volume is deleted.
+    let retention_minutes = config.retention.map(|r| r.as_secs() / 60);
     let Some((slug, status, last_used, disk)) = pod else {
-        return Ok(Json(
-            json!({"status": "none", "limits": limits, "idleMinutes": idle_minutes}),
-        ));
+        return Ok(Json(json!({
+            "status": "none",
+            "limits": limits,
+            "idleMinutes": idle_minutes,
+            "retentionMinutes": retention_minutes,
+        })));
     };
     let running = status == "running";
     let used = if running {
@@ -1389,6 +1431,7 @@ async fn usage(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<Val
         "diskBytes": disk,
         "limits": limits,
         "idleMinutes": idle_minutes,
+        "retentionMinutes": retention_minutes,
         "lastUsedAt": last_used,
         "stopsAt": running.then(|| last_used + chrono::Duration::from_std(config.idle).unwrap_or_default()),
     })))
@@ -1846,6 +1889,14 @@ mod tests {
         );
         assert_eq!(config.slots, 8);
         assert!(config.preview_domain.is_none());
+        // Nobody's volume is deleted for not being used, unless a time is set.
+        assert_eq!(config.retention, None);
+        env::set_var("OBLETH_CHAT_SANDBOX_RETENTION_MINUTES", "10080");
+        assert_eq!(
+            SandboxConfig::from_env(&origin).unwrap().unwrap().retention,
+            Some(Duration::from_secs(7 * 86_400))
+        );
+        env::remove_var("OBLETH_CHAT_SANDBOX_RETENTION_MINUTES");
         env::set_var("OBLETH_CHAT_SANDBOX_SLOTS", "0");
         assert!(SandboxConfig::from_env(&origin).is_err());
         env::remove_var("OBLETH_CHAT_SANDBOX_SLOTS");

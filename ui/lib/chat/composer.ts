@@ -51,6 +51,11 @@ export const EFFORTS = ["none", "low", "medium", "high"] as const;
 export const effortLabel = (value: string) => (value ? value[0]!.toUpperCase() + value.slice(1) : "");
 /** The word over the slider at the top level, where the model thinks longest. */
 export const effortTag = (value: string) => (value === "high" ? "Deep thought" : "");
+/**
+ * Whether the gateway says the model cannot think. Chat sends such a model no thinking
+ * effort, so the slider has nothing to set. A model the gateway says nothing about keeps it.
+ */
+export const cannotThink = (model?: { metadata?: Record<string, unknown> }) => model?.metadata?.supportsReasoning === false;
 export const EFFORT_DESCRIPTIONS: Record<string, string> = {
   none: "Ask for a direct answer. Some models still reason.",
   low: "Quick reasoning for everyday questions.",

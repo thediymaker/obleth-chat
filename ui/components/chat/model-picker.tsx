@@ -9,7 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Slider } from "@/components/ui/slider";
 import { Pill } from "@/components/manage/kit";
-import { EFFORT_DESCRIPTIONS, EFFORTS, effortLabel, effortTag } from "@/lib/chat/composer";
+import { cannotThink, EFFORT_DESCRIPTIONS, EFFORTS, effortLabel, effortTag } from "@/lib/chat/composer";
 import { chooserModels } from "@/lib/chat/model-choices";
 import { cn } from "@/lib/utils";
 import { useChat } from "./chat-provider";
@@ -20,6 +20,8 @@ export function EffortControl() {
   const store = useChat();
   const value = EFFORTS.indexOf(store.reasoningEffort as never);
   const locked = store.isLocked("reasoningEffort");
+  // Chat sends no effort to a model the gateway says cannot think: the slider is off and says so.
+  const off = cannotThink(store.policyModel());
   return (
     <div className="grid gap-2" data-effort={store.reasoningEffort}>
       <div className="flex items-center justify-between">
@@ -27,7 +29,7 @@ export function EffortControl() {
           Thinking effort
         </label>
         <span className="text-xs font-medium text-blue" aria-hidden="true">
-          {effortTag(store.reasoningEffort)}
+          {off ? "" : effortTag(store.reasoningEffort)}
         </span>
       </div>
       <Slider
@@ -39,7 +41,7 @@ export function EffortControl() {
         max={3}
         step={1}
         value={[Math.max(0, value)]}
-        disabled={store.streaming || locked}
+        disabled={store.streaming || locked || off}
         onValueChange={([v]) => store.setEffort(EFFORTS[v ?? 0] || "none")}
         onValueCommit={() => store.saveEffort()}
       />
@@ -51,7 +53,7 @@ export function EffortControl() {
         ))}
       </div>
       <p id="effort-description" className="text-sm text-text-2">
-        {EFFORT_DESCRIPTIONS[store.reasoningEffort]}
+        {off ? "This model does not think, so Chat sends it no thinking effort. Your setting is kept for models that do." : EFFORT_DESCRIPTIONS[store.reasoningEffort]}
       </p>
       <p id="effort-help" className="text-xs text-muted-foreground">
         {locked ? "Thinking effort is locked by the model policy." : "Requested effort; model support varies."}
@@ -67,7 +69,8 @@ export function ModelPicker() {
   const [all, setAll] = useState(false);
   const list = useRef<HTMLDivElement>(null);
   const name = store.modelName(store.model),
-    level = EFFORTS.indexOf(store.reasoningEffort as never),
+    off = cannotThink(store.policyModel()),
+    level = off ? 0 : EFFORTS.indexOf(store.reasoningEffort as never),
     busy = store.load.label(store.model);
   const favorites = store.preferences?.favorites || [];
   const { choices, hidden } = chooserModels(store.models, { query, all, favorites, current: store.model });
@@ -88,8 +91,8 @@ export function ModelPicker() {
         <button
           type="button"
           aria-haspopup="dialog"
-          aria-label={`Model: ${name}${busy ? `. ${busy}` : ""}. Thinking effort: ${effortLabel(store.reasoningEffort)}`}
-          title={`${name}${busy ? ` · ${busy}` : ""} · thinking ${effortLabel(store.reasoningEffort).toLowerCase()}`}
+          aria-label={`Model: ${name}${busy ? `. ${busy}` : ""}${off ? "" : `. Thinking effort: ${effortLabel(store.reasoningEffort)}`}`}
+          title={`${name}${busy ? ` · ${busy}` : ""}${off ? "" : ` · thinking ${effortLabel(store.reasoningEffort).toLowerCase()}`}`}
           disabled={!store.available || store.streaming}
           className="inline-flex h-8 max-w-[min(320px,48vw)] min-w-0 shrink items-center gap-[7px] max-[480px]:max-w-[38vw] rounded-md border border-line-strong px-2.5 text-sm font-medium text-text-2 transition-colors hover:border-control-border hover:bg-secondary disabled:opacity-50"
         >

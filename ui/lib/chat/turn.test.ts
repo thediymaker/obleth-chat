@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { duration } from "@/lib/format";
-import { changeOf, gist, latest, runState, stats, steerExample, steerPlaceholder, workOf } from "./turn";
+import { changeOf, gatewayStep, gist, latest, readableReasoning, runState, stats, steerExample, steerPlaceholder, workOf } from "./turn";
 import type { Message } from "./types";
 
 const t = (s: number) => new Date(Date.UTC(2026, 9, 19, 12, 0, s)).toISOString();
@@ -132,4 +132,19 @@ test("the live card says what it is doing now and where it is in its stages", ()
   const ask = runState(asking, workOf(asking));
   expect(ask.headline).toBe("Waiting for you: apply Pod/p");
   expect(ask.rail.find((r) => r.status === "ask")?.phase).toBe("Approve");
+});
+
+test("a gateway's tool step in the thinking reads as words, never as its raw arguments", () => {
+  const image = '🔎 Searching `generate_image`: {"prompt": "A rooftop weather station on an urban parking deck at dusk."}';
+  expect(gatewayStep(image)).toBe("🔎 Making an image");
+  expect(gatewayStep("🔎 Searching `web_search`: urban heat island rooftops")).toBe("🔎 Searching the web: urban heat island rooftops");
+  expect(gatewayStep("🔎 Running `fetch_url`…")).toBe("🔎 Reading a page");
+  expect(gatewayStep('🔎 Searching `lookup_station`: {"id": 14}')).toBe("🔎 Using lookup station");
+  // A label the gateway already words itself is kept, without anything that looks like arguments.
+  expect(gatewayStep("🔎 Making an image")).toBe("🔎 Making an image");
+  expect(gatewayStep('🔎 Calling a tool {"a": 1}')).toBe("🔎 Calling a tool");
+  expect(gatewayStep("We need to answer the question.")).toBeNull();
+  const reasoning = `Let me make the picture.\n\n${image}\n\n`;
+  expect(readableReasoning(reasoning)).toBe("Let me make the picture.\n\n🔎 Making an image\n\n");
+  expect(gist(readableReasoning(reasoning).trim().split(/\n\s*\n/).at(-1))).toBe("🔎 Making an image");
 });

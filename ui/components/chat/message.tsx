@@ -21,7 +21,7 @@ import { clock, effortLabel, NUDGE } from "@/lib/chat/composer";
 import { isPendingMessage, responseVersion } from "@/lib/chat/conversation-state";
 import { ratable } from "@/lib/chat/feedback";
 import type { ChatStore } from "@/lib/chat/store";
-import { appliesWork, gist, isLive, latest } from "@/lib/chat/turn";
+import { appliesWork, gist, isLive, latest, readableReasoning } from "@/lib/chat/turn";
 import type { Message as ChatMessage } from "@/lib/chat/types";
 import { num, when, count, duration } from "@/lib/format";
 import { useSession } from "@/lib/session";
@@ -62,7 +62,8 @@ export function thinkingSummary(m: ChatMessage) {
     now = m.status === "streaming" && !m.content;
   const ms = (m.activity || []).filter((e) => e.kind === "thought").reduce((t, e) => t + (e.durationMs || 0), 0);
   // Only the end of the reasoning feeds the line, so a long chain costs the same each paint.
-  const tail = text.slice(-SUMMARY_TAIL),
+  // A gateway's tool notes read as words, never as the tool's arguments.
+  const tail = readableReasoning(text.slice(-SUMMARY_TAIL)),
     last = tail.trim().split(/\n\s*\n/).at(-1) || tail;
   return { now, label: now ? "Thinking" : ms ? `Thought for ${duration(ms)}` : "Thought", line: now ? latest(tail, 140) : gist(last, 140) };
 }
@@ -112,7 +113,7 @@ function ThinkingPanel({ m, index }: { m: ChatMessage; index: number }) {
         }}
         className="max-h-80 overflow-y-auto overscroll-contain border-t px-3 py-2 text-text-2"
       >
-        {open && <Markdown text={m.reasoningContent} />}
+        {open && <Markdown text={readableReasoning(m.reasoningContent)} />}
       </div>
     </details>
   );

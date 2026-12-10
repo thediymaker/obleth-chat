@@ -51,6 +51,38 @@ export function gist(text: string | undefined, max = 160): string {
   const sentence = plain.match(/^(.{12,}?[.!?])(?=\s|$)/)?.[1] || plain;
   return sentence.length > max ? `${sentence.slice(0, max - 1).trimEnd()}…` : sentence;
 }
+/** Words for a tool the gateway ran by its name, such as `generate_image`. */
+function toolWords(name: string, query: string): string {
+  const n = name.toLowerCase();
+  if (/image|picture|draw/.test(n)) return "Making an image";
+  if (/search/.test(n)) return query ? `Searching the web: ${query}` : "Searching the web";
+  if (/fetch|url|page|browse|open|read/.test(n)) return "Reading a page";
+  return `Using ${name.replace(/[_-]+/g, " ").trim()}`;
+}
+
+/**
+ * A gateway's note that it ran a tool for the model, such as "🔎 Searching
+ * `generate_image`: {…}", in words: what the tool does, with a search's words but never
+ * a tool's raw arguments. Older gateways write the tool's name and its arguments; a
+ * label the gateway words itself is kept. Null for any other paragraph.
+ */
+export function gatewayStep(paragraph: string | undefined): string | null {
+  const text = String(paragraph || "").trim();
+  if (!text.startsWith("\u{1f50e}")) return null;
+  const named = /^\u{1f50e}\s*(?:Searching|Running)\s+`([^`\n]{1,80})`(?::\s*([\s\S]*?))?\s*…?$/u.exec(text);
+  if (named) {
+    const query = (named[2] || "").trim();
+    return `\u{1f50e} ${toolWords(named[1]!, /^[[{]/.test(query) ? "" : query)}`;
+  }
+  const label = text.replace(/\s*[[{][\s\S]*$/, "").trim();
+  return label.length > 2 ? label : "\u{1f50e} Using a tool";
+}
+
+/** Reasoning with each gateway tool note put into words (`gatewayStep`). */
+export function readableReasoning(text: string): string {
+  return text.replace(/(^|\n\n)(\u{1f50e}[^\n]*)(?=\n\n|$)/gu, (_, before: string, note: string) => before + (gatewayStep(note) ?? note));
+}
+
 /** The last sentences of a thought still being written. */
 export function latest(text: string | undefined, max = 260): string {
   const plain = String(text || "").replace(/```[\s\S]*?```/g, " ").replace(/[#*_`>]+/g, "").replace(/\s+/g, " ").trim();

@@ -110,6 +110,12 @@ function EmptyPreview({ id, space, bridge }: { id: string; space: Space; bridge:
         Your files are kept. Wake it here, or send a message and the assistant will.
       </PaneNote>
     );
+  if (space.appStarting)
+    return (
+      <PaneNote icon={Orbit} mark={<LogoLoader />} status title="Starting the app…">
+        Your workspace is awake. The project&apos;s server is starting again.
+      </PaneNote>
+    );
   return (
     <PaneNote icon={TerminalIcon} title="Nothing to preview yet">
       Ask for something to build, like “Build a site for my lab&apos;s reading group.” The running app appears here.

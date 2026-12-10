@@ -1391,13 +1391,19 @@ async fn file(
                 tracing::warn!("could not read an attached document: {error:#}");
                 ApiError::not_found()
             })?;
-        return crate::attachments::file_response(&name, &mime, files.body(data, key, most).await?);
+        return crate::attachments::file_response(
+            &name,
+            &mime,
+            false,
+            files.body(data, key, most).await?,
+        );
     };
     if sent_by_chat(&name, &mime) {
         // Streamed, not held.
         return crate::attachments::file_response(
             &name,
             &mime,
+            false,
             files.body(None, Some(key), most).await?,
         );
     }

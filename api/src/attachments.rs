@@ -672,33 +672,45 @@ async fn download(
     .await?;
     let (name, mime, data, key) = row.ok_or_else(ApiError::not_found)?;
     let body = s.store.files.body(data, key, MAX_FILE_BYTES).await?;
-    file_response(&name, &mime, body)
+    // The type is Chat's own: an image's checked header, a document's signature.
+    file_response(&name, &mime, true, body)
 }
 
-/// The type a stored file is served with. A `file` is always opaque bytes, whatever
-/// its name or contents, so an uploaded page or SVG never runs in the app's origin.
+/// The type a stored file is served with. An `image` or `document` has the type Chat
+/// gave it from its bytes when it was attached; a `file` is always opaque bytes,
+/// whatever its name or contents, so an uploaded page or SVG never runs in the app's
+/// origin.
 pub(crate) const SERVED_TYPE: &str =
     "CASE WHEN kind='file' THEN 'application/octet-stream' ELSE mime_type END";
 
-/// An attachment as a download, never rendered in the app's origin.
+/// A stored file as the browser gets it. With `may_open`, which only a type Chat
+/// decided from the file's bytes allows, a PDF or a PNG, JPEG, GIF or WebP image opens
+/// in place; anything else downloads, text as plain text (`files::served_type`). Either
+/// way the browser may not guess another type (`nosniff`) and the file is a sandboxed
+/// document with no script and nothing it may load, so an uploaded file never runs in
+/// the app's origin.
 pub(crate) fn file_response(
     name: &str,
     mime: &str,
+    may_open: bool,
     data: impl Into<Body>,
 ) -> Result<Response, ApiError> {
     let encoded_name: String = url::form_urlencoded::byte_serialize(name.as_bytes())
         .collect::<String>()
         .replace('+', "%20");
+    let (content_type, inline) = crate::files::served_type(mime);
     let mut response = Response::new(data.into());
     let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(crate::files::served_type(mime).0),
-    );
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(
         header::CONTENT_DISPOSITION,
         HeaderValue::from_str(&format!(
-            "attachment; filename=\"download\"; filename*=UTF-8''{encoded_name}"
+            "{}; filename=\"download\"; filename*=UTF-8''{encoded_name}",
+            if may_open && inline {
+                "inline"
+            } else {
+                "attachment"
+            }
         ))
         .map_err(|_| ApiError::internal())?,
     );

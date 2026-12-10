@@ -1462,11 +1462,17 @@ pub async fn stop_server(sb: &Sandboxes, sandbox: &Sandbox) {
     }
 }
 
-/// Stops the servers and removes the folders of projects whose chats were deleted in
-/// this sandbox's pod. Deleting a chat drops its workspace record with it, but a server
-/// it started keeps running and holds the port Chat gives the next new workspace. The
-/// pod is listed before the records are read, so a project created meanwhile is never
-/// taken for a deleted one: its record exists before its folder or server does.
+/// Removes the folders and checkpoints named, from the volume's root.
+pub(crate) const REMOVE_FOLDERS: &str =
+    "cd /workspace && for s in \"$@\"; do rm -rf -- \"$s\" \".obleth-checkpoints/$s.git\"; done";
+
+/// Stops the servers of projects that have no record in this sandbox's pod, and removes
+/// the folders of those whose record Chat deleted. Deleting a chat drops its workspace
+/// record with it, but a server it started keeps running and holds the port Chat gives
+/// the next new workspace. The pod is listed before the records are read, so a project
+/// created meanwhile is never taken for a deleted one: its record exists before its
+/// folder or server does. A folder that has no record and was never deleted through
+/// Chat, as after restoring an older database backup, stays.
 pub async fn forget_deleted(sb: &Sandboxes, sandbox: &Sandbox) {
     const LIST: &str = "cd /tmp && for f in obleth-*.pid; do [ -e \"$f\" ] && s=${f#obleth-} && echo \"${s%.pid}\"; done; \
         cd /workspace && for d in */; do [ -d \"$d\" ] && echo \"${d%/}\"; done; true";
@@ -1486,38 +1492,76 @@ pub async fn forget_deleted(sb: &Sandboxes, sandbox: &Sandbox) {
             return;
         }
     };
-    let known = match sb.slugs(sandbox.pod_id).await {
-        Ok(known) => known,
+    let records = async {
+        let known = sb.slugs(sandbox.pod_id).await?;
+        let released = sb.released_folders(sandbox.pod_id).await?;
+        anyhow::Ok((known, released))
+    };
+    let (known, released) = match records.await {
+        Ok(records) => records,
         Err(error) => {
             tracing::warn!("could not read a workspace's projects: {error:#}");
             return;
         }
     };
-    let mut gone: Vec<&str> = listed
-        .lines()
-        .filter(|s| is_slug(s) && !known.iter().any(|k| k == s))
-        .collect();
-    gone.sort_unstable();
-    gone.dedup();
-    if gone.is_empty() {
+    let (stop, remove) = deleted_projects(&listed, &known, &released);
+    if stop.is_empty() {
         return;
     }
     let [pid, port, kind, log] = [SERVER_PID, SERVER_PORT, SERVER_KIND, SERVER_LOG]
         .map(|path| path.replace("$OBLETH_SLUG", "$s"));
+    // The first argument lists the folders to remove; every project named after it has
+    // its server stopped.
     let script = format!(
-        "for s in \"$@\"; do pid=$(cat {pid} 2>/dev/null); [ -n \"$pid\" ] && kill -TERM -\"$pid\" 2>/dev/null; \
-         rm -f {pid} {port} {kind} {log}; rm -rf -- \"/workspace/$s\" \"/workspace/.obleth-checkpoints/$s.git\"; done"
+        "rem=\" $1 \"; shift; for s in \"$@\"; do pid=$(cat {pid} 2>/dev/null); [ -n \"$pid\" ] && kill -TERM -\"$pid\" 2>/dev/null; \
+         rm -f {pid} {port} {kind} {log}; case \"$rem\" in *\" $s \"*) rm -rf -- \"/workspace/$s\" \"/workspace/.obleth-checkpoints/$s.git\";; esac; done"
     );
-    let mut argv = vec!["sh", "-c", script.as_str(), "sh"];
-    argv.extend(gone.iter().copied());
+    let removing = remove.join(" ");
+    let mut argv = vec!["sh", "-c", script.as_str(), "sh", removing.as_str()];
+    argv.extend(stop.iter().map(String::as_str));
     match tokio::time::timeout(Duration::from_secs(60), sb.exec(sandbox, &argv, None)).await {
-        Ok(Ok(_)) => tracing::info!(
-            count = gone.len(),
-            "removed projects of deleted chats from a workspace"
-        ),
+        Ok(Ok(output)) if output.exit_code == Some(0) => {
+            sb.folders_removed(sandbox.pod_id, &remove).await;
+            tracing::info!(
+                stopped = stop.len(),
+                removed = remove.len(),
+                "cleared projects of deleted chats from a workspace"
+            );
+        }
+        Ok(Ok(_)) => tracing::warn!("could not remove projects of deleted chats"),
         Ok(Err(error)) => tracing::warn!("could not remove projects of deleted chats: {error:#}"),
         Err(_) => tracing::warn!("removing projects of deleted chats did not finish in time"),
     }
+}
+
+/// What to clear from a pod, given what it lists (server pid files and folders), the
+/// projects that have a record and the ones whose record Chat deleted: the projects
+/// whose server to stop, and those of them whose folder to remove. A server is stopped
+/// for every project without a record, because it holds a port. A folder is removed
+/// only when Chat deleted its record, listed or not, so its checkpoints go too.
+fn deleted_projects(
+    listed: &str,
+    known: &[String],
+    released: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let unknown = |slug: &&str| is_slug(slug) && !known.iter().any(|k| k == slug);
+    let mut remove: Vec<String> = released
+        .iter()
+        .map(String::as_str)
+        .filter(unknown)
+        .map(str::to_owned)
+        .collect();
+    remove.sort_unstable();
+    remove.dedup();
+    let mut stop: Vec<String> = listed
+        .lines()
+        .filter(unknown)
+        .map(str::to_owned)
+        .chain(remove.iter().cloned())
+        .collect();
+    stop.sort_unstable();
+    stop.dedup();
+    (stop, remove)
 }
 
 /// A project folder's name as Chat makes them: 16 lowercase letters and digits.
@@ -1561,6 +1605,25 @@ async fn logs(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_without_a_record_is_left_and_only_a_deleted_one_is_removed() {
+        let known = vec!["aaaaaaaaaaaaaaaa".to_owned()];
+        let released = vec!["cccccccccccccccc".to_owned(), "dddddddddddddddd".to_owned()];
+        // The pod lists a server and a folder for b, which has no record and was never
+        // deleted through Chat (a restored backup does not know it), and a folder for c.
+        let listed =
+            "bbbbbbbbbbbbbbbb\naaaaaaaaaaaaaaaa\nbbbbbbbbbbbbbbbb\ncccccccccccccccc\nnotes\n";
+        let (stop, remove) = deleted_projects(listed, &known, &released);
+        assert_eq!(remove, ["cccccccccccccccc", "dddddddddddddddd"]);
+        assert_eq!(
+            stop,
+            ["bbbbbbbbbbbbbbbb", "cccccccccccccccc", "dddddddddddddddd"]
+        );
+        // A project that has a record is never touched, even if a stale row names it.
+        let (stop, remove) = deleted_projects("aaaaaaaaaaaaaaaa\n", &known, &known);
+        assert!(stop.is_empty() && remove.is_empty());
+    }
 
     #[test]
     fn edits_map_to_the_page_they_affect() {

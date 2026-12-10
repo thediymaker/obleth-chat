@@ -1878,6 +1878,47 @@ async fn the_volume_of_a_deleted_account_is_deleted(pool: PgPool) {
     assert!(deleted, "{:?}", kube.seen());
 }
 
+/// A folder gets on the list of folders to remove in one way: its workspace's record was
+/// deleted, here with its chat. Chat removes no folder for having no record. The list is
+/// forgotten with the person's pod record, whose volume goes as a whole.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_deleted_chats_folder_is_recorded_for_removal(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    kube.set_volumes(&[POD_SLUG]);
+    let (app, sandboxes) = app_with(pool.clone(), Some(DOMAIN), Some(kube.clone())).await;
+    login(&app).await;
+    let conversation = workspace(&pool, 3000, "stopped").await;
+    let (folder, pod, owner): (String, Uuid, Uuid) = sqlx::query_as(
+        "SELECT s.slug, s.pod_id, c.owner_id FROM sandboxes s JOIN conversations c ON c.id=s.conversation_id WHERE c.id=$1",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let released = || async {
+        sqlx::query_as::<_, (String, Uuid)>("SELECT slug, pod_id FROM sandbox_folders_released")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+    assert!(released().await.is_empty());
+    sqlx::query("DELETE FROM conversations WHERE id=$1")
+        .bind(conversation)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(released().await, [(folder, pod)]);
+
+    sqlx::query("DELETE FROM users WHERE id=$1")
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let deleted = reconcile_until(&sandboxes, || kube.volumes().is_empty()).await;
+    assert!(deleted, "{:?}", kube.seen());
+    assert!(released().await.is_empty());
+}
+
 /// A temporary chat the cleanup deletes, because its owner left it while a reply ran or
 /// it went quiet, stops the person's pod like a chat they deleted themselves.
 #[sqlx::test(migrations = "./migrations")]

@@ -444,6 +444,32 @@ impl Sandboxes {
         )
     }
 
+    /// The folders on this pod's volume whose workspace record Chat deleted, with
+    /// its chat or on its own. They are the only folders Chat removes: one that has
+    /// no record, as after restoring an older database backup, is left where it is.
+    pub(crate) async fn released_folders(&self, pod: Uuid) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT r.slug FROM sandbox_folders_released r WHERE r.pod_id=$1 \
+             AND NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.slug=r.slug) ORDER BY r.slug",
+        )
+        .bind(pod)
+        .fetch_all(&self.inner.pool)
+        .await?)
+    }
+
+    /// Forgets released folders once they are off the volume.
+    pub(crate) async fn folders_removed(&self, pod: Uuid, slugs: &[String]) {
+        if let Err(error) =
+            sqlx::query("DELETE FROM sandbox_folders_released WHERE pod_id=$1 AND slug=ANY($2)")
+                .bind(pod)
+                .bind(slugs)
+                .execute(&self.inner.pool)
+                .await
+        {
+            tracing::warn!("could not forget removed workspace folders: {error}");
+        }
+    }
+
     pub fn allowed(&self, user: &Identity) -> bool {
         self.inner.config.everyone || user.is_admin()
     }
@@ -750,30 +776,22 @@ impl Sandboxes {
         }
     }
 
-    /// Removes project folders whose conversation was deleted while the pod was away.
+    /// Removes the folders of workspaces that were deleted while the pod was away.
     async fn prune(&self, pod: Uuid, slug: &str) {
-        let known: Vec<String> =
-            match sqlx::query_scalar("SELECT slug FROM sandboxes WHERE pod_id=$1")
-                .bind(pod)
-                .fetch_all(&self.inner.pool)
-                .await
-            {
-                Ok(known) => known,
-                Err(_) => return,
-            };
-        let script = "cd /workspace || exit 0; for d in *; do \
-            case \"$d\" in *[!a-z0-9]*) continue;; esac; [ ${#d} -eq 16 ] && [ -d \"$d\" ] || continue; \
-            case \" $1 \" in *\" $d \"*) ;; *) rm -rf -- \"$d\";; esac; done; \
-            for r in .obleth-checkpoints/*.git; do [ -d \"$r\" ] || continue; d=${r#.obleth-checkpoints/}; d=${d%.git}; \
-            case \" $1 \" in *\" $d \"*) ;; *) rm -rf -- \"$r\";; esac; done";
-        let known = known.join(" ");
-        if let Err(error) = self
-            .inner
-            .kube
-            .exec(&pod_name(slug), &["sh", "-c", script, "sh", &known], None)
-            .await
-        {
-            tracing::warn!("could not prune workspace folders: {error:#}");
+        let released = match self.released_folders(pod).await {
+            Ok(released) if !released.is_empty() => released,
+            _ => return,
+        };
+        let mut argv = vec!["sh", "-c", tools::REMOVE_FOLDERS, "sh"];
+        argv.extend(released.iter().map(String::as_str));
+        match self.inner.kube.exec(&pod_name(slug), &argv, None).await {
+            Ok(output) if output.exit_code == Some(0) => {
+                self.folders_removed(pod, &released).await;
+            }
+            Ok(_) => tracing::warn!("could not remove the folders of deleted workspaces"),
+            Err(error) => {
+                tracing::warn!("could not remove the folders of deleted workspaces: {error:#}");
+            }
         }
     }
 
@@ -1068,6 +1086,11 @@ impl Sandboxes {
         // Volumes whose record Chat deleted: with the account, or by the retention.
         let released: Vec<String> = sqlx::query_scalar("SELECT slug FROM sandbox_volumes_released")
             .fetch_all(&mut *tx)
+            .await?;
+        // A folder released on a volume whose record went needs no record of its own:
+        // the volume goes as a whole.
+        sqlx::query("DELETE FROM sandbox_folders_released r WHERE NOT EXISTS (SELECT 1 FROM sandbox_pods p WHERE p.id=r.pod_id)")
+            .execute(pool)
             .await?;
         let mut listed: Vec<String> = Vec::new();
         for kind in ["pods", "persistentvolumeclaims"] {

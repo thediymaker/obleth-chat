@@ -902,7 +902,7 @@ const RETRY_WAIT: Duration = Duration::from_secs(1);
 const STEP_THINKING_BYTES: usize = 64 * 1024;
 const MAX_OVERTHINKS: u32 = 2;
 const OVERTHOUGHT: &str = "[Chat: you thought for a long time without writing anything, so that step was stopped. Stop planning everything up front. Take the next small step now, such as writing the first part of a file with write_file, then continue in parts and check as you go.]";
-/// Writes to one file, with nothing run in between, that count as a loop.
+/// Whole-file writes to one file, with nothing run in between, that count as a loop.
 const LOOP_WRITES: u32 = 4;
 /// Times a model may put back a version of a file it replaced before that
 /// counts as a loop.
@@ -934,6 +934,17 @@ impl LoopWatch {
             *self.reverts.entry(path.to_owned()).or_default() += 1;
         }
         seen.push(hash);
+    }
+
+    /// A file step that went through: a whole-file write counts towards a loop. An
+    /// edit, or a part added to a file written in parts, is a step forward.
+    fn step(&mut self, tool: &str, args: &Value) {
+        let Some(path) = args["path"].as_str() else {
+            return;
+        };
+        if tool == "write_file" && args["append"].as_bool() != Some(true) {
+            self.wrote(path, args["content"].as_str());
+        }
     }
 
     /// The model ran something, which is how it checks what it wrote.
@@ -2962,9 +2973,7 @@ async fn run_generation(
                     wrote = true;
                     unchecked = true;
                     let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
-                    if let Some(path) = args["path"].as_str() {
-                        watch.wrote(path, args["content"].as_str());
-                    }
+                    watch.step(&call.name, &args);
                 } else if matches!(
                     call.name.as_str(),
                     "run_command" | "run_in_terminal" | "start_server" | "experiment_run"
@@ -3377,6 +3386,34 @@ mod loop_watch_tests {
         assert!(w.looping().is_none());
         w.wrote("src/main.rs", Some("v9"));
         assert_eq!(w.looping().map(|(p, _)| p), Some("src/main.rs".to_string()));
+    }
+
+    /// Edits and a file written in parts are steps forward, and each write's preview
+    /// check already says whether it compiles: only whole-file rewrites count.
+    #[test]
+    fn loop_watch_lets_edits_and_parts_of_a_file_through() {
+        let mut w = LoopWatch::default();
+        let write = |content: &str| json!({"path":"src/App.tsx","content":content});
+        w.step("write_file", &write("v1"));
+        for i in 0..6 {
+            w.step(
+                "edit_file",
+                &json!({"path":"src/App.tsx","old_text":format!("a{i}"),"new_text":format!("b{i}")}),
+            );
+        }
+        assert!(w.looping().is_none());
+        for i in 0..6 {
+            w.step(
+                "write_file",
+                &json!({"path":"src/Chart.tsx","content":format!("part {i}"),"append":i > 0}),
+            );
+        }
+        assert!(w.looping().is_none());
+        // Whole-file rewrites with nothing run still do.
+        for i in 2..5 {
+            w.step("write_file", &write(&format!("v{i}")));
+        }
+        assert_eq!(w.looping().map(|(p, _)| p), Some("src/App.tsx".to_string()));
     }
 
     #[test]

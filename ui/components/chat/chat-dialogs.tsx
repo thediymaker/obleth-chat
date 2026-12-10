@@ -63,7 +63,7 @@ function DeleteDialog({ dialog, close }: { dialog: Extract<ChatDialog, { kind: "
       open
       onOpenChange={(o) => !o && close()}
       title="Delete this chat?"
-      text="This permanently deletes this chat from your account."
+      text="This permanently deletes this chat and its messages. If the chat has a workspace, its folder and the files in it go too. Work you synced to a project stays in the project."
       cancel="Keep chat"
       label="Delete chat"
       action={() => store.remove(dialog.id)}

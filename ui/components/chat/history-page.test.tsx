@@ -65,6 +65,8 @@ describe("All chats", () => {
     expect(exportButton).toBeEnabled();
     await userEvent.click(screen.getByRole("button", { name: "Delete" }));
     expect(await screen.findByText("Delete 3 chats?")).toBeInTheDocument();
+    // The dialog says what goes with a chat and what stays.
+    expect(screen.getByText(/workspace folder and the files in it go with it\. Work you synced to a project stays/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Delete chats" }));
     await waitFor(() => expect(request).toHaveBeenCalledWith("/api/conversations/bulk", { method: "POST", body: { ids: ["c0", "c1", "c2"], action: "delete" } }));
   });

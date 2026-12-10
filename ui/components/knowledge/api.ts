@@ -68,6 +68,10 @@ export interface SearchResult {
   saved?: boolean;
 }
 
+/** A reply's citations: `[n]` or `[n, m]`, and the `【n†…】` marks some models write
+ *  for the same thing. `citedNumbers` reads a match. */
+export const CITE = /\[(\d{1,2}(?:\s*,\s*\d{1,2})*)\]|【(\d{1,2})(?:†[^】]{0,40})?】/g;
+export const citedNumbers = (match: RegExpMatchArray | string[]) => (match[1] ?? match[2] ?? "").split(",").map((n) => Number(n.trim()));
 export const fileUrl = (id: string, page?: number | null) => `/api/knowledge/documents/${encodeURIComponent(id)}/file${page ? `#page=${page}` : ""}`;
 export const busy = (d: Pick<KnowledgeDocument, "status">) => d.status === "queued" || d.status === "processing";
 export const scopeLabel = (c: Pick<Collection, "scope" | "groupName">) => (c.scope === "everyone" ? "Everyone" : c.scope === "group" ? c.groupName || "Group" : "Personal");

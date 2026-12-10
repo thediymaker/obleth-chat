@@ -20,7 +20,7 @@ import { api } from "@/lib/api";
 import { count } from "@/lib/format";
 import { useFeature } from "@/lib/queries";
 import { cn } from "@/lib/utils";
-import { fileUrl, knowledgeKeys, MAX_PER_CHAT, scopeLabel, useCollections } from "./api";
+import { CITE, citedNumbers, fileUrl, knowledgeKeys, MAX_PER_CHAT, scopeLabel, useCollections } from "./api";
 
 const chatPath = (id: string) => `/api/conversations/${encodeURIComponent(id)}/knowledge`;
 
@@ -222,9 +222,9 @@ const searchingNow = (m: ReplyLike) => activity(m).find((e) => e.tool === "searc
 /** Where a numbered source opens: the file at its page, or the saved item in Library. */
 export const sourceHref = (s: SourceItem) => (s.saved ? `/library/${encodeURIComponent(s.documentId)}` : fileUrl(s.documentId, s.page));
 const escapeHtml = (text: string) => text.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
-const CITE = /\[(\d{1,2}(?:\s*,\s*\d{1,2})*)\]/g;
 
-/** Links each [n] in a reply's rendered HTML to its source. Leaves alone code,
+/** Links each [n] in a reply's rendered HTML to its source, and each 【n†…】 mark some
+ * models write instead, when n is one of its sources. Leaves alone code,
  * drawings, text that is already a link (a link inside a link is not HTML) and the
  * TeX kept beside rendered math. */
 export function citeHtml(html: string, m: ReplyLike): string {
@@ -241,8 +241,9 @@ export function citeHtml(html: string, m: ReplyLike): string {
         return part;
       }
       if (code) return part;
-      return part.replace(CITE, (whole, list: string) => {
-        const ns = list.split(",").map((n) => Number(n.trim()));
+      return part.replace(CITE, (...match: string[]) => {
+        const whole = match[0]!,
+          ns = citedNumbers(match);
         if (!ns.every((n) => items.has(n))) return whole;
         return ns
           .map((n) => {

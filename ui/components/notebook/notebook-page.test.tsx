@@ -246,6 +246,7 @@ test("suggested questions take turns between sources, and notes list what they c
   expect(suggestions(n)).toEqual(["Where does throughput flatten?", "Q2a", "Which models were tried?", "Q2b"]);
   expect(noteBody("No citations here.", [])).toBe("No citations here.");
   expect(noteBody("A [2] and B [1, 2].", [{ n: 1, name: "a.pdf" }, { n: 2, name: "b.pdf", page: 3 }, { n: 3, name: "c.pdf" }])).toBe("A [2] and B [1, 2].\n\nSources\n[1] a.pdf\n[2] b.pdf, page 3");
+  expect(noteBody("A【2†L1-L3】.", [{ n: 1, name: "a.pdf" }, { n: 2, name: "b.pdf" }])).toBe("A【2†L1-L3】.\n\nSources\n[2] b.pdf");
 });
 
 // ---- Make from the sources ----

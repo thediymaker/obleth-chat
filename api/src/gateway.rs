@@ -615,7 +615,7 @@ impl Gateway {
                     context_window,
                     supports_vision: takes_images(info),
                     supports_function_calling: bool_field("supports_function_calling"),
-                    supports_reasoning: bool_field("supports_reasoning"),
+                    supports_reasoning: reasons(entry, info),
                     healthy: bool_field("healthy"),
                 },
             });
@@ -669,6 +669,26 @@ impl Gateway {
         Ok(models)
     }
 }
+/// Whether a model can think, from the gateway's `reasoning` object (on the listing
+/// entry or in its model info): `unsupported` cannot, `mapped` can. Older gateways
+/// sent `supports_reasoning` instead. A model passed through as is says neither,
+/// and stays unknown.
+fn reasons(entry: &Value, info: Option<&Value>) -> Option<bool> {
+    let reasoning = entry
+        .get("reasoning")
+        .or_else(|| info.and_then(|v| v.get("reasoning")));
+    match reasoning
+        .and_then(|r| r.get("mode"))
+        .and_then(Value::as_str)
+    {
+        Some("unsupported") => Some(false),
+        Some("mapped") => Some(true),
+        _ => info
+            .and_then(|v| v.get("supports_reasoning"))
+            .and_then(Value::as_bool),
+    }
+}
+
 /// Seconds since the epoch.
 fn now() -> Result<u64, ApiError> {
     Ok(SystemTime::now()

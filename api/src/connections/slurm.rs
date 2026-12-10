@@ -435,16 +435,28 @@ impl Client {
         if let Some(v) = &self.version {
             return Ok(v.clone());
         }
+        // Only a server that has none of the versions is told so: any other answer says
+        // what is wrong, such as slurmrestd being down or failing.
+        let mut failed = None;
         for v in VERSIONS {
-            if let Ok((200, _)) = self
+            match self
                 .send(reqwest::Method::GET, &format!("slurm/{v}/ping"), None)
-                .await
+                .await?
             {
-                self.version = Some(v.into());
-                return Ok(v.into());
+                // A version that refuses the token is there: the call says why.
+                (200 | 401 | 403 | 511, _) => {
+                    self.version = Some(v.into());
+                    return Ok(v.into());
+                }
+                (404, _) => {}
+                (status, _) => {
+                    failed = Some(format!(
+                        "slurmrestd answered HTTP {status} when Chat asked for its API version"
+                    ))
+                }
             }
         }
-        Err(not_offered())
+        Err(failed.unwrap_or_else(not_offered))
     }
 
     /// Calls the scheduler (slurmctld) part of the API.
@@ -715,6 +727,7 @@ impl Client {
             let query = url::form_urlencoded::Serializer::new(String::new())
                 .append_pair("users", &self.user)
                 .append_pair("state", state)
+                .append_pair("skip_steps", "true")
                 .finish();
             let data = self.call_db(&format!("jobs?{query}")).await?;
             jobs.extend(data["jobs"].as_array().cloned().unwrap_or_default());
@@ -723,18 +736,41 @@ impl Client {
         Ok(jobs)
     }
 
-    /// The person's jobs that ended in the last `days` days, the most recent end first.
-    async fn finished_jobs(&mut self, days: i64) -> Result<Vec<Value>, String> {
-        let since = chrono::Utc::now().timestamp() - days * 86_400;
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("users", &self.user)
-            .append_pair("start_time", &since.to_string())
-            .finish();
-        let data = self.call_db(&format!("jobs?{query}")).await?;
-        Ok(ended_since(
-            data["jobs"].as_array().cloned().unwrap_or_default(),
-            since,
-        ))
+    /// The person's latest `wanted` jobs that ended in the last `days` days, the most
+    /// recent end first. Accounting has no limit on how many jobs it sends, and a busy
+    /// person ends hundreds a day, so Chat asks for the last hour first and only then
+    /// for older stretches (WINDOWS), each without its steps, until it has enough.
+    async fn finished_jobs(&mut self, days: i64, wanted: usize) -> Result<Vec<Value>, String> {
+        let now = chrono::Utc::now().timestamp();
+        let since = now - days * 86_400;
+        let mut jobs: Vec<Value> = vec![];
+        let mut until = now;
+        for hours in WINDOWS {
+            let from = (now - hours * 3_600).max(since);
+            if from >= until {
+                break;
+            }
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("users", &self.user)
+                .append_pair("start_time", &from.to_string())
+                .append_pair("end_time", &until.to_string())
+                .append_pair("skip_steps", "true")
+                .finish();
+            let data = self.call_db(&format!("jobs?{query}")).await?;
+            // A job that ran across two stretches comes back in both.
+            for job in data["jobs"].as_array().into_iter().flatten() {
+                if !jobs.iter().any(|j| j["job_id"] == job["job_id"]) {
+                    jobs.push(job.clone());
+                }
+            }
+            if ended_since(jobs.clone(), since).len() >= wanted {
+                break;
+            }
+            until = from;
+        }
+        let mut ended = ended_since(jobs, since);
+        ended.truncate(wanted);
+        Ok(ended)
     }
 
     async fn jobs(&mut self, args: &Value) -> Result<String, String> {
@@ -786,7 +822,7 @@ impl Client {
         };
         if let Some(days) = args["finished_days"].as_i64() {
             let days = days.clamp(1, FINISHED_DAYS_MAX);
-            let finished = self.finished_jobs(days).await?;
+            let finished = self.finished_jobs(days, FINISHED_LISTED).await?;
             text.push_str(&format!("\n\nEnded in the last {days} days:\n"));
             if finished.is_empty() {
                 text.push_str("none");
@@ -1055,10 +1091,10 @@ impl Client {
         if let Some(jobs) = kept {
             return jobs;
         }
-        let Ok(ended) = self.finished_jobs(RECENT_DAYS).await else {
+        let Ok(ended) = self.finished_jobs(RECENT_DAYS, RECENT_LISTED).await else {
             return vec![];
         };
-        let jobs: Vec<Value> = ended.iter().take(10).map(own_job).collect();
+        let jobs: Vec<Value> = ended.iter().map(own_job).collect();
         let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
         if recent.len() >= RECENT_KEPT {
             recent.retain(|_, (at, _)| at.elapsed() < RECENT_FOR);
@@ -1260,8 +1296,12 @@ const ACTIVE: [&str; 2] = ["RUNNING", "PENDING"];
 /// How far back the Jobs tool may list finished jobs, and how many it lists.
 const FINISHED_DAYS_MAX: i64 = 30;
 const FINISHED_LISTED: usize = 20;
-/// The Clusters page lists jobs that ended this many days back.
+/// The Clusters page lists this many jobs that ended at most this many days back.
 const RECENT_DAYS: i64 = 7;
+const RECENT_LISTED: usize = 10;
+/// How far back, in hours, each request for ended jobs reaches: the next only when the
+/// ones before found too few.
+const WINDOWS: [i64; 5] = [1, 6, 24, 7 * 24, FINISHED_DAYS_MAX * 24];
 
 /// One of the person's jobs from the accounting database.
 /// One job as the scheduler describes it (GET job/{id}), in the shape of `own_job`.
@@ -1380,6 +1420,136 @@ fn time(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// slurmrestd v0.0.45 for alice, whose ended jobs are `ends` (seconds before now),
+    /// with accounting's time window; it records each query for jobs. `ping` is the
+    /// status every version's ping answers with.
+    async fn accounting(ends: Vec<i64>, ping: u16) -> (Client, Arc<Mutex<Vec<String>>>) {
+        use axum::{extract::RawQuery, routing::get, Json, Router};
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = asked.clone();
+        let now = chrono::Utc::now().timestamp();
+        let app = Router::new()
+            .route(
+                "/slurm/{version}/ping",
+                get(move |axum::extract::Path(v): axum::extract::Path<String>| async move {
+                    let status = if v == "v0.0.45" { ping } else { 404 };
+                    (axum::http::StatusCode::from_u16(status).unwrap(), Json(json!({})))
+                }),
+            )
+            .route(
+                "/slurmdb/v0.0.45/jobs",
+                get(move |RawQuery(query): RawQuery| async move {
+                    let query = query.unwrap_or_default();
+                    seen.lock().unwrap().push(query.clone());
+                    let param = |name: &str| {
+                        url::form_urlencoded::parse(query.as_bytes())
+                            .find(|(k, _)| k == name)
+                            .and_then(|(_, v)| v.parse::<i64>().ok())
+                    };
+                    if query.contains("state=") {
+                        return Json(json!({"jobs": []}));
+                    }
+                    let (from, until) = (param("start_time").unwrap_or(0), param("end_time").unwrap_or(i64::MAX));
+                    let jobs: Vec<Value> = ends
+                        .iter()
+                        .map(|ago| now - ago)
+                        .filter(|end| (from..=until).contains(end))
+                        .map(|end| json!({"job_id": end, "state": {"current": ["COMPLETED"]}, "time": {"end": end, "elapsed": 60}}))
+                        .collect();
+                    Json(json!({"jobs": jobs}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::new(
+            reqwest::Client::new(),
+            base.parse().unwrap(),
+            "alice".into(),
+            "t".into(),
+            None,
+        );
+        (client, asked)
+    }
+
+    #[tokio::test]
+    async fn ended_jobs_are_asked_for_an_hour_first_and_further_back_only_when_too_few() {
+        // A busy person, a job ending every three minutes for two days: the last hour
+        // holds the twenty listed, so that is all accounting is asked for.
+        let busy: Vec<i64> = (1..960).map(|n| n * 180).collect();
+        let (mut client, asked) = accounting(busy, 200).await;
+        let (_, text) = client
+            .call("jobs", &json!({"finished_days": 30}))
+            .await
+            .unwrap();
+        assert_eq!(text.matches("\n- ").count(), 20, "{text}");
+        let asked = asked.lock().unwrap().clone();
+        let ended: Vec<&String> = asked.iter().filter(|q| q.contains("start_time")).collect();
+        assert_eq!(ended.len(), 1, "{asked:?}");
+        assert!(
+            asked.iter().all(|q| q.contains("skip_steps=true")),
+            "{asked:?}"
+        );
+        let window = |q: &str| {
+            let at = |name: &str| {
+                url::form_urlencoded::parse(q.as_bytes())
+                    .find(|(k, _)| k == name)
+                    .unwrap()
+                    .1
+                    .parse::<i64>()
+                    .unwrap()
+            };
+            at("end_time") - at("start_time")
+        };
+        assert_eq!(window(ended[0]), 3_600);
+
+        // A quiet person: each request reaches further back, where the last one stopped.
+        let (mut client, asked) =
+            accounting(vec![2 * 86_400, 10 * 86_400, 20 * 86_400, 40 * 86_400], 200).await;
+        let (_, text) = client
+            .call("jobs", &json!({"finished_days": 30}))
+            .await
+            .unwrap();
+        assert_eq!(text.matches("\n- ").count(), 3, "{text}");
+        let asked = asked.lock().unwrap().clone();
+        let ended: Vec<&String> = asked.iter().filter(|q| q.contains("start_time")).collect();
+        assert_eq!(ended.len(), 5, "{asked:?}");
+        assert_eq!(
+            ended.iter().map(|q| window(q)).collect::<Vec<_>>(),
+            [3_600, 5 * 3_600, 18 * 3_600, 6 * 86_400, 23 * 86_400]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_server_is_named_as_failing_and_only_missing_versions_as_missing() {
+        let (mut client, _) = accounting(vec![], 502).await;
+        let error = client.call("jobs", &json!({})).await.unwrap_err();
+        assert_eq!(
+            error,
+            "slurmrestd answered HTTP 502 when Chat asked for its API version"
+        );
+        let (mut client, _) = accounting(vec![], 404).await;
+        assert_eq!(
+            client.call("jobs", &json!({})).await.unwrap_err(),
+            not_offered()
+        );
+        // Nothing listens there.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = format!("http://{}/", listener.local_addr().unwrap());
+        drop(listener);
+        let mut client = Client::new(
+            reqwest::Client::new(),
+            closed.parse().unwrap(),
+            "alice".into(),
+            "t".into(),
+            None,
+        );
+        assert_eq!(
+            client.call("jobs", &json!({})).await.unwrap_err(),
+            "Could not reach slurmrestd"
+        );
+    }
 
     #[test]
     fn finished_jobs_are_those_that_ended_in_the_window_latest_first() {

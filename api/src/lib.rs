@@ -1013,6 +1013,16 @@ fn record(activity: &mut Vec<Value>, entry: &Value, new: bool) {
     }
 }
 
+/// Whether the model gave nothing: no answer, no thinking and no step of its own.
+/// The sources and memories Chat adds before the model starts are not the model's.
+fn said_nothing(content: &str, reasoning: &str, activity: &[Value]) -> bool {
+    content.trim().is_empty()
+        && reasoning.is_empty()
+        && activity
+            .iter()
+            .all(|e| matches!(e["kind"].as_str(), Some("sources" | "recalled")))
+}
+
 fn emit(tx: &mut Option<mpsc::Sender<Result<Event, Infallible>>>, name: &str, data: Value) {
     // A slow or disconnected browser must never hold up model consumption.
     // Closing this subscriber makes it reconcile from durable checkpoints.
@@ -3064,7 +3074,7 @@ async fn run_generation(
         }
         let trimmed = content.trim_end().len();
         content.truncate(trimmed);
-        if content.is_empty() && reasoning_content.is_empty() && activity.is_empty() {
+        if said_nothing(&content, &reasoning_content, &activity) {
             Err(TurnEnd::from(
                 "The model returned an empty response. Retry or choose a different model.",
             ))
@@ -3359,6 +3369,20 @@ async fn run_generation(
 #[cfg(test)]
 mod loop_watch_tests {
     use super::*;
+
+    #[test]
+    fn a_reply_with_only_the_sources_and_memories_chat_added_said_nothing() {
+        let given = [
+            json!({"id":"knowledge","kind":"sources","status":"completed"}),
+            json!({"id":"memory-recalled","kind":"recalled","status":"completed"}),
+        ];
+        assert!(said_nothing("", "", &[]));
+        assert!(said_nothing("", "", &given));
+        assert!(!said_nothing("Hello", "", &given));
+        assert!(!said_nothing("", "Plan", &given));
+        let step = json!({"id":"call-1","tool":"fetch_url","status":"completed"});
+        assert!(!said_nothing("", "", &[given[0].clone(), step]));
+    }
 
     #[test]
     fn loop_watch_sees_two_versions_taking_turns() {

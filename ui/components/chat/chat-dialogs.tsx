@@ -19,6 +19,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { copyText } from "@/lib/clipboard";
 import { api } from "@/lib/api";
 import { attachmentUrl, describe } from "@/lib/chat/attachments";
+import { withoutContext } from "@/lib/chat/build-view";
 import { COMMENT_LIMIT, feedbackDetails, REASONS } from "@/lib/chat/feedback";
 import type { Dialog as ChatDialog } from "@/lib/chat/store";
 import type { Attachment, ShareInfo } from "@/lib/chat/types";
@@ -72,8 +73,10 @@ function DeleteDialog({ dialog, close }: { dialog: Extract<ChatDialog, { kind: "
 
 function EditDialog({ dialog, close }: { dialog: Extract<ChatDialog, { kind: "edit" }>; close: () => void }) {
   const store = useChat();
-  const [text, setText] = useState(dialog.content);
-  const form = useSubmit(() => store.forkAndSend(dialog.messageId, "edit", text));
+  // Selectors of elements pointed at in the preview stay hidden, and go with the edit.
+  const shown = withoutContext(dialog.content);
+  const [text, setText] = useState(shown);
+  const form = useSubmit(() => store.forkAndSend(dialog.messageId, "edit", text + dialog.content.slice(shown.length)));
   return (
     <FormDialog open onOpenChange={(o) => !o && close()} title="Edit and resend" description="Creates a new version in this chat. Previous versions remain available." className="sm:max-w-xl">
       <form className="grid gap-4" onSubmit={form.onSubmit}>

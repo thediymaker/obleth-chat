@@ -206,8 +206,10 @@ function Preview({ id, space, bridge, shown }: { id: string; space: Space; bridg
         setPicking(false);
         const element = pickedElement(data);
         if (element) {
-          // Into the message box, which shows it and takes the keys.
+          // Into the message box in words, which shows it and takes the keys; the
+          // selector goes with the message to the model only.
           store.draft = withPicked(store.draft, element);
+          store.picked = [...store.picked, element];
           store.emit();
         }
       }

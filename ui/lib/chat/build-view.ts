@@ -1,7 +1,7 @@
 // The Build view's two tools over the preview. Versions: every checkpoint the chat
 // made, oldest first, so the person can step the project back and forth. Point and
 // say: the element the person clicked in the preview, checked and put into words
-// for the message box.
+// for the message box, with its selector added for the model only.
 
 import type { Message } from "./types";
 
@@ -76,10 +76,63 @@ export function pickedElement(data: unknown): Picked | null {
   return { tag, selector, text: clip(el.text, 140), path: clip(el.path, 200), width: size(el.width), height: size(el.height) };
 }
 
-/** What goes into the message box: the element, then room for what to do with it. */
+/** Element kinds in words; any other tag is named as itself. */
+const KINDS: Record<string, string> = {
+  a: "link",
+  button: "button",
+  img: "image",
+  svg: "drawing",
+  canvas: "canvas",
+  input: "field",
+  textarea: "text box",
+  select: "menu",
+  label: "label",
+  h1: "heading",
+  h2: "heading",
+  h3: "heading",
+  h4: "heading",
+  h5: "heading",
+  h6: "heading",
+  p: "paragraph",
+  li: "list item",
+  ul: "list",
+  ol: "list",
+  table: "table",
+  tr: "table row",
+  td: "table cell",
+  th: "table heading",
+  nav: "navigation",
+  header: "header",
+  footer: "footer",
+  form: "form",
+  video: "video",
+};
+
+/** The element as a person would name it: the “Download CSV” button. */
+const named = (el: Picked) => `the ${el.text ? `“${el.text}” ` : ""}${KINDS[el.tag] || `\`${el.tag}\` element`}`;
+
+/** What goes into the message box: the element in words, then room for what to do with it. */
 export function pickedText(el: Picked): string {
   const where = el.path && el.path !== "/" ? ` on \`${el.path}\`` : "";
-  return `In the preview${where}, the \`${el.tag}\`${el.text ? ` “${el.text}”` : ""} (\`${el.selector}\`): `;
+  return `In the preview${where}, ${named(el)}: `;
+}
+
+const CONTEXT = "[Pointed at in the preview: ";
+
+/**
+ * The message as the model gets it: with each element still named in it, a last line
+ * with its selector, so the model can find it in the code. The transcript leaves those
+ * lines out (`withoutContext`).
+ */
+export function withContext(text: string, picked: Picked[]): string {
+  const lines = picked.filter((el) => text.includes(named(el))).map((el) => `${CONTEXT}${named(el)}, \`${el.selector}\`]`);
+  return lines.length ? `${text}\n\n${[...new Set(lines)].join("\n")}` : text;
+}
+
+/** A message without the selector lines `withContext` added at its end. */
+export function withoutContext(text: string): string {
+  const at = text.search(/\n\n\[Pointed at in the preview: [^\n]*\](?:\n\[Pointed at in the preview: [^\n]*\])*$/);
+  return at >= 0 ? text.slice(0, at) : text;
 }
 
 /** The message box after a pick: the element first, then whatever was already typed. */

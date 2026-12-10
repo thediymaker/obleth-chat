@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { pickedElement, pickedText, versionAt, versionLabels, versionsOf, withPicked } from "./build-view";
+import { pickedElement, pickedText, versionAt, versionLabels, versionsOf, withContext, withoutContext, withPicked } from "./build-view";
 import type { Message } from "./types";
 
 const reply = (id: string, activity: Record<string, unknown>[]): Message => ({ id, role: "assistant", content: "", createdAt: `2026-11-21T10:0${id}:00Z`, activity } as Message);
@@ -59,11 +59,23 @@ describe("point and say", () => {
     expect(pickedElement(null)).toBeNull();
     expect(pickedElement({ element: { tag: "p", selector: "p", text: "x".repeat(500) } })?.text).toHaveLength(140);
   });
-  it("puts the element into the message box ahead of what was typed", () => {
+  it("puts the element into the message box in words, ahead of what was typed", () => {
     const el = { tag: "button", selector: "#hero > button.cta", text: "Sign up", path: "/pricing", width: 120, height: 40 };
-    expect(pickedText(el)).toBe("In the preview on `/pricing`, the `button` “Sign up” (`#hero > button.cta`): ");
-    expect(pickedText({ ...el, text: "", path: "/" })).toBe("In the preview, the `button` (`#hero > button.cta`): ");
-    expect(withPicked("  make it bigger ", el)).toBe("In the preview on `/pricing`, the `button` “Sign up” (`#hero > button.cta`): make it bigger");
+    expect(pickedText(el)).toBe("In the preview on `/pricing`, the “Sign up” button: ");
+    expect(pickedText({ ...el, text: "", path: "/" })).toBe("In the preview, the button: ");
+    expect(pickedText({ ...el, tag: "a", text: "Docs", path: "" })).toBe("In the preview, the “Docs” link: ");
+    expect(pickedText({ ...el, tag: "section", text: "", path: "" })).toBe("In the preview, the `section` element: ");
+    expect(withPicked("  make it bigger ", el)).toBe("In the preview on `/pricing`, the “Sign up” button: make it bigger");
     expect(withPicked("", el)).toBe(pickedText(el));
+    for (const text of [pickedText(el), withPicked("x", el)]) expect(text).not.toContain("#hero");
+  });
+  it("gives the model the element's selector, which the transcript leaves out", () => {
+    const el = { tag: "button", selector: "#hero > button.cta", text: "Sign up", path: "/pricing", width: 120, height: 40 };
+    const other = { ...el, selector: "#footer > a", tag: "a", text: "Docs" };
+    const sent = withContext("In the preview on `/pricing`, the “Sign up” button: make it bigger", [el, other]);
+    expect(sent).toBe("In the preview on `/pricing`, the “Sign up” button: make it bigger\n\n[Pointed at in the preview: the “Sign up” button, `#hero > button.cta`]");
+    expect(withoutContext(sent)).toBe("In the preview on `/pricing`, the “Sign up” button: make it bigger");
+    expect(withContext("make it bigger", [])).toBe("make it bigger");
+    expect(withoutContext("A [Pointed at in the preview: x] in the middle stays")).toBe("A [Pointed at in the preview: x] in the middle stays");
   });
 });

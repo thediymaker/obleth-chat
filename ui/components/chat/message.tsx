@@ -37,6 +37,7 @@ import { MemoryCards } from "@/components/memory/memory-cards";
 import { conversationProjectId } from "@/components/projects/api";
 import { PersonAvatar } from "@/components/manage/kit";
 import { codeTitle, Markdown } from "./markdown-view";
+import { withoutContext } from "@/lib/chat/build-view";
 import { AppOffer, ModelOffer, PaperChanges, PaperOffer, ProjectOffer, QuestionCard, ResearchOffer, WorkspaceOffer } from "./question-cards";
 import { SteerForm, TurnAfter, TurnBefore } from "./turn-view";
 
@@ -386,7 +387,7 @@ function AnswerContent({ m, index }: { m: ChatMessage; index: number }) {
       }}
     >
       <Markdown
-        text={m.content}
+        text={m.role === "user" ? withoutContext(String(m.content || "")) : m.content}
         className={m.status === "streaming" && String(m.content || "").trim() ? "is-writing" : undefined}
         cite={cite}
         onSaveCode={canSave ? async (item) => store.saveFromChat({ ...item, title: item.title || codeTitle(item.body) }, index, await conversationProjectId(client, store.shared ? null : (store.active?.id ?? null))) : undefined}

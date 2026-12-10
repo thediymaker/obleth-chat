@@ -127,6 +127,9 @@ pub struct AppState {
     pub routines: routines::Running,
     /// What builds papers in people's workspaces (OBLETH_CHAT_PAPER_BUILD).
     pub paper_build: config::PaperBuild,
+    /// How long the model may write nothing before a turn stops waiting for it
+    /// (STALL_SECS; shorter only in tests).
+    pub stall: Duration,
 }
 impl AppState {
     pub fn new(auth: Auth, pool: PgPool, gateway: Option<Gateway>, max_streams: usize) -> Self {
@@ -149,6 +152,7 @@ impl AppState {
             wakeups: connections::wakeups::Wakeups::default(),
             routines: routines::Running::default(),
             paper_build: config::PaperBuild::default(),
+            stall: Duration::from_secs(STALL_SECS),
         }
     }
 }
@@ -1675,7 +1679,7 @@ async fn run_generation(
                 (None, None);
             let response = loop {
                 match tokio::time::timeout(
-                    Duration::from_secs(STALL_SECS),
+                    s.stall,
                     gateway.chat_escalating(&user, id, &payload, escalate, own_system),
                 )
                 .await
@@ -1719,9 +1723,9 @@ async fn run_generation(
             let mut heard = Instant::now();
             'outer: loop {
                 let chunk = tokio::select! {
-                    chunk=stream.next()=>match chunk {Some(chunk)=>{heard=Instant::now();chunk},None=>break},
+                    chunk=stream.next()=>match chunk {Some(chunk)=>chunk,None=>break},
                     _=checkpoint.tick()=>{
-                        if heard.elapsed() > Duration::from_secs(STALL_SECS) {
+                        if heard.elapsed() > s.stall {
                             return Err(TurnEnd::Stalled);
                         }
                         let total=content.len()+reasoning_content.len();
@@ -1775,6 +1779,11 @@ async fn run_generation(
                         }
                         gateway::Event::Chunk(v) => v,
                     };
+                    // Only what the model writes keeps the step from stalling: comments
+                    // and empty chunks an upstream sends while it waits do not.
+                    if gateway::progressed(&v) {
+                        heard = Instant::now();
+                    }
                     if resolved.model == "auto" && served.is_none() {
                         if let Some(model) = v
                             .get("model")

@@ -99,6 +99,10 @@ async fn fake_chat(
         .count();
     let failure = match mode.as_str() {
         "flaky" if attempts == 1 => Some((StatusCode::SERVICE_UNAVAILABLE, "upstream hiccup")),
+        // A proxy in front of the model that timed out waiting for it.
+        "timed-out-then-silent" if attempts == 1 => {
+            Some((StatusCode::from_u16(524).unwrap(), "a timeout occurred"))
+        }
         "down" => Some((StatusCode::SERVICE_UNAVAILABLE, "upstream hiccup")),
         "refused" => Some((StatusCode::BAD_REQUEST, "bad input")),
         _ => None,
@@ -109,6 +113,14 @@ async fn fake_chat(
     // Auto is the gateway's router: the stream names the model it chose.
     let served = (body["model"] == "auto").then_some("routed-model");
     let stream = async_stream::stream! {
+        // An upstream that keeps the connection open while it waits, and never writes.
+        if mode == "timed-out-then-silent" {
+            loop {
+                yield Ok::<_,Infallible>(Event::default().comment("keep-alive"));
+                yield Ok(Event::default().data(json!({"choices":[{"delta":{}}]}).to_string()));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
         if dropped {
             if !always {
                 yield Ok::<_,Infallible>(Event::default().data(json!({"choices":[{"delta":{"content":" and the rest."},"finish_reason":"stop"}]}).to_string()));
@@ -160,6 +172,13 @@ async fn fake_chat(
         .into_response()
 }
 async fn fixture(pool: PgPool) -> (Router, AppState, Fake, tokio::task::JoinHandle<()>) {
+    fixture_stalling(pool, None).await
+}
+/// The fixture, with turns that stop waiting after `stall` without output.
+async fn fixture_stalling(
+    pool: PgPool,
+    stall: Option<Duration>,
+) -> (Router, AppState, Fake, tokio::task::JoinHandle<()>) {
     let pem = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)
         .unwrap()
         .to_pkcs8_pem(Default::default())
@@ -197,6 +216,9 @@ async fn fixture(pool: PgPool) -> (Router, AppState, Fake, tokio::task::JoinHand
     .unwrap();
     let mut state = AppState::new(auth, pool, Some(gateway), 4);
     state.followups_enabled = false;
+    if let Some(stall) = stall {
+        state.stall = stall;
+    }
     (router(state.clone(), "branding".into()), state, fake, task)
 }
 fn req(method: &str, path: &str, body: Value, cookie: &str, csrf: &str) -> Request<Body> {
@@ -662,6 +684,52 @@ async fn a_gateway_failure_at_step_start_is_sent_again_like_a_drop(pool: PgPool)
             .count();
         assert_eq!(seen, requests, "{mode}");
     }
+    task.abort();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_model_that_keeps_the_connection_open_but_writes_nothing_stalls(pool: PgPool) {
+    let (app, state, fake, task) = fixture_stalling(pool, Some(Duration::from_secs(2))).await;
+    let (cookie, csrf, session) = login(&app, "test-admin").await;
+    let owner = Uuid::parse_str(session["user"]["id"].as_str().unwrap()).unwrap();
+    let id = conversation(&app, &cookie, &csrf).await;
+    let send = app.clone().oneshot(req(
+        "POST",
+        &format!("/api/conversations/{id}/messages"),
+        json!({"content":"timed-out-then-silent","model":"fixture-model"}),
+        &cookie,
+        &csrf,
+    ));
+    // The gateway's timeout is sent again; the stream that follows keeps the connection
+    // open with comments and empty chunks only, which must not count as the model writing.
+    let response = tokio::time::timeout(Duration::from_secs(30), send)
+        .await
+        .expect("the turn stops waiting")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), response.into_body().collect())
+        .await
+        .expect("the turn stops waiting")
+        .unwrap();
+    let saved = state
+        .store
+        .get(owner, Uuid::parse_str(&id).unwrap())
+        .await
+        .unwrap();
+    let reply = &saved.messages[1];
+    assert_eq!(reply.status, "error");
+    assert!(
+        reply
+            .error_message
+            .as_deref()
+            .is_some_and(|e| e.starts_with("The model sent nothing for")),
+        "{:?}",
+        reply.error_message
+    );
+    assert_eq!(
+        fake.seen.lock().unwrap().len(),
+        2,
+        "the 524 was sent again once"
+    );
     task.abort();
 }
 

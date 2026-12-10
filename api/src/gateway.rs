@@ -937,6 +937,31 @@ fn server_failure(error: &Value) -> bool {
     code.is_some_and(|c| (500..600).contains(&c))
 }
 
+/// Whether a stream chunk carries something the model wrote: text, thinking, a tool
+/// call, its finish or its usage. Keep-alive chunks with an empty delta, which some
+/// upstreams send while they wait, do not.
+pub fn progressed(chunk: &Value) -> bool {
+    let choice = &chunk["choices"][0];
+    let delta = &choice["delta"];
+    let written = |key: &str| match &delta[key] {
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        _ => false,
+    };
+    [
+        "content",
+        "reasoning_content",
+        "reasoning",
+        "reasoning_details",
+        "tool_calls",
+    ]
+    .iter()
+    .any(|key| written(key))
+        || !choice["finish_reason"].is_null()
+        || usage_of(chunk).is_some()
+}
+
 /// The usage a stream chunk reports, if any.
 pub fn usage_of(chunk: &Value) -> Option<&Value> {
     chunk.get("usage").filter(|u| u.is_object())

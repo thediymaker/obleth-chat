@@ -9,7 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Slider } from "@/components/ui/slider";
 import { Pill } from "@/components/manage/kit";
-import { EFFORT_DESCRIPTIONS, EFFORTS, effortLabel } from "@/lib/chat/composer";
+import { EFFORT_DESCRIPTIONS, EFFORTS, effortLabel, effortTag } from "@/lib/chat/composer";
 import { chooserModels } from "@/lib/chat/model-choices";
 import { cn } from "@/lib/utils";
 import { useChat } from "./chat-provider";
@@ -27,7 +27,7 @@ export function EffortControl() {
           Thinking effort
         </label>
         <span className="text-xs font-medium text-blue" aria-hidden="true">
-          {store.reasoningEffort === "high" ? "Warp speed" : ""}
+          {effortTag(store.reasoningEffort)}
         </span>
       </div>
       <Slider

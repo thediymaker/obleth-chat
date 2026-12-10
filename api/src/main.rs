@@ -213,6 +213,7 @@ async fn main() -> Result<()> {
     ));
     tokio::spawn(obleth_chat::retention::temporary_worker(
         state.store.clone(),
+        state.sandboxes.clone(),
         state.shutdown.clone(),
     ));
     let mut maintenance = tokio::spawn(obleth_chat::retention::worker(

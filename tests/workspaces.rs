@@ -1713,6 +1713,48 @@ async fn deleting_the_last_workspace_deletes_the_pod_and_the_volume(pool: PgPool
     assert_eq!(chats, 1);
 }
 
+/// A temporary chat the cleanup deletes, because its owner left it while a reply ran or
+/// it went quiet, stops the person's pod like a chat they deleted themselves.
+#[sqlx::test(migrations = "./migrations")]
+async fn the_cleanup_of_a_left_temporary_chat_stops_the_pod_and_keeps_the_volume(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    kube.set_pod(Some("127.0.0.1"));
+    let (_app, sandboxes) = app_with(pool.clone(), Some(DOMAIN), Some(kube.clone())).await;
+    let chat = workspace(&pool, 3000, "running").await;
+    sqlx::query("UPDATE conversations SET temporary=TRUE, left_at=NOW() WHERE id=$1")
+        .bind(chat)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let store = obleth_chat::store::Store::new(pool.clone());
+    obleth_chat::retention::sweep_temporary_once(&store, Some(&sandboxes)).await;
+    let pod_deleted = || {
+        kube.seen().contains(&format!(
+            "DELETE /api/v1/namespaces/nowhere/pods/sbx-{POD_SLUG}"
+        ))
+    };
+    for _ in 0..50 {
+        if pod_deleted() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(pod_deleted(), "{:?}", kube.seen());
+    let status: String = sqlx::query_scalar("SELECT status FROM sandbox_pods")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "stopped");
+    assert!(
+        !kube
+            .seen()
+            .iter()
+            .any(|r| r.contains("persistentvolumeclaims/")),
+        "{:?}",
+        kube.seen()
+    );
+}
+
 /// Deleting the chat that was the person's last workspace stops their pod at once, as
 /// going idle would, and keeps the volume; with another chat's workspace still in it,
 /// the pod keeps running.

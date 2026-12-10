@@ -91,6 +91,21 @@ Limits:
 EOF
 }
 
+# Says which images an install runs: those of the release the manifests name. A
+# checkout that isn't that release, such as dev or a branch, still gets them.
+say_images() {
+  local images release
+  images=$(grep -ohE 'ghcr\.io/thediymaker/obleth-chat/chat(-ui)?:[^ "]+' "$@" | sort -u | tr '\n' ' ')
+  release=$(grep -ohE 'ghcr\.io/thediymaker/obleth-chat/chat:[^ "]+' "$@" | head -n1)
+  release=${release##*:}
+  echo "Deploying Chat $release: ${images% }"
+  if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
+    [ "$(git describe --tags --exact-match HEAD 2>/dev/null)" != "$release" ]; then
+    echo "  This checkout isn't release $release, but it still deploys that release's images."
+    echo "  To run another build, see Your own builds: https://www.obleth.com/docs/run-chat/install"
+  fi
+}
+
 setup_docker() {
   need curl "to check that Chat started."
   local compose
@@ -142,6 +157,7 @@ setup_docker() {
   env_put OBLETH_CHAT_GATEWAY_SIGNING_KEY_FILE "$key"
 
   local files=(--env-file "$env" -f deploy/compose.yaml)
+  say_images deploy/compose.yaml
   $compose "${files[@]}" pull
   $compose "${files[@]}" up -d
 
@@ -282,6 +298,7 @@ setup_kubernetes() {
   if [ -n "$sandboxes" ] && [ "$sandboxes" != "$namespace" ]; then
     render deploy/k8s-workspaces.yaml | kubectl apply -f -
   fi
+  say_images deploy/k8s.yaml
   render deploy/k8s.yaml | kubectl apply -f -
   kubectl "${ns[@]}" rollout status deployment/obleth-chat-ui --timeout=300s
   kubectl "${ns[@]}" rollout status deployment/obleth-chat --timeout=300s

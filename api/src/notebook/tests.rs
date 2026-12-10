@@ -787,6 +787,86 @@ async fn a_thinking_notebook_model_is_asked_to_think_little_and_a_guide_it_canno
     db.close().await;
 }
 
+#[tokio::test]
+async fn naming_another_notebook_model_keeps_the_clock_and_tries_failed_guides_again() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let admin = person(pool, "root").await;
+    let ana = person(pool, "ana").await;
+    let p = project(pool, ana, None).await;
+    let c = collection(pool, ana, None, Some(p)).await;
+    let first = save_settings(pool, admin, Some("thinker".into()))
+        .await
+        .unwrap();
+    let (thinker, thought) = stand_in("thinker", 200_000).await;
+    *thought.thinks.lock().unwrap() = Some((50_000, false));
+    let failed = document(pool, ana, c, "failed.pdf", &["text one"]).await;
+    guides::pass(pool, Some(&thinker)).await.unwrap();
+    // Indexed while the first model was named, not taken up before it changed.
+    let waiting = document(pool, ana, c, "waiting.pdf", &["text two"]).await;
+
+    let second = save_settings(pool, admin, Some("plain".into()))
+        .await
+        .unwrap();
+    assert_eq!(second.model_set_at, first.model_set_at, "the clock is kept");
+    let (plain, seen) = stand_in("plain", 200_000).await;
+    *seen.answer.lock().unwrap() =
+        json!({"summary":"What the paper finds.","questions":["Why?"]}).to_string();
+    guides::pass(pool, Some(&plain)).await.unwrap();
+    let made: Vec<(Uuid, String, i16, Option<String>)> = sqlx::query_as(
+        "SELECT document_id, status, attempts, model FROM notebook_guides ORDER BY finished_at",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let ready = |doc: Uuid| (doc, "ready".to_owned(), 1, Some("plain".to_owned()));
+    assert!(made.contains(&ready(failed)), "{made:?}");
+    assert!(made.contains(&ready(waiting)), "{made:?}");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn the_owner_can_try_a_failed_guide_again() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let ana = person(pool, "ana").await;
+    let bo = person(pool, "bo").await;
+    let team = group(pool, &[ana, bo]).await;
+    let p = project(pool, ana, Some(team)).await;
+    let c = collection(pool, ana, Some(team), Some(p)).await;
+    name_model(pool, "notebook-model").await;
+    let (gateway, seen) = stand_in("notebook-model", 200_000).await;
+    *seen.thinks.lock().unwrap() = Some((50_000, false));
+    let doc = document(pool, ana, c, "a.pdf", &["text"]).await;
+    guides::pass(pool, Some(&gateway)).await.unwrap();
+    let state = || async {
+        sqlx::query_as::<_, (String, i16, Option<String>)>(
+            "SELECT status, attempts, error FROM notebook_guides WHERE document_id = $1",
+        )
+        .bind(doc)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(state().await.0, "failed");
+    // The guide is charged to the document's owner: only they try it again.
+    let refused = retry_guide(pool, bo, p, doc).await.unwrap_err();
+    assert_eq!(refused.0, axum::http::StatusCode::NOT_FOUND);
+    assert_eq!(state().await.0, "failed");
+    retry_guide(pool, ana, p, doc).await.unwrap();
+    assert_eq!(state().await, ("running".into(), 0, None));
+    *seen.thinks.lock().unwrap() = None;
+    *seen.answer.lock().unwrap() =
+        json!({"summary":"What the paper finds.","questions":["Why?"]}).to_string();
+    guides::pass(pool, Some(&gateway)).await.unwrap();
+    assert_eq!(state().await, ("ready".into(), 1, None));
+    db.close().await;
+}
+
 // ---- The setting ----
 
 #[tokio::test]

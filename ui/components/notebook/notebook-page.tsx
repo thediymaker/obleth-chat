@@ -44,6 +44,7 @@ import {
   type PageRead,
   readAgain,
   removeRead,
+  retryGuide,
   retryRead,
   type Source,
   setOnlySources,
@@ -252,6 +253,7 @@ function SourcesPane({ projectId, n }: { projectId: string; n: Notebook }) {
                   onReadAgain={g.mine && n.webPages ? () => pages(() => readAgain(projectId, d.id)) : undefined}
                   onDismiss={d.reading ? () => pages(() => removeRead(d.reading!.id)) : undefined}
                   onRetry={d.reading && n.webPages ? () => pages(() => retryRead(d.reading!.id)) : undefined}
+                  onGuideAgain={d.guide?.canRetry ? () => pages(() => retryGuide(projectId, d.id)) : undefined}
                 />
               ))}
             </ul>
@@ -338,6 +340,7 @@ function SourceRow({
   onReadAgain,
   onRetry,
   onDismiss,
+  onGuideAgain,
 }: {
   d: Source;
   open: boolean;
@@ -348,6 +351,8 @@ function SourceRow({
   onReadAgain?: () => void;
   onRetry?: () => void;
   onDismiss?: () => void;
+  /** Tries a failed guide again; only for the document's owner. */
+  onGuideAgain?: () => void;
 }) {
   const ready = d.status === "ready";
   const name = sourceName(d);
@@ -395,6 +400,18 @@ function SourceRow({
             </>
           ) : d.guide?.status === "running" ? (
             <p className="text-muted-foreground">A short guide to this source is being written.</p>
+          ) : d.guide?.status === "failed" ? (
+            <p className="text-muted-foreground">
+              No guide could be made for this source.{d.guide.error && <> {d.guide.error}</>}
+              {onGuideAgain && (
+                <>
+                  {" "}
+                  <button type="button" className="text-foreground underline-offset-2 hover:underline" onClick={onGuideAgain}>
+                    Try again
+                  </button>
+                </>
+              )}
+            </p>
           ) : ready ? (
             <p className="text-muted-foreground">No guide for this source.</p>
           ) : null}

@@ -100,6 +100,22 @@ pub(crate) async fn claim(
     Ok(claimed)
 }
 
+/// Puts failed guides back in the queue, all of them or one document's, for a fresh
+/// set of tries. Returns how many.
+pub(crate) async fn try_again<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    document: Option<Uuid>,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE notebook_guides SET status = 'running', attempts = 0, error = NULL, claimed_until = NOW(), finished_at = NULL
+         WHERE status = 'failed' AND ($1::uuid IS NULL OR document_id = $1)",
+    )
+    .bind(document)
+    .execute(db)
+    .await?
+    .rows_affected())
+}
+
 /// Why a guide was not made.
 #[derive(Debug)]
 pub(crate) enum Failure {

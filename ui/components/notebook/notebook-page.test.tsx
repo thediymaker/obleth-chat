@@ -172,6 +172,23 @@ test("the whole row with its chevron opens a source's guide", async () => {
   expect(screen.getByText("How a serving stack batches requests.")).toBeInTheDocument();
 });
 
+test("a failed guide says why to its owner, who can try it again", async () => {
+  const failed = { status: "failed" as const, error: "The Notebook model spent its whole allowance thinking and wrote no guide.", canRetry: true };
+  h.request.mockImplementation(async (path: string) => {
+    if (path === "/api/projects/p1/notebook/sources/cache/guide") return notebook({ collections: [{ ...notebook().collections[0]!, documents: [source("cache", { guide: { status: "running" } })] }] });
+    return notebook({ collections: [{ ...notebook().collections[0]!, documents: [source("cache", { guide: failed }), source("other", { guide: { status: "failed" } })] }] });
+  });
+  show("c1");
+  await userEvent.click(await screen.findByRole("button", { name: /other\.pdf/ }));
+  expect(screen.getByText("No guide could be made for this source.")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: /cache\.pdf/ }));
+  expect(screen.getByText(/spent its whole allowance thinking/)).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+  expect(h.request).toHaveBeenCalledWith("/api/projects/p1/notebook/sources/cache/guide", { method: "POST" });
+  expect(await screen.findByText("A short guide to this source is being written.")).toBeInTheDocument();
+});
+
 test("a clicked citation shows its quoted passage instead of opening the file", async () => {
   h.request.mockResolvedValue(notebook());
   show("c1");

@@ -1110,3 +1110,38 @@ async fn reads_left_by_a_stopped_replica_are_taken_up_then_failed() {
     assert_eq!(reads(pool, ana).await[0].1, "done");
     f.db.close().await;
 }
+
+// ---- Guides ----
+
+#[tokio::test]
+async fn a_failed_guide_shows_its_reason_and_try_again_to_the_owner_only() {
+    let Some(f) = fixture().await else { return };
+    let pool = &f.db.pool;
+    let ana = person(pool, "ana").await;
+    let bo = person(pool, "bo").await;
+    let team = group(pool, &[ana, bo]).await;
+    let p = project(pool, ana, Some(team)).await;
+    let c = collection(pool, ana, Some(team), Some(p)).await;
+    let doc = ready_document(pool, ana, c, "a.pdf", &["text"]).await;
+    sqlx::query("INSERT INTO notebook_guides (document_id, owner_id, status, attempts, error) VALUES ($1, $2, 'failed', 1, 'The model thought too long')")
+        .bind(doc)
+        .bind(ana)
+        .execute(pool)
+        .await
+        .unwrap();
+    let guide = |user: Uuid, name: &'static str| {
+        let s = f.s.clone();
+        async move {
+            let listed = view(&s, &crate::notebook::tests::identity(user, name), p)
+                .await
+                .unwrap();
+            listed["collections"][0]["documents"][0]["guide"].clone()
+        }
+    };
+    assert_eq!(
+        guide(ana, "ana").await,
+        json!({"status":"failed","error":"The model thought too long","canRetry":true})
+    );
+    assert_eq!(guide(bo, "bo").await, json!({"status":"failed"}));
+    f.db.close().await;
+}

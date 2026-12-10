@@ -12,6 +12,9 @@ export interface Guide {
   status: "running" | "ready" | "failed";
   summary?: string;
   questions?: string[];
+  /** Why it failed, and a way to try again: only for the document's owner, who is charged for it. */
+  error?: string | null;
+  canRetry?: boolean;
 }
 export interface Source extends KnowledgeDocument {
   ticked: boolean;
@@ -148,6 +151,7 @@ export const addressesOf = (text: string) =>
 export const addPages = (projectId: string, addresses: string[]) => api.request<Notebook>(`${notebookPath(projectId)}/pages`, { method: "POST", body: { addresses } });
 /** Reads a web page source again, keeping it and its tick. */
 export const readAgain = (projectId: string, documentId: string) => api.request<Notebook>(`${notebookPath(projectId)}/sources/${encodeURIComponent(documentId)}/read`, { method: "POST" });
+export const retryGuide = (projectId: string, documentId: string) => api.request<Notebook>(`${notebookPath(projectId)}/sources/${encodeURIComponent(documentId)}/guide`, { method: "POST" });
 export const retryRead = (id: string) => api.request<Notebook>(`/api/notebook/reads/${encodeURIComponent(id)}/retry`, { method: "POST" });
 export const removeRead = (id: string) => api.request(`/api/notebook/reads/${encodeURIComponent(id)}`, { method: "DELETE" });
 /** Adds the page a chat's browser tab shows now to a notebook: the chat's project's, or the one given. */

@@ -1357,15 +1357,42 @@ const CHECKPOINTS: &str = "export GIT_DIR=/workspace/.obleth-checkpoints/$OBLETH
     grep -qx '/uploads/' \"$GIT_DIR/info/exclude\" || echo '/uploads/' >> \"$GIT_DIR/info/exclude\"; \
     git() { command git -c user.name=obleth -c user.email=checkpoints@obleth.invalid -c core.quotepath=off \"$@\"; }";
 
+/// Prints `starter` while the project's page is still the starter's own (Vite's
+/// src/App.tsx or Next.js's app/page.tsx as in `templates`), so a checkpoint of it shows
+/// the empty starter page, else `own`.
+fn starter_page(templates: &str) -> String {
+    format!(
+        "s=own; for f in src/App.tsx:vite/src/App.tsx app/page.tsx:nextjs/app/page.tsx; do \
+         p=${{f%%:*}}; [ -f \"$p\" ] && cmp -s \"$p\" \"{templates}/${{f#*:}}\" && s=starter; done; echo $s"
+    )
+}
+
+/// A saved checkpoint: its id, git's one-line summary of the change, and whether the
+/// project's page was still the starter's.
+pub struct Saved {
+    pub sha: String,
+    pub stat: String,
+    pub starter: bool,
+}
+
+fn saved(out: &str) -> Option<Saved> {
+    let mut lines = out.lines();
+    let starter = lines.next()?.trim() == "starter";
+    let sha = lines.next()?.trim().to_owned();
+    let stat = lines
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_owned();
+    Some(Saved { sha, stat, starter })
+}
+
 /// Saves the project as it is now. None when nothing changed since the last one.
-pub async fn checkpoint(
-    sb: &Sandboxes,
-    sandbox: &Sandbox,
-    label: &str,
-) -> Option<(String, String)> {
+pub async fn checkpoint(sb: &Sandboxes, sandbox: &Sandbox, label: &str) -> Option<Saved> {
     let script = format!(
-        "{CHECKPOINTS}\ngit add -A >/dev/null 2>&1 && git commit -q -m \"$1\" >/dev/null 2>&1 || exit 3\n\
-         git rev-parse --short=12 HEAD && git show --shortstat --format= HEAD"
+        "{CHECKPOINTS}\ngit add -A >/dev/null 2>&1 && git commit -q -m \"$1\" >/dev/null 2>&1 || exit 3\n{}\n\
+         git rev-parse --short=12 HEAD && git show --shortstat --format= HEAD",
+        starter_page("/opt/templates")
     );
     match sh(
         sb,
@@ -1377,16 +1404,7 @@ pub async fn checkpoint(
     )
     .await
     {
-        Ok((out, _, Some(0))) => {
-            let mut lines = out.lines();
-            let sha = lines.next()?.trim().to_owned();
-            let stat = lines
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("")
-                .to_owned();
-            Some((sha, stat))
-        }
+        Ok((out, _, Some(0))) => saved(&out),
         _ => None,
     }
 }
@@ -1584,6 +1602,52 @@ mod tests {
         assert_eq!(tool_as_command("server_logs").unwrap().0, "server_logs");
         assert!(tool_as_command("start_servers.sh").is_none());
         assert!(tool_as_command("cargo build && ./start_server").is_none());
+    }
+
+    /// A checkpoint taken while the page is still the starter's says so; one with the
+    /// page changed, or with no starter page at all, does not.
+    #[test]
+    fn a_checkpoint_of_the_untouched_starter_page_is_marked() {
+        let root = std::env::temp_dir().join(format!("obleth-starter-{}", uuid::Uuid::new_v4()));
+        let templates = root.join("templates");
+        let project = root.join("project");
+        std::fs::create_dir_all(templates.join("vite/src")).unwrap();
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        let starter = "export default function App() { return <h1>Edit src/App.tsx</h1> }\n";
+        std::fs::write(templates.join("vite/src/App.tsx"), starter).unwrap();
+        let check = || {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(starter_page(templates.to_str().unwrap()))
+                .current_dir(&project)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        assert_eq!(check(), "own");
+        std::fs::write(project.join("src/App.tsx"), starter).unwrap();
+        std::fs::write(project.join("data.csv"), "day,temp\n1,30\n").unwrap();
+        assert_eq!(check(), "starter");
+        std::fs::write(
+            project.join("src/App.tsx"),
+            "export default () => <main/>\n",
+        )
+        .unwrap();
+        assert_eq!(check(), "own");
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let marked =
+            saved("starter\nabc123def456\n\n 17 files changed, 2327 insertions(+)\n").unwrap();
+        assert_eq!(
+            (marked.sha.as_str(), marked.starter),
+            ("abc123def456", true)
+        );
+        assert_eq!(marked.stat, "17 files changed, 2327 insertions(+)");
+        assert!(
+            !saved("own\nabc123def456\n 1 file changed\n")
+                .unwrap()
+                .starter
+        );
     }
 
     #[test]

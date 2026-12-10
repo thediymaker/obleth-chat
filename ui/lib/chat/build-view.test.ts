@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { pickedElement, pickedText, versionAt, versionsOf, withPicked } from "./build-view";
+import { pickedElement, pickedText, versionAt, versionLabels, versionsOf, withPicked } from "./build-view";
 import type { Message } from "./types";
 
 const reply = (id: string, activity: Record<string, unknown>[]): Message => ({ id, role: "assistant", content: "", createdAt: `2026-11-21T10:0${id}:00Z`, activity } as Message);
@@ -16,6 +16,23 @@ describe("versionsOf", () => {
       { sha: "bbbbbbb2", label: "Checkpoint 2", stat: "", at: "2026-11-21T10:02:00Z" },
     ]);
     expect(versionsOf(undefined)).toEqual([]);
+  });
+  it("numbers checkpoints across the chat, though each reply counts its own from 1", () => {
+    const turns = [
+      reply("1", [{ kind: "checkpoint", sha: "aaaaaaa1", summary: "Checkpoint 1" }, { kind: "checkpoint", sha: "aaaaaaa2", summary: "Checkpoint 2" }]),
+      reply("2", [{ kind: "checkpoint", sha: "bbbbbbb1", summary: "Checkpoint 1" }]),
+      reply("3", [{ kind: "checkpoint", sha: "ccccccc1", summary: "Checkpoint 1" }, { kind: "checkpoint", sha: "ccccccc2", summary: "Checkpoint 2" }]),
+    ];
+    expect(versionsOf(turns).map((v) => v.label)).toEqual(["Checkpoint 1", "Checkpoint 2", "Checkpoint 3", "Checkpoint 4", "Checkpoint 5"]);
+    expect(versionLabels(turns).get("ccccccc1")).toBe("Checkpoint 4");
+    expect(versionLabels(undefined).size).toBe(0);
+  });
+  it("names a checkpoint of the untouched starter page so, outside the count", () => {
+    const turns = [
+      reply("1", [{ kind: "checkpoint", sha: "aaaaaaa1", summary: "Checkpoint 1", starter: true }, { kind: "checkpoint", sha: "aaaaaaa2", summary: "Checkpoint 2" }]),
+      reply("2", [{ kind: "checkpoint", sha: "bbbbbbb1", summary: "Checkpoint 1" }]),
+    ];
+    expect(versionsOf(turns).map((v) => v.label)).toEqual(["Starter page", "Checkpoint 1", "Checkpoint 2"]);
   });
   it("is at the newest version unless one was restored", () => {
     const versions = versionsOf(messages);

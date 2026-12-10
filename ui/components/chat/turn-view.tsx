@@ -17,6 +17,7 @@ import { steerDraft } from "@/lib/chat/steer-draft";
 import { changeOf, FILE_TOOLS, filterOf, gist, isLive, runState, stagesOf, stats as statsOf, steerPlaceholder, stepMark, stepTime, browsing, TOOL_ICONS, workOf, type ChangeItem, type Row, type Stats, type Work } from "@/lib/chat/turn";
 import type { ActivityEntry, Message } from "@/lib/chat/types";
 import { cn } from "@/lib/utils";
+import { versionLabels } from "@/lib/chat/build-view";
 import { useChatStore } from "./chat-provider";
 import { NamedIcon } from "./icon";
 import { Markdown } from "./markdown-view";
@@ -445,9 +446,9 @@ function TraceRow({ r }: { r: Row }) {
           <Bookmark />
         </RailMark>
         <span className="min-w-0 flex-1 text-md">
-          {r.e.summary} saved <span className="text-faint">· {r.e.stat || "project saved"}</span>
+          {checkpointName(store, r.e)} saved <span className="text-faint">· {r.e.stat || "project saved"}</span>
         </span>
-        <button type="button" className="text-sm text-muted-foreground hover:text-foreground hover:underline" onClick={() => store.workspace.restoreCheckpoint(store.route.id, r.e.sha, r.e.summary || "")}>
+        <button type="button" className="text-sm text-muted-foreground hover:text-foreground hover:underline" onClick={() => store.workspace.restoreCheckpoint(store.route.id, r.e.sha, checkpointName(store, r.e))}>
           Restore
         </button>
       </li>
@@ -1087,6 +1088,11 @@ function ResultCard({ m, s }: { m: Message; s: Stats }) {
   );
 }
 
+/** A checkpoint's name as Versions numbers it across the chat. */
+function checkpointName(store: ReturnType<typeof useChatStore>, e: ActivityEntry) {
+  return versionLabels(store.active?.messages).get(String(e.sha || "")) || String(e.summary || "");
+}
+
 function Checkpoints({ s }: { s: Stats }) {
   const store = useChatStore();
   if (!s.checkpoints.length) return null;
@@ -1102,9 +1108,9 @@ function Checkpoints({ s }: { s: Stats }) {
       <div className="flex gap-2 overflow-x-auto pb-1">
         {list.map((c, i) => (
           <div key={c.id || i} className={cn("grid min-w-40 shrink-0 gap-0.5 rounded-md border px-2.5 py-2", i === list.length - 1 && "border-foreground/40")}>
-            <strong className="truncate text-sm font-medium">{c.summary}</strong>
+            <strong className="truncate text-sm font-medium">{checkpointName(store, c)}</strong>
             <small className="truncate text-xs text-muted-foreground">{c.stat || "Project saved"}</small>
-            <button type="button" className="justify-self-start text-xs text-muted-foreground hover:text-foreground hover:underline" onClick={() => store.workspace.restoreCheckpoint(store.route.id, c.sha, c.summary || "")}>
+            <button type="button" className="justify-self-start text-xs text-muted-foreground hover:text-foreground hover:underline" onClick={() => store.workspace.restoreCheckpoint(store.route.id, c.sha, checkpointName(store, c))}>
               {i === list.length - 1 ? "Restore this" : "Restore"}
             </button>
           </div>

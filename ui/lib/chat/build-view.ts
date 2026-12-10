@@ -7,7 +7,7 @@ import type { Message } from "./types";
 
 export interface Version {
   sha: string;
-  /** "Checkpoint 3". */
+  /** "Checkpoint 3", or "Starter page". */
   label: string;
   /** "2 files changed, 14 insertions(+)", or "". */
   stat: string;
@@ -15,21 +15,31 @@ export interface Version {
   at: string;
 }
 
-/** Every checkpoint in the chat, oldest first, once each. */
+/**
+ * Every checkpoint in the chat, oldest first, once each, numbered across the chat. Each
+ * reply names its own from "Checkpoint 1", so those names are not used. One saved while
+ * the project's page was still the starter's is the "Starter page".
+ */
 export function versionsOf(messages: Message[] | undefined): Version[] {
   const seen = new Set<string>();
   const out: Version[] = [];
+  let counted = 0;
   for (const m of messages || []) {
     if (m.role !== "assistant") continue;
     for (const e of m.activity || []) {
       const sha = typeof e.sha === "string" ? e.sha : "";
       if ((e.kind || e.type) !== "checkpoint" || !/^[0-9a-f]{7,64}$/.test(sha) || seen.has(sha)) continue;
       seen.add(sha);
-      out.push({ sha, label: String(e.summary || `Checkpoint ${out.length + 1}`), stat: String(e.stat || ""), at: m.createdAt || "" });
+      // Saved while the page was still the empty starter: named so, and not counted.
+      const label = e.starter === true ? "Starter page" : `Checkpoint ${++counted}`;
+      out.push({ sha, label, stat: String(e.stat || ""), at: m.createdAt || "" });
     }
   }
   return out;
 }
+
+/** Each checkpoint's name in the chat, by its id, for the places that show one reply's. */
+export const versionLabels = (messages: Message[] | undefined) => new Map(versionsOf(messages).map((v) => [v.sha, v.label]));
 
 /** Which version the project is at: the one restored to, or the newest. -1 with none. */
 export const versionAt = (versions: Version[], restored: string) => {

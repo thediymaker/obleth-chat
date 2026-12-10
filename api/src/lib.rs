@@ -2988,10 +2988,12 @@ async fn run_generation(
             if let (true, false, Some((sandbox, sandboxes))) = (wrote, broken, &running) {
                 checkpoints += 1;
                 let label = format!("Checkpoint {checkpoints}");
-                if let Some((sha, stat)) =
-                    sandbox::tools::checkpoint(sandboxes, sandbox, &label).await
-                {
-                    let entry = json!({"id":format!("checkpoint-{sha}"),"kind":"checkpoint","sha":sha,"summary":label,"stat":stat,"status":"completed","startedAt":chrono::Utc::now()});
+                if let Some(saved) = sandbox::tools::checkpoint(sandboxes, sandbox, &label).await {
+                    let sha = saved.sha;
+                    let mut entry = json!({"id":format!("checkpoint-{sha}"),"kind":"checkpoint","sha":sha,"summary":label,"stat":saved.stat,"status":"completed","startedAt":chrono::Utc::now()});
+                    if saved.starter {
+                        entry["starter"] = json!(true);
+                    }
                     record(&mut activity, &entry, true);
                     emit(&mut tx, "tool", entry);
                 }

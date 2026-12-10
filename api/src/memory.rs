@@ -16,7 +16,9 @@ use crate::audit::{self, Action, Target};
 use crate::worker::Start;
 use crate::{
     auth::Identity,
-    background::{identity_of, json_after_thinking, newest_within, settle, Claims, Failure},
+    background::{
+        identity_of, json_after_thinking, newest_within, settle, think_little, Claims, Failure,
+    },
     decisions::{self, Decisions},
     error::ApiError,
     gateway::{model_name, Gateway},
@@ -759,16 +761,16 @@ impl Pass<'_> {
             ),
             None => LEARN_PROMPT.to_owned(),
         };
-        let body = json!({
+        let mut body = json!({
             "model": self.model,
             "temperature": 0,
-            "max_tokens": 1200,
             "stream": false,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": input},
             ],
         });
+        think_little(&mut body, None, 1200);
         let response = self
             .gateway
             .complete(self.user, &body, MODEL_TIMEOUT)
@@ -1277,10 +1279,9 @@ async fn tag(
     .fetch_all(&pool)
     .await
     .unwrap_or_default();
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "temperature": 0,
-        "max_tokens": 300,
         "stream": false,
         "messages": [
             {"role": "system", "content": TAG_PROMPT},
@@ -1288,6 +1289,7 @@ async fn tag(
                 if topics.is_empty() { "(none yet)".to_owned() } else { topics.join(", ") })},
         ],
     });
+    think_little(&mut body, None, 300);
     let Ok(response) = gateway.complete(&user, &body, MODEL_TIMEOUT).await else {
         return;
     };

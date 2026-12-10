@@ -202,7 +202,12 @@ async fn a_supported_reading_whose_words_are_in_the_source_is_found_and_charged(
     assert_eq!(requests.len(), 1);
     let body = &requests[0];
     assert_eq!(body["model"], "check-model");
-    assert_eq!(body["max_tokens"], statement::ANSWER_TOKENS);
+    // Thinking as little as the model allows, with room for what it cannot skip.
+    assert_eq!(
+        body["max_tokens"],
+        statement::ANSWER_TOKENS + crate::background::THINKING_ROOM
+    );
+    assert_eq!(body["reasoning_effort"], "none");
     assert!(body["messages"][0]["content"]
         .as_str()
         .unwrap()

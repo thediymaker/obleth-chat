@@ -17,6 +17,7 @@ pub mod statement;
 mod tests;
 
 use crate::audit::{self, Action, Target};
+use crate::background::{cut_while_thinking, think_little};
 use crate::models::{self, ParameterOverrides};
 use crate::store::{self, Require};
 use crate::{
@@ -546,8 +547,16 @@ pub(crate) async fn check(ctx: &Context, id: Uuid, run: Uuid) -> Result<Done, St
         );
     }
     let context = sources::context(&reply, &words, AROUND);
-    let body = statement::request(&resolved.model, &words, &context, &passages);
-    let response = charged(pool, gateway, &owner, &resolved.model, &body).await?;
+    let mut body = statement::request(&resolved.model, &words, &context, &passages);
+    let most = think_little(
+        &mut body,
+        Some(&resolved.capabilities),
+        statement::ANSWER_TOKENS,
+    );
+    let response = charged(pool, gateway, &owner, &resolved.model, most, &body).await?;
+    if cut_while_thinking(&response) {
+        return Err("The model spent its whole allowance thinking and gave no reading. A check model that can answer without thinking suits checks better.".into());
+    }
     let answer = response["choices"][0]["message"]["content"]
         .as_str()
         .unwrap_or("");
@@ -596,6 +605,7 @@ async fn charged(
     gateway: &Gateway,
     user: &Identity,
     model: &str,
+    max_tokens: i32,
     body: &Value,
 ) -> Result<Value, String> {
     let generation = Uuid::new_v4();
@@ -609,7 +619,7 @@ async fn charged(
             user.id,
             generation,
             model,
-            statement::ANSWER_TOKENS,
+            max_tokens,
             body.to_string().len(),
             ASK_TIMEOUT.as_secs() as i64 + 60,
         )

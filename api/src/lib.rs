@@ -277,7 +277,7 @@ static CSP: std::sync::OnceLock<HeaderValue> = std::sync::OnceLock::new();
 /// Chat may frame its workspace previews, which live on their own origins, and hand
 /// a preview its entry ticket.
 /// What the web app draws from a reply, so models use it when it helps.
-const FORMATS_PROMPT: &str = "Chat shows your reply as Markdown and draws: math in $...$ or $$...$$ (KaTeX, with \\ce{} for chemistry); diagrams and charts in ```mermaid blocks (flowchart, sequence, class, state, ER, gantt, pie, xychart for bar and line charts, sankey, mindmap, timeline); molecules in ```smiles blocks, one SMILES per line, optionally followed by a name; drawings in ```svg blocks; and data in ```csv blocks, shown as a table. Use one when it shows something more clearly than prose.";
+const FORMATS_PROMPT: &str = "Chat shows your reply as Markdown and draws: math in $...$ or $$...$$ (KaTeX, with \\ce{} for chemistry); diagrams and charts in ```mermaid blocks (flowchart, sequence, class, state, ER, gantt, pie, xychart for bar and line charts, sankey, mindmap, timeline); molecules in ```smiles blocks, one molecule per line as its SMILES, then optionally a space and its name on that same line (CCO ethanol), never the name on a line of its own; drawings in ```svg blocks; and data in ```csv blocks, shown as a table. Use one when it shows something more clearly than prose.";
 
 fn content_security_policy(sandboxes: Option<&sandbox::Sandboxes>) -> HeaderValue {
     let previews = sandboxes.and_then(|sb| {

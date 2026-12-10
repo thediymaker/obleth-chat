@@ -556,6 +556,9 @@ async fn bulk(
 ) -> Result<StatusCode, ApiError> {
     let u = s.auth.require(&headers, true).await?;
     s.store.bulk(u.id, &body.ids, &body.action).await?;
+    if body.action == "delete" {
+        settle_deleted_chats(&s, u.id);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 #[derive(Deserialize)]
@@ -603,7 +606,19 @@ async fn delete(
 ) -> Result<StatusCode, ApiError> {
     let u = s.auth.require(&headers, true).await?;
     s.store.delete(u.id, id).await?;
+    settle_deleted_chats(&s, u.id);
     Ok(StatusCode::NO_CONTENT)
+}
+/// In the background, stops what chats just deleted ran in the person's workspace pod,
+/// and the pod when no chat has a workspace in it any more (`Sandboxes::chats_deleted`).
+fn settle_deleted_chats(s: &AppState, owner: Uuid) {
+    if let Some(sandboxes) = s.sandboxes.clone() {
+        tokio::spawn(async move {
+            if let Err(error) = sandboxes.chats_deleted(owner).await {
+                tracing::warn!(%owner, "could not stop what deleted chats ran: {error:#}");
+            }
+        });
+    }
 }
 /// The person left a temporary chat: it goes now, or once its reply has stopped.
 async fn leave(
@@ -613,6 +628,7 @@ async fn leave(
 ) -> Result<StatusCode, ApiError> {
     let u = s.auth.require(&headers, true).await?;
     s.store.leave_temporary(u.id, id).await?;
+    settle_deleted_chats(&s, u.id);
     // A reply still running stops now, not at its next check.
     s.wakeups
         .send(&s.store.pool, &lifecycle::stop_key(id))

@@ -347,6 +347,50 @@ impl Sandboxes {
             .await?;
         Ok(true)
     }
+
+    /// After some of the owner's chats were deleted, stops what was theirs alone: their
+    /// projects' dev servers, and their folders go as `tools::forget_deleted` takes them.
+    /// When no chat has a workspace in the pod any more and no paper builds there, the pod
+    /// stops as going idle does; the volume and its files stay.
+    pub async fn chats_deleted(&self, owner: Uuid) -> Result<()> {
+        let pool = &self.inner.pool;
+        let pod: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT id,slug FROM sandbox_pods WHERE owner_id=$1 AND status IN ('starting','running','error')",
+        )
+        .bind(owner)
+        .fetch_optional(pool)
+        .await?;
+        let Some((id, slug)) = pod else {
+            return Ok(());
+        };
+        let left = sqlx::query_as::<_, Sandbox>(&format!("{SELECT} WHERE s.pod_id=$1 LIMIT 1"))
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+        if let Some(sandbox) = left {
+            if sandbox.status == "running" {
+                tools::forget_deleted(self, &sandbox).await;
+            }
+            return Ok(());
+        }
+        // Marked stopped first, and only while still empty and unused by a paper build,
+        // so a workspace created or a build begun meanwhile keeps the pod.
+        let stopped: i64 = sqlx::query_scalar(
+            "WITH p AS (UPDATE sandbox_pods SET status='stopped',pod_ip=NULL WHERE id=$1 \
+             AND NOT EXISTS (SELECT 1 FROM sandboxes WHERE pod_id=$1) \
+             AND NOT EXISTS (SELECT 1 FROM paper_builds WHERE owner_id=$2 AND status='running' AND claimed_until>NOW()) \
+             RETURNING id) SELECT COUNT(*) FROM p",
+        )
+        .bind(id)
+        .bind(owner)
+        .fetch_one(pool)
+        .await?;
+        if stopped > 0 {
+            self.inner.kube.delete("pods", &pod_name(&slug)).await?;
+        }
+        Ok(())
+    }
+
     /// Whether the owner's workspace holds more than its storage size.
     pub fn full(&self, sandbox: &Sandbox) -> bool {
         sandbox

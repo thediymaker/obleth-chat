@@ -159,6 +159,10 @@ async fn serve_kube(kube: Arc<FakeKube>) -> (String, PathBuf) {
             get(|| async { Json(json!({"items": []})) }),
         )
         .route(
+            "/api/v1/namespaces/nowhere/persistentvolumeclaims/{name}",
+            axum::routing::delete(|| async { Json(json!({})) }),
+        )
+        .route(
             "/apis/metrics.k8s.io/v1beta1/namespaces/nowhere/pods",
             get(|State(kube): State<Arc<FakeKube>>| async move {
                 let items: Vec<Value> = kube.pods.lock().unwrap().iter().map(|p| json!({
@@ -1651,4 +1655,140 @@ async fn administrators_see_open_workspaces_stop_them_and_count_refusals(pool: P
             .await
             .unwrap();
     assert_eq!(audit, 1);
+}
+
+fn delete_request(path: &str, session: &(String, String)) -> Request<Body> {
+    Request::builder()
+        .method("DELETE")
+        .uri(path)
+        .header("host", "localhost:8085")
+        .header("origin", ORIGIN)
+        .header("cookie", &session.0)
+        .header("x-csrf-token", &session.1)
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// Deleting a chat's workspace on Compute deletes its folder, and with the person's last
+/// one, their pod and their volume too, as `Sandboxes::destroy` says.
+#[sqlx::test(migrations = "./migrations")]
+async fn deleting_the_last_workspace_deletes_the_pod_and_the_volume(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    let (app, _) = app_with(pool.clone(), Some(DOMAIN), Some(kube.clone())).await;
+    let admin = login(&app).await;
+    let conversation = workspace(&pool, 3000, "stopped").await;
+    let response = app
+        .clone()
+        .oneshot(delete_request(
+            &format!("/api/conversations/{conversation}/workspace"),
+            &admin,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let seen = kube.seen();
+    assert!(
+        seen.contains(&format!(
+            "DELETE /api/v1/namespaces/nowhere/pods/sbx-{POD_SLUG}"
+        )),
+        "{seen:?}"
+    );
+    assert!(
+        seen.contains(&format!(
+            "DELETE /api/v1/namespaces/nowhere/persistentvolumeclaims/sbx-{POD_SLUG}"
+        )),
+        "{seen:?}"
+    );
+    let pods: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sandbox_pods")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(pods, 0);
+    // The chat stays.
+    let chats: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversations WHERE id=$1")
+        .bind(conversation)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(chats, 1);
+}
+
+/// Deleting the chat that was the person's last workspace stops their pod at once, as
+/// going idle would, and keeps the volume; with another chat's workspace still in it,
+/// the pod keeps running.
+#[sqlx::test(migrations = "./migrations")]
+async fn deleting_the_last_chat_with_a_workspace_stops_the_pod_and_keeps_the_volume(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    kube.set_pod(Some("127.0.0.1"));
+    let (app, _) = app_with(pool.clone(), Some(DOMAIN), Some(kube.clone())).await;
+    let admin = login(&app).await;
+    let first = workspace(&pool, 3000, "running").await;
+    let owner: Uuid = sqlx::query_scalar("SELECT owner_id FROM conversations WHERE id=$1")
+        .bind(first)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let second = Uuid::new_v4();
+    sqlx::query("INSERT INTO conversations(id,owner_id,title,model) VALUES($1,$2,'Other','m')")
+        .bind(second)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sandboxes(id,conversation_id,owner_id,slug,pod_id,port) SELECT $1,$2,$3,'qrstuvwxyz012345',id,3001 FROM sandbox_pods")
+        .bind(Uuid::new_v4())
+        .bind(second)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let status = || async {
+        sqlx::query_scalar::<_, String>("SELECT status FROM sandbox_pods")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let pod_deleted = || {
+        kube.seen().contains(&format!(
+            "DELETE /api/v1/namespaces/nowhere/pods/sbx-{POD_SLUG}"
+        ))
+    };
+    let response = app
+        .clone()
+        .oneshot(delete_request(
+            &format!("/api/conversations/{first}"),
+            &admin,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(status().await, "running");
+    assert!(!pod_deleted(), "{:?}", kube.seen());
+
+    let response = app
+        .clone()
+        .oneshot(delete_request(
+            &format!("/api/conversations/{second}"),
+            &admin,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    for _ in 0..50 {
+        if pod_deleted() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(pod_deleted(), "{:?}", kube.seen());
+    assert_eq!(status().await, "stopped");
+    assert!(
+        !kube
+            .seen()
+            .iter()
+            .any(|r| r.contains("persistentvolumeclaims/")),
+        "{:?}",
+        kube.seen()
+    );
 }

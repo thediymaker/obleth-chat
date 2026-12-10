@@ -21,7 +21,7 @@ import { clock, effortLabel, NUDGE } from "@/lib/chat/composer";
 import { isPendingMessage, responseVersion } from "@/lib/chat/conversation-state";
 import { ratable } from "@/lib/chat/feedback";
 import type { ChatStore } from "@/lib/chat/store";
-import { appliesWork, gist, isLive, latest, readableReasoning } from "@/lib/chat/turn";
+import { appliesWork, gatewayStep, isLive, latest, readableReasoning } from "@/lib/chat/turn";
 import type { Message as ChatMessage } from "@/lib/chat/types";
 import { num, when, count, duration } from "@/lib/format";
 import { useSession } from "@/lib/session";
@@ -54,7 +54,12 @@ function IconButton({ label, onClick, children, pressed, disabled, ...rest }: { 
   );
 }
 
-/** The thinking row, closed: while it thinks, its latest sentence; after, how long it took and where it ended up. */
+/**
+ * The thinking row, closed: while it thinks, its latest sentence; after, how long it
+ * took. A finished reply shows none of the model's own words there: the end of its
+ * thinking is a note to itself ("We must not mention tools."), which reads as part of
+ * the answer. A tool the gateway ran last is still named, in Chat's words.
+ */
 const SUMMARY_TAIL = 2000;
 
 export function thinkingSummary(m: ChatMessage) {
@@ -65,7 +70,7 @@ export function thinkingSummary(m: ChatMessage) {
   // A gateway's tool notes read as words, never as the tool's arguments.
   const tail = readableReasoning(text.slice(-SUMMARY_TAIL)),
     last = tail.trim().split(/\n\s*\n/).at(-1) || tail;
-  return { now, label: now ? "Thinking" : ms ? `Thought for ${duration(ms)}` : "Thought", line: now ? latest(tail, 140) : gist(last, 140) };
+  return { now, label: now ? "Thinking" : ms ? `Thought for ${duration(ms)}` : "Thought", line: now ? latest(tail, 140) : gatewayStep(last) || "" };
 }
 
 function ThinkingPanel({ m, index }: { m: ChatMessage; index: number }) {

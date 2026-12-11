@@ -153,6 +153,29 @@ fn num(value: &Value) -> Option<i64> {
         _ => None,
     }
 }
+/// One entry of slurmrestd's `errors` as a sentence. `description` says what failed
+/// ("Batch job submission failed") and `error` says why ("Requested node configuration is
+/// not available"): both are kept, since the reason is what a person can act on.
+fn error_text(entry: &Value) -> String {
+    let part = |key: &str| {
+        text(entry.get(key).unwrap_or(&Value::Null))
+            .trim()
+            .to_string()
+    };
+    let (what, why) = (part("description"), part("error"));
+    // Slurm's name for an error number it has no text for
+    let why = if why == "Unspecified error" || why == "No error" {
+        String::new()
+    } else {
+        why
+    };
+    match (what.is_empty(), why.is_empty()) {
+        (_, true) => what,
+        (true, false) => why,
+        (false, false) if what.to_lowercase().contains(&why.to_lowercase()) => what,
+        (false, false) => format!("{what}: {why}"),
+    }
+}
 fn text(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -491,14 +514,7 @@ impl Client {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .map(|e| {
-                text(
-                    e.get("description")
-                        .filter(|d| !d.as_str().unwrap_or("").is_empty())
-                        .or(e.get("error"))
-                        .unwrap_or(&Value::Null),
-                )
-            })
+            .map(error_text)
             .filter(|e| !e.is_empty())
             .collect();
         match status {
@@ -1549,6 +1565,37 @@ mod tests {
             client.call("jobs", &json!({})).await.unwrap_err(),
             "Could not reach slurmrestd"
         );
+    }
+
+    #[test]
+    fn an_error_from_slurm_keeps_the_reason_beside_what_failed() {
+        // As slurmrestd 26.05 answers a job that asks for more memory than any node has
+        let refused = json!({"description": "Batch job submission failed", "error_number": 2014, "error": "Requested node configuration is not available", "source": "slurm_submit_batch_job()"});
+        assert_eq!(
+            error_text(&refused),
+            "Batch job submission failed: Requested node configuration is not available"
+        );
+        assert_eq!(
+            error_text(&json!({"description": "the job list is too large"})),
+            "the job list is too large"
+        );
+        assert_eq!(
+            error_text(&json!({"description": "", "error": "Invalid job id specified"})),
+            "Invalid job id specified"
+        );
+        assert_eq!(
+            error_text(
+                &json!({"description": "Could not parse the query", "error": "Unspecified error"})
+            ),
+            "Could not parse the query"
+        );
+        assert_eq!(
+            error_text(
+                &json!({"description": "Invalid partition name specified", "error": "Invalid partition name specified"})
+            ),
+            "Invalid partition name specified"
+        );
+        assert_eq!(error_text(&json!({})), "");
     }
 
     #[test]

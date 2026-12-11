@@ -90,6 +90,9 @@ describe("the App tab", () => {
     expect(screen.getByText(/curl http:\/\/localhost(:\d+)?\/api\/apps\/k7f3q2xm\/run/)).toHaveTextContent('-d \'{"question":"…"}\'');
     expect(await screen.findByText("Lab <pipeline>")).toBeInTheDocument();
     expect(screen.getByText("API · v2")).toBeInTheDocument();
+    // Runs are not removed after a time, so the card names no number of days.
+    expect(screen.getByText("The 10 latest runs are listed.")).toBeInTheDocument();
+    expect(screen.queryByText(/days/)).not.toBeInTheDocument();
   });
 
   it("a step from the palette goes after the selected one, saved at once, then edited in the panel", async () => {

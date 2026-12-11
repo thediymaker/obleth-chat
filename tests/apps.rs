@@ -592,6 +592,62 @@ async fn a_published_app_answers_on_its_chat_page_as_the_person_chatting(pool: P
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn an_old_run_stays_when_the_app_runs_again(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let admin = session(&pool, "admin").await;
+    let lab = project(&pool, admin.id).await;
+    let (status, created) = call(
+        &app,
+        &admin,
+        "POST",
+        &format!("/api/projects/{lab}/app"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["app"]["id"].as_str().unwrap().to_owned();
+    let path = format!("/api/apps/{id}");
+    let (status, saved) = call(
+        &app,
+        &admin,
+        "PUT",
+        &path,
+        json!({"name": "Assay Lab", "definition": definition("return 1;")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let test = format!("{path}/test");
+    let inputs = json!({"inputs": {"question": "Hi"}});
+    let (status, first) = call(&app, &admin, "POST", &test, inputs.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let first = first["runId"].as_str().unwrap().to_owned();
+
+    // The person comes back a year later and runs the app again.
+    sqlx::query("UPDATE app_runs SET started_at = NOW() - INTERVAL '400 days', finished_at = NOW() - INTERVAL '400 days' WHERE app_id = $1")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, second) = call(&app, &admin, "POST", &test, inputs).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+
+    let (_, runs) = call(&app, &admin, "GET", &format!("{path}/runs"), Value::Null).await;
+    let runs = runs["runs"].as_array().unwrap().clone();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(runs[1]["id"], first.as_str());
+    let (status, detail) = call(
+        &app,
+        &admin,
+        "GET",
+        &format!("{path}/runs/{first}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["run"]["inputs"]["question"], "Hi", "{detail}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn a_run_of_loops_inside_loops_stops_at_its_step_limit(pool: PgPool) {
     let app = fixture(&pool).await;
     let admin = session(&pool, "admin").await;

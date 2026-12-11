@@ -412,6 +412,50 @@ async fn many_syncs_fold_into_one_bundle(pool: PgPool) {
     assert_eq!(b.read("count.txt").as_deref(), Some("31\n"));
 }
 
+/// What was synced is the project's, not a chat's: with every chat of the project
+/// deleted, a chat started later still gets all of it.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_project_keeps_its_code_when_every_chat_is_deleted(pool: PgPool) {
+    let jen = person(&pool, "Jen").await;
+    let p = project(&pool, &jen, None).await;
+    let c = chat(&pool, &jen, p).await;
+    let dirs = root();
+    let a = folder(dirs.path(), "jen");
+    a.write("model.py", "print('fit')\n");
+    a.write("data/run.csv", "step,loss\n1,0.4\n");
+    let out = code::sync_chat(&pool, &a, &jen, p, c, None).await.unwrap();
+    assert_eq!(out["shared"], true);
+
+    let deleted = sqlx::query("DELETE FROM conversations WHERE project_id = $1")
+        .bind(p)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(deleted.rows_affected(), 1);
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM conversation_code WHERE project_id = $1")
+            .bind(p)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left, 0);
+
+    assert_eq!(
+        server_git(&pool, p, &["show", "main:model.py"]).await,
+        "print('fit')\n"
+    );
+    let later = chat(&pool, &jen, p).await;
+    let b = folder(dirs.path(), "later");
+    code::sync_chat(&pool, &b, &jen, p, later, None)
+        .await
+        .unwrap();
+    assert_eq!(b.read("model.py").as_deref(), Some("print('fit')\n"));
+    assert_eq!(
+        b.read("data/run.csv").as_deref(),
+        Some("step,loss\n1,0.4\n")
+    );
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn the_model_syncs_and_settles_a_conflict(pool: PgPool) {
     let jen = person(&pool, "Jen").await;

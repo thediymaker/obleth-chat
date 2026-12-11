@@ -22,7 +22,7 @@ use crate::{auth::Identity, error::ApiError, gateway::Gateway, AppState};
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
-    response::{IntoResponse, Redirect, Response},
+    response::Response,
     routing::{get, post},
     Json, Router,
 };
@@ -1355,21 +1355,17 @@ async fn retry(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Sends the browser to a five-minute download link for the original file.
-/// Documents stored by earlier versions may carry the type their uploader sent
-/// (such as text/html) in object storage itself; those are sent from here as
-/// downloads, so their safety never depends on the storage honouring the type a
-/// download link asks for.
-/// Whether Chat sends a stored document itself rather than linking to the bucket. Only
-/// a PDF stored under its own type goes to the bucket, where it opens in place (at a
-/// cited page). Anything else is sent by Chat with a safe type and under its own name:
-/// some S3 services ignore the name and type a link asks for, and the file would then
-/// download under its key, with no extension.
-fn sent_by_chat(name: &str, mime: &str) -> bool {
+/// Whether a stored document may open in the browser: only a PDF stored under the type
+/// Chat gives its kind of file opens in place (at a cited page). Anything else
+/// downloads, text as plain text, whatever type an earlier version stored it with.
+fn opens_in_place(name: &str, mime: &str) -> bool {
     let stored_safely = extract::kind(name, mime).map(extract::mime_for).as_deref() == Some(mime);
-    !stored_safely || !crate::files::served_type(mime).1
+    stored_safely && crate::files::served_type(mime).1
 }
 
+/// The original file, sent by Chat under its own name and sandboxed like an
+/// attachment. It is never a link to the bucket, so the bucket's address never reaches
+/// the browser and people need not reach the bucket to open a file.
 async fn file(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -1380,34 +1376,23 @@ async fn file(
     let (row, _) = visible_document(&k.pool, user.id, id).await?;
     let (key, name, mime): (Option<String>, String, String) =
         (row.get("object_key"), row.get("name"), row.get("mime_type"));
-    // A document attached in a chat is the attachment itself.
     let files = &s.store.files;
     let most = crate::attachments::MAX_FILE_BYTES;
-    let Some(key) = key else {
-        let (data, key) = k
-            .attachment_row(row.get("collection_id"))
-            .await
-            .map_err(|error| {
-                tracing::warn!("could not read an attached document: {error:#}");
-                ApiError::not_found()
-            })?;
-        return crate::attachments::file_response(&name, &mime, files.body(data, key, most).await?);
+    // Streamed, not held. A document attached in a chat is the attachment itself.
+    let body = match key {
+        Some(key) => files.body(None, Some(key), most).await?,
+        None => {
+            let (data, key) =
+                k.attachment_row(row.get("collection_id"))
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!("could not read an attached document: {error:#}");
+                        ApiError::not_found()
+                    })?;
+            files.body(data, key, most).await?
+        }
     };
-    if sent_by_chat(&name, &mime) {
-        // Streamed, not held.
-        return crate::attachments::file_response(
-            &name,
-            &mime,
-            files.body(None, Some(key), most).await?,
-        );
-    }
-    let url = k.store.presign_get(&key, 300, &name, &mime);
-    let mut response = Redirect::to(url.as_str()).into_response();
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    Ok(response)
+    crate::attachments::file_response(&name, &mime, opens_in_place(&name, &mime), body)
 }
 
 #[derive(Deserialize)]
@@ -1538,16 +1523,19 @@ mod tests {
     use crate::test_support::Database;
 
     #[test]
-    fn only_a_pdf_is_linked_to_the_bucket_and_the_rest_sent_under_its_name() {
+    fn only_a_pdf_stored_under_its_own_type_opens_in_place() {
         let text = extract::mime_for(extract::Kind::Markdown);
-        assert!(sent_by_chat("Watershed management - Wikipedia.md", &text));
-        assert!(sent_by_chat("notes.txt", &text));
-        assert!(sent_by_chat("page.html", "text/html; charset=utf-8"));
+        assert!(!opens_in_place(
+            "Watershed management - Wikipedia.md",
+            &text
+        ));
+        assert!(!opens_in_place("notes.txt", &text));
+        assert!(!opens_in_place("page.html", "text/html; charset=utf-8"));
         let docx = extract::mime_for(extract::Kind::Docx);
-        assert!(sent_by_chat("report.docx", &docx));
-        assert!(!sent_by_chat("paper.pdf", "application/pdf"));
+        assert!(!opens_in_place("report.docx", &docx));
+        assert!(opens_in_place("paper.pdf", "application/pdf"));
         assert!(
-            sent_by_chat("paper.pdf", "text/html"),
+            !opens_in_place("paper.pdf", "text/html"),
             "a PDF stored under another type"
         );
     }

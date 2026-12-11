@@ -28,6 +28,7 @@ import { createLoad, WAIT_NOTICE_MS } from "./load";
 import { leftTemporary } from "./temporary";
 import { isLive } from "./turn";
 import type { Attachment, Conversation, Message, ModelInfo, Preferences, Preset, ShareInfo } from "./types";
+import { withContext, type Picked } from "./build-view";
 
 export interface Route {
   /** chat for / and /chat/<id>; otherwise the first part of the path. */
@@ -57,6 +58,8 @@ export interface Operation {
   kind?: "send" | "edit" | "regenerate";
   prompt?: string;
   attached?: Attachment[];
+  /** Preview elements pointed at for this message. */
+  picked?: Picked[];
   beforeMessageIds?: (string | undefined)[];
   stopRequested: boolean;
   stopSent: boolean;
@@ -155,6 +158,8 @@ export class ChatStore {
     this.draftRevision++;
   }
   draftKey = 0;
+  /** Elements pointed at in the preview for the message being written; their selectors go to the model only. */
+  picked: Picked[] = [];
   workspaceDraft = false;
   browserDraft = false;
   temporaryDraft = false;
@@ -866,6 +871,7 @@ export class ChatStore {
     if (saved) this.showConversation(saved);
     if ((op.rejected || op.restoreDraft) && op.kind === "send" && this.conversationIdIs(saved?.id || "") && !this.draft) {
       this.draft = op.prompt || "";
+      this.picked = op.picked || [];
       this.attachments.restore(op.attached || []);
     }
     if (saved) this.observeConversation(saved);
@@ -1132,6 +1138,7 @@ export class ChatStore {
       kind,
       prompt,
       attached,
+      picked: kind === "send" ? this.picked : [],
       beforeMessageIds: selected?.messages?.map((m) => m.id) || [],
       stopRequested: false,
       stopSent: false,
@@ -1140,6 +1147,7 @@ export class ChatStore {
     if (selected) this.touchConversation(selected.id);
     if (kind === "send") {
       this.draft = "";
+      this.picked = [];
       this.attachments.consume();
     }
     this.error = "";
@@ -1217,7 +1225,7 @@ export class ChatStore {
       this.emit();
       this.scheduleWatch(c.id);
       const body = {
-        content: kind === "regenerate" ? "" : prompt,
+        content: kind === "regenerate" ? "" : withContext(prompt, op.picked || []),
         ...settings,
         ...(kind === "regenerate" ? { regenerateMessageId: options.messageId } : { attachmentIds: attached.map((a) => a.id), ...(kind === "edit" ? { editMessageId: options.messageId } : {}) }),
       };
@@ -1356,13 +1364,15 @@ export class ChatStore {
     this.queuedNotes.delete(id);
     return list.filter((n) => !read.has(n));
   }
-  /** Allow, allow for the chat, or deny a step waiting for approval. */
-  async decide(callId: string, choice: "allow" | "chat" | "deny") {
+  /** Allow, allow for the chat, allow for the routine whose run this is, or deny a
+   *  step waiting for approval. */
+  async decide(callId: string, choice: "allow" | "chat" | "routine" | "deny") {
     const id = this.route.id,
       remember = choice === "chat",
-      decision = remember ? "allow" : choice;
+      routine = choice === "routine",
+      decision = remember || routine ? "allow" : choice;
     try {
-      await this.options.api.request(`${chatPath(id)}/approvals`, { method: "POST", body: { callId, decision, remember } });
+      await this.options.api.request(`${chatPath(id)}/approvals`, { method: "POST", body: { callId, decision, remember, ...(routine ? { routine } : {}) } });
     } catch (e) {
       // The answer never arrived, so the step still waits for one: the card stays.
       this.toast((e as Error).message);
@@ -1377,6 +1387,7 @@ export class ChatStore {
   newChat() {
     this.draftKey++;
     this.draft = "";
+    this.picked = [];
     this.workspaceDraft = false;
     this.browserDraft = false;
     resetToolsDraft();

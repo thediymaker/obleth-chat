@@ -251,6 +251,31 @@ pub async fn reserve_notebook_in(
     )
     .await
 }
+/// A source check's reading of passages (see `check`), on one row leased for
+/// `lease_seconds`. The caller holds the enabled owner's users row lock. It runs beside
+/// the chat, so it counts toward the daily limits but not the account's responses at
+/// once.
+pub async fn reserve_check_in(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    generation: Uuid,
+    model: &str,
+    max_tokens: i32,
+    context_bytes: usize,
+    lease_seconds: i64,
+) -> Result<(), ApiError> {
+    recover_in(tx, owner).await?;
+    reserve_kind_in(
+        tx,
+        owner,
+        generation,
+        model,
+        max_tokens,
+        context_bytes,
+        Some(("check", lease_seconds)),
+    )
+    .await
+}
 async fn reserve_kind_in(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
@@ -277,17 +302,19 @@ async fn reserve_kind_in(
     let limits = limits_in(tx, owner).await?;
     let active:i64=sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM conversations WHERE owner_id=$1 AND active_generation IS NOT NULL AND generation_expires>NOW()) + (SELECT COUNT(*) FROM generation_usage WHERE user_id=$1 AND status='reserved' AND purpose='follow_up' AND reservation_expires>NOW())").bind(owner).fetch_one(&mut **tx).await?;
     // A reply and its suggestions are the responses the limit counts. A turn's worker
-    // agents and background work (a comparison, the project log, a notebook) run
-    // inside or beside one, and would otherwise be refused while their own turn is open.
+    // agents and background work (a comparison, the project log, a notebook, a source
+    // check) run inside or beside one, and would otherwise be refused while their own
+    // turn is open.
     let counted = leased.is_none_or(|(purpose, _)| purpose == "follow_up");
     if counted && active >= limits.concurrent_requests {
-        return Err(ApiError::too_many(format!("Your account allows {} responses at once. Stop or wait for a response before starting another.",limits.concurrent_requests)));
+        return Err(ApiError::too_many(format!("Your account allows {} responses at once. Stop or wait for a response before starting another.",limits.concurrent_requests)).with_code(crate::error::code::AT_ONCE));
     }
     let (requests,tokens,reserved):(i64,i64,i64)=sqlx::query_as(&format!("SELECT COUNT(*),COALESCE(SUM(COALESCE(total_tokens,charged_tokens)),0)::bigint,COALESCE(SUM(CASE WHEN status='reserved' AND {LIVE} THEN reserved_output_tokens ELSE 0 END),0)::bigint FROM generation_usage g WHERE user_id=$1 AND created_at >= (date_trunc('day',NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')")).bind(owner).fetch_one(&mut **tx).await?;
     if limits.daily_requests.is_some_and(|limit| requests >= limit) {
         return Err(ApiError::too_many(
             "Your daily Chat request limit has been reached. It resets at 00:00 UTC.",
-        ));
+        )
+        .with_code(crate::error::code::DAILY_ALLOWANCE));
     }
     if limits.daily_tokens.is_some_and(|limit| {
         tokens
@@ -295,7 +322,7 @@ async fn reserve_kind_in(
             .saturating_add(i64::from(max_tokens))
             > limit
     }) {
-        return Err(ApiError::too_many("Your daily token allowance cannot reserve this output budget. Lower Maximum output tokens or wait until 00:00 UTC."));
+        return Err(ApiError::too_many("Your daily token allowance cannot reserve this output budget. Lower Maximum output tokens or wait until 00:00 UTC.").with_code(crate::error::code::DAILY_ALLOWANCE));
     }
     sqlx::query("INSERT INTO generation_usage(generation_id,user_id,reserved_output_tokens,context_bytes,purpose,reservation_expires,model)VALUES($1,$2,$3,$4,$5,CASE WHEN $6 THEN NOW()+make_interval(secs=>$7) ELSE NULL END,$8)").bind(generation).bind(owner).bind(i64::from(max_tokens)).bind(context_bytes).bind(leased.map_or("chat", |(purpose, _)| purpose)).bind(leased.is_some()).bind(leased.map_or(0, |(_, secs)| secs) as f64).bind(model).execute(&mut **tx).await?;
     Ok(())
@@ -377,10 +404,10 @@ impl Counts {
     }
 }
 /// A reservation still held: a chat turn its conversation still leases, or a follow-up,
-/// worker, second-opinion, log or notebook request inside its own lease. Rows aliased `g` in `generation_usage`.
+/// worker, second-opinion, log, notebook or source check request inside its own lease. Rows aliased `g` in `generation_usage`.
 macro_rules! live {
     () => {
-        "((g.purpose='chat' AND EXISTS(SELECT 1 FROM conversations c WHERE c.active_generation=g.generation_id AND c.generation_expires>NOW())) OR (g.purpose IN ('follow_up','agent','compare','log','notebook') AND g.reservation_expires>NOW()))"
+        "((g.purpose='chat' AND EXISTS(SELECT 1 FROM conversations c WHERE c.active_generation=g.generation_id AND c.generation_expires>NOW())) OR (g.purpose IN ('follow_up','agent','compare','log','notebook','check') AND g.reservation_expires>NOW()))"
     };
 }
 const LIVE: &str = live!();

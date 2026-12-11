@@ -196,6 +196,17 @@ pub struct Card {
     pub updated_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub done_at: Option<DateTime<Utc>>,
+    /// Who put it in Up next last: a person or the assistant.
+    pub next_by: Option<String>,
+    /// Waiting for the assistant of a board routine (routines/pickup.rs), and whether
+    /// that routine is person $1's.
+    pub queued_at: Option<DateTime<Utc>>,
+    pub queued_mine: Option<bool>,
+    /// That routine does not take cards now: paused for anything but its person's own
+    /// pause, or ended. Resuming it starts the card.
+    pub queued_paused: Option<bool>,
+    /// Its chat came from a pickup run of this card; whether that run goes now.
+    pub pickup_running: Option<bool>,
 }
 
 /// The columns of a `Card` for person $1, read `FROM project_cards c`. A chat's title
@@ -209,12 +220,19 @@ const CARD: &str = "SELECT c.id, c.project_id, c.title, c.notes, c.kind, c.statu
             SELECT 1 FROM tool_approvals a WHERE a.generation_id = v.active_generation AND a.decision IS NULL), FALSE) AS chat_waiting,
         c.source_chat_id, s.owner_id = $1 AS source_mine, CASE WHEN s.owner_id = $1 THEN s.title END AS source_title,
         c.steps, c.progress, c.question, c.options, c.answer, c.answered_at, c.links,
-        c.created_at, c.updated_at, c.started_at, c.done_at
+        c.created_at, c.updated_at, c.started_at, c.done_at, c.next_by,
+        CASE WHEN c.queued_for IS NOT NULL THEN c.queued_at END AS queued_at, q.owner_id = $1 AS queued_mine,
+        q.status = 'ended' OR (q.status = 'paused' AND q.paused_reason IS DISTINCT FROM 'person') AS queued_paused,
+        k.running AS pickup_running
     FROM project_cards c
     LEFT JOIN users mu ON mu.id = c.created_by
     LEFT JOIN users wu ON wu.id = c.worker_id
     LEFT JOIN conversations v ON v.id = c.chat_id
-    LEFT JOIN conversations s ON s.id = c.source_chat_id";
+    LEFT JOIN conversations s ON s.id = c.source_chat_id
+    LEFT JOIN routines q ON q.id = c.queued_for
+    LEFT JOIN LATERAL (SELECT x.status = 'running' AS running FROM routine_runs x
+                       WHERE x.card_id = c.id AND x.conversation_id = c.chat_id
+                       ORDER BY x.started_at DESC LIMIT 1) k ON TRUE";
 
 impl Card {
     pub fn json(&self) -> Value {
@@ -256,6 +274,13 @@ impl Card {
             "updatedAt": self.updated_at,
             "startedAt": self.started_at,
             "doneAt": self.done_at,
+            "nextBy": self.next_by,
+            "queued": self.queued_at.map(|at| json!({
+                "mine": self.queued_mine.unwrap_or(false),
+                "at": at,
+                "paused": self.queued_paused.unwrap_or(false),
+            })),
+            "pickup": self.pickup_running.map(|running| json!({"running": running})),
         })
     }
 
@@ -296,7 +321,7 @@ pub async fn visible(pool: &PgPool, user: Uuid, project: Uuid) -> Result<(), Api
 /// Takes the project's row lock for a change to its board, after checking person
 /// `user` may use it. Every board write takes it first, so writes to one board take
 /// turns. FOR NO KEY UPDATE leaves rows that only point at the project free to change.
-async fn lock(tx: &mut PgConnection, user: Uuid, project: Uuid) -> Result<(), ApiError> {
+pub(crate) async fn lock(tx: &mut PgConnection, user: Uuid, project: Uuid) -> Result<(), ApiError> {
     let found: Option<Uuid> = sqlx::query_scalar(&format!(
         "SELECT p.id FROM projects p WHERE p.id = $2 AND {VISIBLE} FOR NO KEY UPDATE OF p"
     ))
@@ -548,8 +573,8 @@ pub async fn make(
     }
     let id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO project_cards (id, project_id, title, notes, kind, status, made_by, created_by, source_chat_id, steps)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        "INSERT INTO project_cards (id, project_id, title, notes, kind, status, made_by, created_by, source_chat_id, steps, next_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CASE WHEN $6 = 'next' THEN $7 END)",
     )
     .bind(id)
     .bind(project)
@@ -600,6 +625,30 @@ pub async fn change(
 ) -> Result<(), ApiError> {
     let mut tx = pool.begin().await?;
     lock(&mut tx, actor.user, project).await?;
+    change_in(&mut tx, project, id, actor, change).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Takes the project's row lock for a change Chat makes to a board itself, such as
+/// the end of a pickup run, whoever may use the project now.
+pub(crate) async fn lock_board(tx: &mut PgConnection, project: Uuid) -> Result<(), ApiError> {
+    let found: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM projects WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(project)
+            .fetch_optional(&mut *tx)
+            .await?;
+    found.map(|_| ()).ok_or_else(ApiError::not_found)
+}
+
+/// Changes a card under the board's lock, which the caller holds.
+pub(crate) async fn change_in(
+    tx: &mut PgConnection,
+    project: Uuid,
+    id: Uuid,
+    actor: Actor,
+    change: Change,
+) -> Result<(), ApiError> {
     let mut card: Stored = sqlx::query_as(
         "SELECT status, title, notes, kind, worker, worker_id, chat_id, steps, progress, question, options, answer,
                 answered_at, links, started_at, done_at
@@ -751,10 +800,19 @@ pub async fn change(
             event = Some((if to == "done" { "done" } else { "moved" }, String::new()));
         }
     }
+    // Who put it in Up next; pickup's slots take only what a person put there.
+    let next_by = (to == "next" && from != "next").then(|| actor.kind());
+    // A card done or out of sight, or one a person takes on, no longer waits for the
+    // assistant.
+    let unqueue = matches!(to.as_str(), "done" | "dismissed")
+        || (!actor.assistant && change.worker.as_deref() == Some("me"));
     sqlx::query(
         "UPDATE project_cards SET title = $2, notes = $3, kind = $4, worker = $5, worker_id = $6, chat_id = $7,
              steps = $8, progress = $9, question = $10, options = $11, answer = $12, answered_at = $13, links = $14,
-             started_at = $15, done_at = $16, updated_at = NOW()
+             started_at = $15, done_at = $16, next_by = COALESCE($17, next_by),
+             queued_for = CASE WHEN $18 THEN NULL ELSE queued_for END,
+             queued_at = CASE WHEN $18 THEN NULL ELSE queued_at END,
+             queued_hand = queued_hand AND NOT $18, updated_at = NOW()
          WHERE id = $1",
     )
     .bind(id)
@@ -773,15 +831,17 @@ pub async fn change(
     .bind(&card.links)
     .bind(card.started_at)
     .bind(card.done_at)
+    .bind(next_by)
+    .bind(unqueue)
     .execute(&mut *tx)
     .await?;
     if to != from || change.position.is_some() {
-        place(&mut tx, project, id, &to, change.position).await?;
+        place(tx, project, id, &to, change.position).await?;
     }
     if let Some((action, detail)) = event {
         let moved = to != from;
         note(
-            &mut tx,
+            tx,
             id,
             action,
             actor,
@@ -791,7 +851,94 @@ pub async fn change(
         )
         .await?;
     }
-    tx.commit().await?;
+    Ok(())
+}
+
+/// Where a card was before the assistant took it for a pickup run, to put it back
+/// there when the run does not start.
+#[derive(Serialize, Deserialize, Clone, Debug, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct Was {
+    pub status: String,
+    pub position: i32,
+    pub worker: Option<String>,
+    pub worker_id: Option<Uuid>,
+    pub chat_id: Option<Uuid>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub question: String,
+    pub options: Value,
+}
+
+/// Where a card is now, as `Was` keeps it.
+pub(crate) async fn where_is(tx: &mut PgConnection, id: Uuid) -> Result<Option<Was>, ApiError> {
+    Ok(sqlx::query_as(
+        "SELECT status, position, worker, worker_id, chat_id, started_at, question, options
+         FROM project_cards WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?)
+}
+
+/// Puts a card back where it was, with a progress note of why, under the board's
+/// lock: the assistant's move, with a line in its history.
+pub(crate) async fn put_back(
+    tx: &mut PgConnection,
+    project: Uuid,
+    id: Uuid,
+    was: &Was,
+    actor: Actor,
+    progress: &str,
+) -> Result<(), ApiError> {
+    let Some(now) = where_is(tx, id).await? else {
+        return Ok(());
+    };
+    sqlx::query(
+        "UPDATE project_cards SET worker = $2, worker_id = $3, chat_id = $4, started_at = $5, question = $6,
+             options = $7, progress = $8, queued_for = NULL, queued_at = NULL, queued_hand = FALSE, updated_at = NOW()
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&was.worker)
+    .bind(was.worker_id)
+    .bind(was.chat_id)
+    .bind(was.started_at)
+    .bind(&was.question)
+    .bind(&was.options)
+    .bind(progress.chars().take(MAX_PROGRESS).collect::<String>())
+    .execute(&mut *tx)
+    .await?;
+    place(tx, project, id, &was.status, Some(i64::from(was.position))).await?;
+    if now.status != was.status {
+        note(
+            tx,
+            id,
+            "moved",
+            actor,
+            Some(&now.status),
+            Some(&was.status),
+            "",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Sets a card's one-line progress note, as Chat writes it, and takes it out of the
+/// queue for the assistant.
+pub(crate) async fn note_progress(
+    tx: &mut PgConnection,
+    id: Uuid,
+    progress: &str,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "UPDATE project_cards SET progress = $2, queued_for = NULL, queued_at = NULL, queued_hand = FALSE,
+             updated_at = NOW() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(progress.chars().take(MAX_PROGRESS).collect::<String>())
+    .execute(&mut *tx)
+    .await?;
     Ok(())
 }
 
@@ -910,7 +1057,16 @@ async fn update(
 ) -> Result<Json<Value>, ApiError> {
     let user = s.auth.require(&headers, true).await?;
     let pool = &s.store.pool;
-    change(pool, project, id, Actor::person(user.id), body).await?;
+    // An answer to a card a pickup run asked goes back to the pickup, or says why not.
+    let pickup = body.answer.is_some() && {
+        visible(pool, user.id, project).await?;
+        crate::routines::pickup::asked_by_pickup(pool, project, id).await?
+    };
+    if pickup {
+        crate::routines::pickup::answer(&s, user.id, project, id, body).await?;
+    } else {
+        change(pool, project, id, Actor::person(user.id), body).await?;
+    }
     let card = card(pool, user.id, project, id).await?;
     Ok(Json(json!({"card": card.json()})))
 }

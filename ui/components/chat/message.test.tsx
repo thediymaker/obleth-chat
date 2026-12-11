@@ -8,7 +8,7 @@ import { ChatStore } from "@/lib/chat/store";
 import type { Message } from "@/lib/chat/types";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ChatStoreProvider } from "./chat-provider";
-import { MessageView, messageSignature } from "./message";
+import { MessageView, messageSignature, thinkingSummary } from "./message";
 import { polyfillLayout, renderWithQueries } from "./test-queries";
 
 polyfillLayout();
@@ -85,5 +85,25 @@ describe("MessageView", () => {
     expect(screen.queryByRole("button", { name: "Regenerate response" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Good response" })).toBeNull();
     expect(screen.getByRole("button", { name: "Copy response" })).toBeTruthy();
+  });
+});
+
+describe("the thinking row", () => {
+  it("names a gateway's tool step in words when it is the last thing thought", () => {
+    const m = { role: "assistant", status: "completed", content: "Here it is.", reasoningContent: 'The user wants a picture.\n\n🔎 Searching `generate_image`: {"prompt": "A rooftop weather station"}\n\n' } as Message;
+    expect(thinkingSummary(m).line).toBe("🔎 Making an image");
+  });
+
+  it("shows how long a finished reply thought, and none of the model's notes to itself", () => {
+    const m = { role: "assistant", status: "completed", content: "The roof holds heat.", reasoningContent: "The deck is concrete.\n\nWe must not mention tools. I'll write the final answer with: one line, then sections.", activity: [{ kind: "thought", durationMs: 18_000 }] } as Message;
+    expect(thinkingSummary(m)).toMatchObject({ label: "Thought for 18s", line: "" });
+    view([user, { ...m, id: "a2" }], 1);
+    expect(screen.getByText("Thought for 18s")).toBeTruthy();
+    expect(screen.queryByText(/We must not mention tools/)).toBeNull();
+  });
+
+  it("shows the latest sentence while the model is still thinking", () => {
+    const m = { role: "assistant", status: "streaming", content: "", reasoningContent: "The deck is concrete.\n\nConcrete stores the day's heat." } as Message;
+    expect(thinkingSummary(m)).toMatchObject({ label: "Thinking", line: "The deck is concrete. Concrete stores the day's heat." });
   });
 });

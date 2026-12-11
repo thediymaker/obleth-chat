@@ -1049,14 +1049,15 @@ async fn uploaded_files_never_open_as_active_content(pool: PgPool) {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], &page[..], "{name}");
     }
-    // A PDF opens in place, through a short-lived signed link to the bucket.
+    // A PDF opens in place, sent by Chat: the bucket's address never reaches the browser.
+    let pdf_bytes = pdf(&["Carnot"]);
     let response = f
         .app
         .clone()
         .oneshot(req(
             "POST",
             &format!("/api/knowledge/collections/{collection}/documents?name=paper.pdf"),
-            Body::from(pdf(&["Carnot"])),
+            Body::from(pdf_bytes.clone()),
             "application/pdf",
             &admin,
         ))
@@ -1080,20 +1081,27 @@ async fn uploaded_files_never_open_as_active_content(pool: PgPool) {
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    let location = url::Url::parse(response.headers()["location"].to_str().unwrap()).unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers().clone();
+    assert_eq!(headers["content-type"], "application/pdf");
+    let disposition = headers["content-disposition"].to_str().unwrap();
     assert!(
-        location
-            .as_str()
-            .starts_with(&format!("{}/bucket/knowledge/", f.store_url)),
-        "{location}"
+        disposition.starts_with("inline;") && disposition.ends_with("filename*=UTF-8''paper.pdf"),
+        "{disposition}"
     );
-    let query: HashMap<String, String> = location.query_pairs().into_owned().collect();
-    assert_eq!(query["response-content-type"], "application/pdf");
-    assert!(
-        query["response-content-disposition"].starts_with("inline; filename=\"paper.pdf\""),
-        "{location}"
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(
+        headers["content-security-policy"],
+        "sandbox; default-src 'none'"
     );
+    for value in headers.values() {
+        assert!(
+            !value.to_str().unwrap_or("").contains(&f.store_url),
+            "{value:?} names the bucket"
+        );
+    }
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], &pdf_bytes[..]);
     // A page an earlier version stored as HTML may carry that type in storage too, so
     // Chat sends it itself, as a plain-text download, instead of linking to storage.
     let legacy: String = sqlx::query_scalar(

@@ -4,22 +4,24 @@
 
 import { useQueryClient } from "@tanstack/react-query";
 import { Bookmark, ChevronDown, ChevronLeft, ChevronRight, Clock, Columns2, Copy, ExternalLink, GitBranch, Info, Orbit, Pencil, Plus, RefreshCw, ThumbsDown, ThumbsUp } from "lucide-react";
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BrandLogo } from "@/components/brand";
 import { BrowserCard } from "@/components/browser/browser-card";
 import { DeviceCard } from "@/components/devices/device-card";
 import { MessageActivity } from "@/components/workspace/message-activity";
 import { Button } from "@/components/ui/button";
+import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { copyText } from "@/lib/clipboard";
 import { useBranding } from "@/lib/branding-context";
 import { attachmentUrl, describe } from "@/lib/chat/attachments";
 import { autoWhyShort, autoWhyText } from "@/lib/chat/auto-why";
+import { markChecks } from "@/lib/chat/checks";
 import { clock, effortLabel, NUDGE } from "@/lib/chat/composer";
 import { isPendingMessage, responseVersion } from "@/lib/chat/conversation-state";
 import { ratable } from "@/lib/chat/feedback";
 import type { ChatStore } from "@/lib/chat/store";
-import { appliesWork, gist, isLive, latest } from "@/lib/chat/turn";
+import { appliesWork, gatewayStep, isLive, latest, readableReasoning } from "@/lib/chat/turn";
 import type { Message as ChatMessage } from "@/lib/chat/types";
 import { num, when, count, duration } from "@/lib/format";
 import { useSession } from "@/lib/session";
@@ -28,13 +30,15 @@ import { useChatStore } from "./chat-provider";
 import { CompareCard } from "./compare-card";
 import { CompareDialog } from "./compare-dialog";
 import { NamedIcon } from "./icon";
+import { CheckResult, openCheck, SourceChecks, useChecks, useOpenCheck } from "./source-checks";
 import { citeHtml, KnowledgeSources } from "@/components/knowledge/chat-knowledge";
 import { SavedNotes } from "@/components/library/saved-notes";
 import { MemoryCards } from "@/components/memory/memory-cards";
 import { conversationProjectId } from "@/components/projects/api";
 import { PersonAvatar } from "@/components/manage/kit";
 import { codeTitle, Markdown } from "./markdown-view";
-import { AppOffer, ModelOffer, ProjectOffer, QuestionCard, ResearchOffer, WorkspaceOffer } from "./question-cards";
+import { withoutContext } from "@/lib/chat/build-view";
+import { AppOffer, ModelOffer, PaperChanges, PaperOffer, ProjectOffer, QuestionCard, ResearchOffer, WorkspaceOffer } from "./question-cards";
 import { SteerForm, TurnAfter, TurnBefore } from "./turn-view";
 
 function IconButton({ label, onClick, children, pressed, disabled, ...rest }: { label: string; onClick: () => void; children: React.ReactNode; pressed?: boolean; disabled?: boolean; [key: string]: unknown }) {
@@ -50,7 +54,12 @@ function IconButton({ label, onClick, children, pressed, disabled, ...rest }: { 
   );
 }
 
-/** The thinking row, closed: while it thinks, its latest sentence; after, how long it took and where it ended up. */
+/**
+ * The thinking row, closed: while it thinks, its latest sentence; after, how long it
+ * took. A finished reply shows none of the model's own words there: the end of its
+ * thinking is a note to itself ("We must not mention tools."), which reads as part of
+ * the answer. A tool the gateway ran last is still named, in Chat's words.
+ */
 const SUMMARY_TAIL = 2000;
 
 export function thinkingSummary(m: ChatMessage) {
@@ -58,9 +67,10 @@ export function thinkingSummary(m: ChatMessage) {
     now = m.status === "streaming" && !m.content;
   const ms = (m.activity || []).filter((e) => e.kind === "thought").reduce((t, e) => t + (e.durationMs || 0), 0);
   // Only the end of the reasoning feeds the line, so a long chain costs the same each paint.
-  const tail = text.slice(-SUMMARY_TAIL),
+  // A gateway's tool notes read as words, never as the tool's arguments.
+  const tail = readableReasoning(text.slice(-SUMMARY_TAIL)),
     last = tail.trim().split(/\n\s*\n/).at(-1) || tail;
-  return { now, label: now ? "Thinking" : ms ? `Thought for ${duration(ms)}` : "Thought", line: now ? latest(tail, 140) : gist(last, 140) };
+  return { now, label: now ? "Thinking" : ms ? `Thought for ${duration(ms)}` : "Thought", line: now ? latest(tail, 140) : gatewayStep(last) || "" };
 }
 
 function ThinkingPanel({ m, index }: { m: ChatMessage; index: number }) {
@@ -108,7 +118,7 @@ function ThinkingPanel({ m, index }: { m: ChatMessage; index: number }) {
         }}
         className="max-h-80 overflow-y-auto overscroll-contain border-t px-3 py-2 text-text-2"
       >
-        {open && <Markdown text={m.reasoningContent} />}
+        {open && <Markdown text={readableReasoning(m.reasoningContent)} />}
       </div>
     </details>
   );
@@ -342,15 +352,50 @@ function AnswerContent({ m, index }: { m: ChatMessage; index: number }) {
     m.status === "completed" &&
     m.reasoningContent &&
     !String(m.content || "").trim() &&
-    !(m.activity || []).some((e) => ["question", "workspace", "research", "app", "project"].includes(e.kind || ""));
+    !(m.activity || []).some((e) => ["question", "workspace", "research", "app", "project", "paper"].includes(e.kind || ""));
   const canSave = store.feature("knowledge") && !store.active?.temporary;
   const client = useQueryClient();
+  // Words of the reply a source check is about are marked, and open its result.
+  const chatId = store.active?.id;
+  const checks = useChecks(m.role === "assistant" && m.id ? chatId : null);
+  const marks = useMemo(() => (checks.data?.checks || []).filter((c) => c.messageId === m.id), [checks.data, m.id]);
+  const cite = useMemo(() => (m.role === "assistant" ? (html: string) => markChecks(citeHtml(html, m), marks) : undefined), [m, marks]);
+  const open = useOpenCheck();
+  const opened = marks.find((c) => c.id === open);
+  const answer = useRef<HTMLDivElement>(null);
+  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  // After every draw: the reply's HTML is made again as checks change.
+  useLayoutEffect(() => {
+    const root = answer.current;
+    root?.querySelectorAll("mark[data-open]").forEach((x) => x.removeAttribute("data-open"));
+    const el = opened && /^[\w-]+$/.test(opened.id) ? root?.querySelector<HTMLElement>(`mark[data-check="${opened.id}"]`) : null;
+    el?.setAttribute("data-open", "");
+    setAnchor(el || null);
+  });
+  const pick = (target: EventTarget | null) => {
+    const mark = (target as HTMLElement | null)?.closest?.<HTMLElement>("mark[data-check]");
+    if (!mark) return false;
+    openCheck(open === mark.dataset.check ? null : mark.dataset.check || null);
+    return true;
+  };
   return (
-    <div className="min-w-0" data-answer>
+    // The marks inside are buttons by role; the div only delegates their clicks and keys.
+    // eslint-disable-next-line jsx-a11y/no-static-element-interactions
+    <div
+      ref={answer}
+      className="min-w-0"
+      data-answer
+      onClick={(e) => {
+        if (pick(e.target)) e.preventDefault();
+      }}
+      onKeyDown={(e) => {
+        if ((e.key === "Enter" || e.key === " ") && pick(e.target)) e.preventDefault();
+      }}
+    >
       <Markdown
-        text={m.content}
+        text={m.role === "user" ? withoutContext(String(m.content || "")) : m.content}
         className={m.status === "streaming" && String(m.content || "").trim() ? "is-writing" : undefined}
-        cite={m.role === "assistant" ? (html) => citeHtml(html, m) : undefined}
+        cite={cite}
         onSaveCode={canSave ? async (item) => store.saveFromChat({ ...item, title: item.title || codeTitle(item.body) }, index, await conversationProjectId(client, store.shared ? null : (store.active?.id ?? null))) : undefined}
       />
       {m.finishReason === "length" && String(m.content || "").trim() && (
@@ -362,6 +407,25 @@ function AnswerContent({ m, index }: { m: ChatMessage; index: number }) {
       )}
       {m.errorMessage && m.status === "error" && <p className="mt-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive-foreground">{m.errorMessage}</p>}
       {thinkingOnly && <p className="mt-2 rounded-md bg-muted px-3 py-2 text-sm text-text-2">The model returned thinking without a final answer. Try increasing the output limit in Parameters or lowering thinking effort.</p>}
+      {anchor && opened && chatId && (
+        <Popover open onOpenChange={(next) => !next && openCheck(null)}>
+          <PopoverAnchor virtualRef={{ current: anchor }} />
+          <PopoverContent
+            side="bottom"
+            align="start"
+            collisionPadding={8}
+            className="w-[min(26rem,calc(100vw-16px))] p-3"
+            aria-label="Source check"
+            onOpenAutoFocus={(e) => e.preventDefault()}
+            onInteractOutside={(e) => {
+              // Its own words toggle it themselves.
+              if (anchor.contains(e.target as Node)) e.preventDefault();
+            }}
+          >
+            <CheckResult check={opened} chatId={chatId} mine={!!checks.data?.mine && !store.shared} />
+          </PopoverContent>
+        </Popover>
+      )}
     </div>
   );
 }
@@ -462,6 +526,7 @@ export const MessageView = memo(
             <>
               <LoadNotice m={m} index={index} />
               <KnowledgeSources message={m} />
+              <SourceChecks m={m} />
               <SavedNotes message={m} />
               <MemoryCards message={m} />
               <QuestionCard m={m} index={index} />
@@ -469,6 +534,8 @@ export const MessageView = memo(
               <ResearchOffer m={m} index={index} />
               <AppOffer m={m} index={index} />
               <ProjectOffer m={m} index={index} />
+              <PaperOffer m={m} index={index} />
+              <PaperChanges m={m} />
               <ModelOffer m={m} index={index} />
               <CompareCard m={m} />
               <BrowserCard m={m} index={index} isLast={isLast} streaming={store.streaming} />

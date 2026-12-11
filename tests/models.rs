@@ -954,3 +954,69 @@ async fn certification_decides_how_far_a_model_is_trusted_with_changes(pool: PgP
     assert!(alpha(&catalog)["certification"].is_null());
     assert_eq!(alpha(&catalog)["effectiveActions"], "provisional");
 }
+
+#[tokio::test]
+async fn reasoning_support_is_read_from_the_gateways_reasoning_object_and_the_older_field() {
+    async fn listing() -> Json<Value> {
+        Json(json!({"data":[
+            {"id":"mapped","mode":"chat","reasoning":{"mode":"mapped","levels":{"low":"low","high":"high"},"default_level":"low"}},
+            {"id":"plain","mode":"chat","reasoning":{"mode":"unsupported"}},
+            {"id":"mapped-in-info","mode":"chat"},
+            {"id":"plain-in-info","mode":"chat"},
+            {"id":"older-no","mode":"chat"},
+            {"id":"older-yes","mode":"chat"},
+            {"id":"passthrough","mode":"chat"}
+        ]}))
+    }
+    async fn details() -> Json<Value> {
+        Json(json!({"data":[
+            {"model_name":"mapped-in-info","model_info":{"mode":"chat","reasoning":{"mode":"mapped","levels":{"high":"high"}}}},
+            {"model_name":"plain-in-info","model_info":{"mode":"chat","reasoning":{"mode":"unsupported"}}},
+            {"model_name":"older-no","model_info":{"mode":"chat","supports_reasoning":false}},
+            {"model_name":"older-yes","model_info":{"mode":"chat","supports_reasoning":true}},
+            {"model_name":"passthrough","model_info":{"mode":"chat"}}
+        ]}))
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway = Gateway::new(
+        format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap(),
+        PEM.as_bytes(),
+        ORIGIN.into(),
+        "obleth".into(),
+    )
+    .unwrap();
+    let upstream = Router::new()
+        .route("/v1/models", get(listing))
+        .route("/model/info", get(details));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, upstream).await.unwrap();
+    });
+    let id = Uuid::new_v4();
+    let user = Identity {
+        id,
+        username: format!("test_{}", id.simple()),
+        display_name: "Fixture account".into(),
+        role: Role::User,
+        session: None,
+    };
+    let models = gateway.discover_models(&user, true).await.unwrap();
+    let reasons = |id: &str| {
+        models
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap()
+            .metadata
+            .supports_reasoning
+    };
+    assert_eq!(reasons("mapped"), Some(true));
+    assert_eq!(reasons("plain"), Some(false));
+    assert_eq!(reasons("mapped-in-info"), Some(true));
+    assert_eq!(reasons("plain-in-info"), Some(false));
+    assert_eq!(reasons("older-no"), Some(false));
+    assert_eq!(reasons("older-yes"), Some(true));
+    // A passthrough model says nothing, so Chat does not know.
+    assert_eq!(reasons("passthrough"), None);
+    server.abort();
+}

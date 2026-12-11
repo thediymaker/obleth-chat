@@ -289,7 +289,7 @@ async fn attachment(
         .files
         .body(data, key, crate::attachments::MAX_FILE_BYTES)
         .await?;
-    crate::attachments::file_response(&name, &mime, body)
+    crate::attachments::file_response(&name, &mime, true, body)
 }
 
 async fn image(

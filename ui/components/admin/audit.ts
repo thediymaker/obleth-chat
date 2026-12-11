@@ -106,9 +106,11 @@ export function auditSentence(e: AuditEvent): Part[] {
       return [actor, image ? (m.removed ? ` removed ${image}` : ` set ${image}`) : " changed the branding"];
     },
     "compare.update": () => [actor, m.closeCall || m.hard || Number(m.sampleEvery) > 0 ? " changed when replies are compared" : " turned comparing replies off"],
+    "source_check.update": () => [actor, m.enabled === false ? " turned source checks off" : m.model ? " set source checks to use " : " changed the source check settings", ...(m.enabled !== false && m.model ? [{ bold: String(m.model) }] : [])],
     "notebook.update": () => [actor, m.model ? " named the Notebook model " : " turned the Notebook model off", ...(m.model ? [{ bold: String(m.model) }] : [])],
     "memory.update": () => [actor, m.enabled === false ? " turned memory off" : " changed the memory settings"],
     "log.update": () => [actor, m.enabled === false ? " turned the project log off" : " changed the project log settings"],
+    "routines.update": () => [actor, m.enabled === false ? " turned routines off" : " changed the routines settings"],
     "feedback.button": () => [actor, m.mode === "off" ? " turned the Feedback button off" : m.mode === "sidebar" ? " put the Feedback button in the sidebar" : " highlighted the Feedback button"],
     "knowledge.embedding.update": () => [actor, " changed the knowledge search model"],
     "retention.update": () => [actor, " changed data retention"],

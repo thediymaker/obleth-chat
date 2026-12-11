@@ -1163,6 +1163,101 @@ async fn files_upload_raw_and_always_download_as_opaque_bytes(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn pdfs_and_images_open_in_place_sandboxed_and_everything_else_downloads(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let alice = session(&pool).await;
+    // Rows as attaching makes them: the type of an image or a document is Chat's own.
+    let row = |name: &'static str, mime: &'static str, kind: &'static str, data: Vec<u8>| {
+        let pool = pool.clone();
+        let owner = alice.id;
+        async move {
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO attachments(id,owner_id,name,mime_type,kind,size,data,extracted_text)VALUES($1,$2,$3,$4,$5,$6,$7,'text')")
+                .bind(id).bind(owner).bind(name).bind(mime).bind(kind).bind(data.len() as i32).bind(data)
+                .execute(&pool).await.unwrap();
+            id
+        }
+    };
+    let png = uploaded(
+        &app,
+        &alice,
+        json!({"name":"plot.png","mimeType":"image/png","dataBase64":PNG}),
+    )
+    .await;
+    let gif = uploaded(
+        &app,
+        &alice,
+        json!({"name":"anim.gif","mimeType":"image/gif","dataBase64":STANDARD.encode(b"GIF89a\x01\0\x01\0")}),
+    )
+    .await;
+    let html = uploaded(
+        &app,
+        &alice,
+        json!({"name":"page.html","mimeType":"text/html","dataBase64":STANDARD.encode(b"<script>alert(1)</script>")}),
+    )
+    .await;
+    let pdf = row(
+        "paper.pdf",
+        "application/pdf",
+        "document",
+        b"%PDF-1.7 a paper".to_vec(),
+    )
+    .await;
+    let docx = row(
+        "notes.docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "document",
+        b"PK\x03\x04 notes".to_vec(),
+    )
+    .await;
+    // A file is bytes to save whatever its row says.
+    let file_pdf = row(
+        "other.pdf",
+        "application/pdf",
+        "file",
+        b"%PDF-1.7 <html>".to_vec(),
+    )
+    .await;
+    let svg = row(
+        "drawing.svg",
+        "image/svg+xml",
+        "file",
+        b"<svg><script>alert(1)</script></svg>".to_vec(),
+    )
+    .await;
+    for (id, opens, content_type) in [
+        (png, true, "image/png"),
+        (pdf, true, "application/pdf"),
+        (gif, false, "application/octet-stream"),
+        (html, false, "text/plain; charset=utf-8"),
+        (docx, false, "application/octet-stream"),
+        (file_pdf, false, "application/octet-stream"),
+        (svg, false, "application/octet-stream"),
+    ] {
+        let (status, headers, _) = raw(
+            &app,
+            &alice,
+            "GET",
+            &format!("/api/attachments/{id}"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], content_type, "{content_type}");
+        let disposition = headers["content-disposition"].to_str().unwrap();
+        assert!(
+            disposition.starts_with(if opens { "inline;" } else { "attachment;" }),
+            "{content_type}: {disposition}"
+        );
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert_eq!(
+            headers["content-security-policy"],
+            "sandbox; default-src 'none'"
+        );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn an_upload_without_a_size_or_over_the_limit_is_refused_before_it_is_read(pool: PgPool) {
     let app = fixture_with(&pool, attachments::Limits::new(1, None, 500, false)).await;
     let alice = session(&pool).await;

@@ -130,7 +130,7 @@ impl Outputs {
         .await
         .map_err(|_| "Chat could not look up the job's output; try again".to_string())?;
         let Some(key) = key else {
-            return Ok((false, format!("Chat has no output for job {id}. Only jobs submitted from Chat while this cluster brings output back send it, and Chat keeps it for 30 days.")));
+            return Ok((false, format!("Chat has no output for job {id}. Only jobs submitted from Chat while this cluster brings output back send it.")));
         };
         let bytes = self
             .store

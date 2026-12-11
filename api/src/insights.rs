@@ -14,7 +14,8 @@ use crate::worker::{self, Start};
 use crate::{
     auth::Identity,
     background::{
-        after_thinking, identity_of, json_after_thinking, newest_within, settle, Claims, Failure,
+        after_thinking, identity_of, json_after_thinking, newest_within, settle, think_little,
+        Claims, Failure,
     },
     error::ApiError,
     gateway::{model_name, Gateway},
@@ -555,16 +556,16 @@ async fn describe(
         } else {
             TOPIC_PROMPT
         };
-        let body = json!({
+        let mut body = json!({
             "model": model,
             "temperature": 0,
-            "max_tokens": 120,
             "stream": false,
             "messages": [
                 {"role": "system", "content": prompt},
                 {"role": "user", "content": read.join("\n\n---\n\n")},
             ],
         });
+        think_little(&mut body, None, 120);
         let answer = gateway
             .complete(user, &body, Duration::from_secs(120))
             .await
@@ -1390,13 +1391,13 @@ async fn find_workstreams(
             .collect::<Vec<_>>()
             .join("\n"),
     );
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "temperature": 0,
-        "max_tokens": 16000,
         "stream": false,
         "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": content}],
     });
+    think_little(&mut body, None, 16000);
     let answer = gateway
         .complete(user, &body, Duration::from_secs(900))
         .await

@@ -37,6 +37,9 @@ use uuid::Uuid;
 
 /// Where Chromium serves DevTools for Chat inside the pod.
 const PORT: u16 = 9222;
+/// A browser profile unused this long is deleted where no workspace retention is set.
+/// It holds a browser's cookies and cache, not a person's files.
+const PROFILE_RETENTION: Duration = Duration::from_secs(7 * 86_400);
 /// The page size the model's tab gets, in CSS pixels.
 pub const VIEWPORT: (u32, u32) = (1280, 800);
 
@@ -574,7 +577,7 @@ impl Browsers {
             preview_scheme: "http".into(),
             chat_origin: "http://chat.example.org".into(),
             idle: Duration::from_secs(900),
-            retention: Duration::from_secs(86_400),
+            retention: Some(Duration::from_secs(86_400)),
         };
         let config = BrowserConfig {
             image: "browser".into(),
@@ -656,7 +659,7 @@ impl Browsers {
     }
 
     /// One replica at a time: stop idle browsers, delete profiles unused past the
-    /// workspace retention, settle starts whose replica stopped before they finished,
+    /// workspace retention (a week where none is set), settle starts whose replica stopped before they finished,
     /// and remove pods and volumes nobody owns.
     async fn reconcile(&self) -> Result<()> {
         let pool = &self.inner.pool;
@@ -673,7 +676,13 @@ impl Browsers {
         let expired = sqlx::query_as::<_, Browser>(&format!(
             "{BROWSER} WHERE last_used_at<NOW()-make_interval(secs=>$1)"
         ))
-        .bind(self.inner.sandbox.retention.as_secs() as f64)
+        .bind(
+            self.inner
+                .sandbox
+                .retention
+                .unwrap_or(PROFILE_RETENTION)
+                .as_secs() as f64,
+        )
         .fetch_all(&mut *tx)
         .await?;
         for browser in expired {

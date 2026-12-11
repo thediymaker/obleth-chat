@@ -390,6 +390,12 @@ impl Store {
     /// for TEMPORARY_CHAT_HOURS, at most 100 a run. One whose reply still runs waits for
     /// it to end. Disabled owners' chats go too.
     pub async fn sweep_temporary(&self) -> Result<u64, ApiError> {
+        Ok(self.sweep_temporary_owners().await?.len() as u64)
+    }
+
+    /// `sweep_temporary`, returning the owner of each chat it deleted, so what those
+    /// chats ran can be stopped.
+    pub async fn sweep_temporary_owners(&self) -> Result<Vec<Uuid>, ApiError> {
         const DUE: &str = "temporary AND (left_at IS NOT NULL OR updated_at < NOW() - make_interval(hours => $1))";
         let due: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!(
             "SELECT owner_id, id FROM conversations WHERE {DUE}
@@ -398,7 +404,7 @@ impl Store {
         .bind(TEMPORARY_CHAT_HOURS)
         .fetch_all(&self.pool)
         .await?;
-        let mut deleted = 0;
+        let mut deleted = vec![];
         for (owner, id) in due {
             let mut tx = self.begin_owner(owner, Require::Any).await?;
             recover_expired_in(&mut tx, owner).await?;
@@ -413,7 +419,7 @@ impl Store {
             // A reply that started since is left to finish; the next run tries again.
             if still && delete_in(&mut tx, owner, id).await.is_ok() {
                 tx.commit().await?;
-                deleted += 1;
+                deleted.push(owner);
             }
         }
         Ok(deleted)

@@ -4,7 +4,7 @@
 //! and opening text, quoted as data. The request is charged to the document's owner
 //! on a `notebook` usage row and runs without a sign-in, as the owner.
 
-use crate::background::{identity_of, json_after_thinking};
+use crate::background::{cut_while_thinking, identity_of, json_after_thinking, think_little};
 use crate::models::{self, ParameterOverrides};
 use crate::store::{self, Require};
 use crate::{auth::Identity, error::ApiError, gateway::Gateway, operations};
@@ -20,8 +20,10 @@ const TRIES: i16 = 3;
 /// How long a replica holds a guide it works on; one left running past it is taken
 /// up again by the next pass.
 const CLAIM: &str = "5 minutes";
-/// The longest answer a guide may take.
+/// The longest answer a guide may take, besides any thinking the model cannot skip.
 const GUIDE_TOKENS: i32 = 700;
+/// Why a guide was not made when the model thought through its whole allowance.
+pub(crate) const THOUGHT_TOO_LONG: &str = "The Notebook model spent its whole allowance thinking and wrote no guide. A model that can answer without thinking suits guides better.";
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// What the model reads of a document: at most this many headings and characters of
 /// its opening text.
@@ -96,6 +98,22 @@ pub(crate) async fn claim(
         );
     }
     Ok(claimed)
+}
+
+/// Puts failed guides back in the queue, all of them or one document's, for a fresh
+/// set of tries. Returns how many.
+pub(crate) async fn try_again<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    document: Option<Uuid>,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE notebook_guides SET status = 'running', attempts = 0, error = NULL, claimed_until = NOW(), finished_at = NULL
+         WHERE status = 'failed' AND ($1::uuid IS NULL OR document_id = $1)",
+    )
+    .bind(document)
+    .execute(db)
+    .await?
+    .rows_affected())
 }
 
 /// Why a guide was not made.
@@ -188,27 +206,24 @@ pub(crate) async fn make(
     let Some(input) = input(pool, document).await? else {
         return Err(Failure::Final("The document has no text".into()));
     };
-    let body = json!({
+    let mut body = json!({
         "model": resolved.model,
         "temperature": 0.2,
-        "max_tokens": GUIDE_TOKENS,
         "stream": false,
         "messages": [
             {"role": "system", "content": PROMPT},
             {"role": "user", "content": input},
         ],
     });
-    let response = charged(
-        pool,
-        gateway,
-        &owner,
-        &resolved.model,
-        GUIDE_TOKENS,
-        &body,
-        TIMEOUT,
-    )
-    .await
-    .map_err(Failure::Retry)?;
+    let most = think_little(&mut body, Some(&resolved.capabilities), GUIDE_TOKENS);
+    let response = charged(pool, gateway, &owner, &resolved.model, most, &body, TIMEOUT)
+        .await
+        .map_err(Failure::Retry)?;
+    // The same model would think as long again: the guide waits for another model or
+    // a person's Try again.
+    if cut_while_thinking(&response) {
+        return Err(Failure::Final(THOUGHT_TOO_LONG.into()));
+    }
     let content = response["choices"][0]["message"]["content"]
         .as_str()
         .unwrap_or("");

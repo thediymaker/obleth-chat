@@ -132,7 +132,7 @@ async fn fixture(pool: PgPool) -> Fixture {
         preview_scheme: "http".into(),
         chat_origin: ORIGIN.into(),
         idle: Duration::from_secs(3600),
-        retention: Duration::from_secs(86400),
+        retention: Some(Duration::from_secs(86400)),
     };
     let config = BrowserConfig {
         image: "example.invalid/none".into(),

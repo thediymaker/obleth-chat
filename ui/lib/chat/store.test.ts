@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NOT_MODIFIED, type StreamEvent, type Validator } from "@/lib/api";
 import { ChatStore, routeOf } from "./store";
+import { withPicked } from "./build-view";
 import type { Conversation, Message } from "./types";
 
 type Call = { path: string; method: string; body?: any; validator?: Validator };
@@ -401,6 +402,26 @@ describe("temporary chats", () => {
     t.stream.send("done", { status: "completed" });
     await sending;
     expect(t.chats.upsert).not.toHaveBeenCalled();
+  });
+});
+
+describe("pointing at the preview", () => {
+  it("sends the element's selector to the model, while the box and the transcript keep words", async () => {
+    const t = setup({
+      "POST /api/conversations": () => ({ conversation: conversation({ id: "p1" }) }),
+      "POST /api/conversations/p1/messages": () => ({ body: null }),
+      "GET /api/conversations/p1": () => ({ conversation: conversation({ id: "p1", messages: done("Ok") }) }),
+    });
+    const el = { tag: "button", selector: "#hero > button.cta", text: "Sign up", path: "/", width: 120, height: 40 };
+    t.store.draft = withPicked("make it bigger", el);
+    t.store.picked = [el];
+    const sending = t.store.send(t.store.draft);
+    await until(() => t.calls.some((c) => c.path.endsWith("/messages")));
+    const sent = t.calls.find((c) => c.path.endsWith("/messages"))!.body.content;
+    expect(sent).toBe("In the preview, the “Sign up” button: make it bigger\n\n[Pointed at in the preview: the “Sign up” button, `#hero > button.cta`]");
+    expect(t.store.picked).toEqual([]);
+    t.stream.send("done", { status: "completed" });
+    await sending;
   });
 });
 

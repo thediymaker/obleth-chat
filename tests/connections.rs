@@ -2152,10 +2152,17 @@ async fn cluster_status_shows_what_the_persons_account_sees(pool: PgPool) {
     // Running and pending jobs, then the ones that ended recently.
     assert_eq!(
         asked[..2],
-        ["users=alice&state=RUNNING", "users=alice&state=PENDING"]
+        [
+            "users=alice&state=RUNNING&skip_steps=true",
+            "users=alice&state=PENDING&skip_steps=true"
+        ]
     );
-    assert_eq!(asked.len(), 3);
-    assert!(asked[2].starts_with("users=alice&start_time="));
+    // Ended jobs are asked for an hour back, then 6 hours, a day and a week while too
+    // few are found.
+    assert_eq!(asked.len(), 6, "{asked:?}");
+    assert!(asked[2..]
+        .iter()
+        .all(|q| q.starts_with("users=alice&start_time=") && q.ends_with("&skip_steps=true")));
     assert!(cluster_requests(&f, "GET", "/slurm/v0.0.45/jobs").is_empty());
     // A second look within half a minute asks for partitions with the person's own
     // token again, but takes the nodes from the first.
@@ -2178,10 +2185,10 @@ async fn cluster_status_shows_what_the_persons_account_sees(pool: PgPool) {
         .iter()
         .map(|r| r["query"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(asked.len(), 5, "{asked:?}");
+    assert_eq!(asked.len(), 8, "{asked:?}");
     assert_eq!(
         asked.iter().filter(|q| q.contains("start_time=")).count(),
-        1
+        4
     );
 
     let (_, kube) = call(&f.app, "POST", "/api/connections", json!({"kind":"kubernetes","name":"Kube","url":f.cluster_url,"token":KUBE_TOKEN,"options":{"namespace":"team"}}), &admin).await;

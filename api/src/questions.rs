@@ -165,7 +165,7 @@ pub const PROJECT_TOOL: &str = "suggest_project";
 
 /// Said in the system prompt while the tool is offered: from the tool list alone, models
 /// never suggest one, and people with work that spans many chats keep starting over.
-pub const PROJECT_PROMPT: &str = "Chat keeps ongoing work in projects: a project's chats share its instructions, knowledge collections, saved items and code, so a new chat there starts with what the earlier ones set up. When the person describes work they will come back to over many chats, such as a thesis or paper, a course they teach or take, a lab's ongoing analysis, a grant, or an app or tool they will keep building, and especially when they give standing context (their topic, data, style, rules or deadlines) that every later chat would need, call suggest_project with a name and the instructions those chats should follow, then end your reply. Suggest it at most once, not for a one-off question or task, and not when research or an app fits better, since those make their own project. If the person turns it down, carry on here.";
+pub const PROJECT_PROMPT: &str = "Chat keeps ongoing work in projects: a project's chats share its instructions, knowledge collections, saved items and code, so a new chat there starts with what the earlier ones set up. When the person describes work they will come back to over many chats, such as a thesis or paper, a course they teach or take, a lab's ongoing analysis, a grant, or an app or tool they will keep building, and especially when they give standing context (their topic, data, style, rules or deadlines) that every later chat would need, call suggest_project with a name and the instructions those chats should follow, then end your reply. Suggest it at most once, not for a one-off question or task, and not when research, an app or starting a paper or slides fits better, since those make their own project. If the person turns it down, carry on here.";
 
 pub fn project_definition() -> Value {
     json!({"type":"function","function":{"name":PROJECT_TOOL,
@@ -200,6 +200,138 @@ pub fn project_suggested(messages: &[crate::store::Message]) -> bool {
 }
 
 pub const PROJECT_SHOWN: &str = "The person sees a card suggesting the project, with a button to start it. End your reply now in at most one short sentence, without repeating the name or instructions; if they start it, their next message says so and you carry on with the task in the project.";
+
+/// Offered where a paper or slides could start: in the chat's project, or from a saved
+/// chat outside one. The card's button starts it on the project's Paper tab, in a new
+/// project when the chat has none.
+pub const PAPER_TOOL: &str = "suggest_paper";
+
+/// The longest text a card carries for a paper's main file or its references.
+const MAX_PAPER_TEXT: usize = crate::code::write::MAX_TEXT;
+
+/// Said in the system prompt while the tool is offered: without it, models take a paper
+/// for LaTeX to write out in the reply, ask which compiler to use, and never mention
+/// the Paper tab. `workspace` adds how files already written there get to the tab.
+pub fn paper_prompt(workspace: bool, existing: bool) -> String {
+    let mut prompt = String::from("Chat has a place for papers and slides: a project's Paper tab, where a LaTeX paper or a talk's slides (Beamer, or Marp in Markdown) are files in the project's code that everyone in the project writes, builds to a PDF and discusses in comments in the margin. When the person asks you to write, draft or start a paper, an article or report in LaTeX, or slides for a talk, call suggest_paper instead of writing the LaTeX out in your reply: give a title and a template, and the main file's whole text when they said what it is about or asked for a sample. Do not ask which compiler to use: the Paper tab builds with pdfLaTeX, unless one of the main file's first lines is `% !TEX program = xelatex` or `% !TEX program = lualatex`. A question about LaTeX, or a snippet of it, is answered here as usual. If the person turns the card down, write it here.");
+    if existing {
+        prompt.push_str(" That is for starting a new one: a paper or slides this project already has is read and changed with paper_read and paper_edit, with no card.");
+    }
+    if workspace {
+        prompt.push_str(" A paper or deck you already wrote as files in this workspace goes to the Paper tab as it is: call suggest_paper with main set to its .tex file (or a Marp deck's .md file) and no template or text, and the card's button syncs this workspace with the project first.");
+    }
+    prompt
+}
+
+/// `workspace` says the chat has one, so a file written there can be the main file.
+pub fn paper_definition(workspace: bool) -> Value {
+    let mut definition = json!({"type":"function","function":{"name":PAPER_TOOL,
+        "description":"Suggest starting a paper or slides on a project's Paper tab. The person sees a card with the title and what it starts from, and a button that starts it: in this chat's project, or in a new project this chat moves into. There they write it in the browser, build the PDF and comment in the margin. Your reply ends at the card; if they start it, their next message says so.",
+        "parameters":{"type":"object","properties":{
+            "title":{"type":"string","description":"The paper's or talk's title, such as \"Queue wait times on a shared cluster\""},
+            "kind":{"type":"string","enum":["paper","slides"],"description":"paper (the default) or slides"},
+            "template":{"type":"string","enum":["article","acm","ieee","beamer","marp"],"description":"What it starts from. A paper: article (a plain one-column article, the default), acm (acmart in sigconf) or ieee (IEEEtran in conference mode). Slides: marp (Markdown, drawn in the browser, the default) or beamer (LaTeX, built to a PDF)."},
+            "text":{"type":"string","description":"The main file's whole text, ready to build, in place of the template's own skeleton: a complete LaTeX document in the template's class, from \\documentclass to \\end{document}, or for marp a Markdown deck whose front matter has `marp: true`, with --- between slides. Leave it out to start from the skeleton. A paper that cites ends with \\bibliographystyle (plain for article, ACM-Reference-Format for acm, IEEEtran for ieee) and \\bibliography{refs}, and every \\cite key is an entry in references. Include no figure file that does not exist yet."},
+            "references":{"type":"string","description":"A paper's refs.bib, when text cites anything: one BibTeX entry for each key it cites. Only works you are sure exist."}},
+        "required":["title"],"additionalProperties":false}}});
+    if workspace {
+        definition["function"]["parameters"]["properties"]["main"] = json!({"type":"string","description":"Instead of template and text: the path in the project folder of a file already written in this workspace to use as the main file, such as paper/main.tex. A .tex file for a paper or Beamer slides, a .md file for Marp slides."});
+    }
+    definition
+}
+
+/// The card for a paper suggestion, or what the model must fix. `in_project` says the
+/// chat's own project takes it; otherwise the button makes a new project. `workspace`
+/// says the chat has one, whose files `main` may name.
+pub fn paper_entry(
+    call_id: &str,
+    arguments: &str,
+    in_project: bool,
+    workspace: bool,
+) -> Result<Value, String> {
+    let args = arguments_of(arguments)?;
+    let title = text(&args["title"], crate::paper::MAX_TITLE);
+    if title.is_empty() {
+        return Err("Give the paper a title.".into());
+    }
+    let slides = match args["kind"].as_str().unwrap_or("paper") {
+        "paper" => false,
+        "slides" => true,
+        _ => return Err("kind is paper or slides.".into()),
+    };
+    let what = if slides { "slides" } else { "paper" };
+    let whole = |key: &str| -> Result<String, String> {
+        let value = args[key].as_str().unwrap_or("");
+        if value.len() > MAX_PAPER_TEXT {
+            return Err(format!("{key} may be up to 500,000 bytes."));
+        }
+        if value.trim().is_empty() {
+            return Ok(String::new());
+        }
+        Ok(value.replace('\0', ""))
+    };
+    let (body, references) = (whole("text")?, whole("references")?);
+    let mut entry = json!({"id":call_id,"kind":"paper","tool":PAPER_TOOL,"status":"asked","summary":format!("Suggested {}", if slides { "slides" } else { "a paper" }),"title":title,"what":what,"inProject":in_project});
+    let main = args["main"].as_str().unwrap_or("").trim();
+    if !main.is_empty() {
+        if !workspace {
+            return Err("main names a file in a workspace, and this chat has none. Give template and text instead.".into());
+        }
+        if args["template"].as_str().is_some_and(|t| !t.is_empty())
+            || !body.is_empty()
+            || !references.is_empty()
+        {
+            return Err("Give main alone, for files already in the workspace, or template and text without main.".into());
+        }
+        let path = crate::code::write::normalize(main).map_err(|_| {
+            "main is a path inside the project folder, such as paper/main.tex.".to_string()
+        })?;
+        let format = match (slides, crate::code::write::extension(&path).as_str()) {
+            (false, "tex") => Value::Null,
+            (true, "tex") => json!("beamer"),
+            (true, "md") => json!("marp"),
+            (false, _) => return Err("A paper's main file is a .tex file.".into()),
+            (true, _) => return Err("Slides are a .tex file (Beamer) or a .md file (Marp).".into()),
+        };
+        entry["main"] = json!(path);
+        entry["format"] = format;
+        return Ok(entry);
+    }
+    let template = match (slides, args["template"].as_str().unwrap_or("")) {
+        (false, "") => "article",
+        (true, "") => "marp",
+        (false, t @ ("article" | "acm" | "ieee")) | (true, t @ ("beamer" | "marp")) => t,
+        (false, _) => return Err("A paper starts from article, acm or ieee.".into()),
+        (true, _) => return Err("Slides start from beamer or marp.".into()),
+    };
+    if !body.is_empty() {
+        let complete = if template == "marp" {
+            body.contains("marp: true")
+        } else {
+            body.contains("\\documentclass") && body.contains("\\end{document}")
+        };
+        if !complete {
+            return Err(if template == "marp" {
+                "text must be the whole Marp deck, with `marp: true` in its front matter.".into()
+            } else {
+                "text must be the whole LaTeX document, from \\documentclass to \\end{document}."
+                    .into()
+            });
+        }
+        entry["text"] = json!(body);
+    }
+    if !references.is_empty() {
+        if slides {
+            return Err("Slides have no refs.bib; leave references out.".into());
+        }
+        entry["references"] = json!(references);
+    }
+    entry["template"] = json!(template);
+    entry["format"] = if slides { json!(template) } else { Value::Null };
+    Ok(entry)
+}
+
+pub const PAPER_SHOWN: &str = "The person sees a card with the paper or slides and a button to start it. End your reply now in at most one short sentence, without repeating its text; once started it is on the project's Paper tab, where they write it, build the PDF and comment.";
 
 /// Offered to administrators: the model can suggest turning what the person describes
 /// into an app, and the card's button makes the project and app with its steps.
@@ -312,6 +444,113 @@ mod tests {
         assert_eq!(entry["instructions"], "Cite in APA.\nUse British spelling.");
         assert!(project_entry("call_2", &json!({"name":" "}).to_string()).is_err());
         assert!(project_entry("call_3", "not json").is_err());
+    }
+
+    #[test]
+    fn a_paper_suggestion_starts_from_a_template_with_its_text() {
+        let latex =
+            "\\documentclass{article}\n\\begin{document}\nHello~\\cite{k}\n\\end{document}\n";
+        let entry = paper_entry(
+            "call_1",
+            &json!({"title":"Queue waits","text":latex,"references":"@misc{k, title={K}}"})
+                .to_string(),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(entry["kind"], "paper");
+        assert_eq!(entry["what"], "paper");
+        assert_eq!(entry["template"], "article");
+        assert_eq!(entry["text"], latex);
+        assert_eq!(entry["references"], "@misc{k, title={K}}");
+        assert_eq!(entry["inProject"], true);
+        assert!(entry["format"].is_null());
+        // Slides default to Marp, and a skeleton is the start when no text is given.
+        let deck = paper_entry(
+            "call_2",
+            &json!({"title":"The talk","kind":"slides"}).to_string(),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(deck["what"], "slides");
+        assert_eq!(deck["template"], "marp");
+        assert_eq!(deck["format"], "marp");
+        assert!(deck.get("text").is_none());
+        assert_eq!(deck["summary"], "Suggested slides");
+    }
+
+    #[test]
+    fn a_paper_suggestion_says_what_to_fix() {
+        let bad = |args: Value, workspace: bool| {
+            paper_entry("call_1", &args.to_string(), true, workspace).unwrap_err()
+        };
+        assert!(bad(json!({"title":" "}), false).contains("title"));
+        assert!(bad(json!({"title":"T","kind":"poster"}), false).contains("paper or slides"));
+        assert!(bad(json!({"title":"T","template":"marp"}), false).contains("article, acm or ieee"));
+        assert!(
+            bad(json!({"title":"T","kind":"slides","template":"acm"}), false)
+                .contains("beamer or marp")
+        );
+        // A fragment, or text cut off before its end, is not a paper.
+        assert!(
+            bad(json!({"title":"T","text":"\\section{Intro} Hello"}), false)
+                .contains("\\documentclass")
+        );
+        assert!(
+            bad(json!({"title":"T","kind":"slides","text":"# Slide"}), false)
+                .contains("marp: true")
+        );
+        assert!(bad(
+            json!({"title":"T","kind":"slides","template":"beamer","references":"@misc{k}"}),
+            false
+        )
+        .contains("refs.bib"));
+        assert!(bad(json!({"title":"T","text":"x".repeat(500_001)}), false).contains("500,000"));
+    }
+
+    #[test]
+    fn a_paper_suggestion_can_use_a_file_in_the_workspace() {
+        let entry = paper_entry(
+            "call_1",
+            &json!({"title":"Queue waits","main":"./paper//main.tex"}).to_string(),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(entry["main"], "paper/main.tex");
+        assert!(entry.get("template").is_none());
+        let deck = paper_entry(
+            "call_2",
+            &json!({"title":"Talk","kind":"slides","main":"talk/slides.md"}).to_string(),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(deck["format"], "marp");
+        let bad = |args: Value, workspace: bool| {
+            paper_entry("call_3", &args.to_string(), true, workspace).unwrap_err()
+        };
+        assert!(bad(json!({"title":"T","main":"main.tex"}), false).contains("has none"));
+        assert!(bad(json!({"title":"T","main":"../main.tex"}), true).contains("inside the project"));
+        assert!(bad(json!({"title":"T","main":"notes.md"}), true).contains(".tex"));
+        assert!(bad(
+            json!({"title":"T","main":"main.tex","template":"acm"}),
+            true
+        )
+        .contains("alone"));
+        // Only a chat with a workspace is told about main.
+        assert!(
+            paper_definition(false)["function"]["parameters"]["properties"]
+                .get("main")
+                .is_none()
+        );
+        assert!(paper_definition(true)["function"]["parameters"]["properties"]["main"].is_object());
+        assert!(!paper_prompt(false, false).contains("main set to"));
+        assert!(paper_prompt(true, false).contains("main set to"));
+        // Where the project has a paper already, starting one is told apart from changing it.
+        assert!(!paper_prompt(false, false).contains("paper_edit"));
+        assert!(paper_prompt(false, true).contains("changed with paper_read and paper_edit"));
     }
 
     #[test]

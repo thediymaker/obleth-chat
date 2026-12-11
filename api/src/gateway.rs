@@ -615,7 +615,7 @@ impl Gateway {
                     context_window,
                     supports_vision: takes_images(info),
                     supports_function_calling: bool_field("supports_function_calling"),
-                    supports_reasoning: bool_field("supports_reasoning"),
+                    supports_reasoning: reasons(entry, info),
                     healthy: bool_field("healthy"),
                 },
             });
@@ -669,6 +669,26 @@ impl Gateway {
         Ok(models)
     }
 }
+/// Whether a model can think, from the gateway's `reasoning` object (on the listing
+/// entry or in its model info): `unsupported` cannot, `mapped` can. Older gateways
+/// sent `supports_reasoning` instead. A model passed through as is says neither,
+/// and stays unknown.
+fn reasons(entry: &Value, info: Option<&Value>) -> Option<bool> {
+    let reasoning = entry
+        .get("reasoning")
+        .or_else(|| info.and_then(|v| v.get("reasoning")));
+    match reasoning
+        .and_then(|r| r.get("mode"))
+        .and_then(Value::as_str)
+    {
+        Some("unsupported") => Some(false),
+        Some("mapped") => Some(true),
+        _ => info
+            .and_then(|v| v.get("supports_reasoning"))
+            .and_then(Value::as_bool),
+    }
+}
+
 /// Seconds since the epoch.
 fn now() -> Result<u64, ApiError> {
     Ok(SystemTime::now()
@@ -935,6 +955,31 @@ fn server_failure(error: &Value) -> bool {
         _ => None,
     };
     code.is_some_and(|c| (500..600).contains(&c))
+}
+
+/// Whether a stream chunk carries something the model wrote: text, thinking, a tool
+/// call, its finish or its usage. Keep-alive chunks with an empty delta, which some
+/// upstreams send while they wait, do not.
+pub fn progressed(chunk: &Value) -> bool {
+    let choice = &chunk["choices"][0];
+    let delta = &choice["delta"];
+    let written = |key: &str| match &delta[key] {
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        _ => false,
+    };
+    [
+        "content",
+        "reasoning_content",
+        "reasoning",
+        "reasoning_details",
+        "tool_calls",
+    ]
+    .iter()
+    .any(|key| written(key))
+        || !choice["finish_reason"].is_null()
+        || usage_of(chunk).is_some()
 }
 
 /// The usage a stream chunk reports, if any.

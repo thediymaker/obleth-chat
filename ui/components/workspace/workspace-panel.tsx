@@ -110,6 +110,12 @@ function EmptyPreview({ id, space, bridge }: { id: string; space: Space; bridge:
         Your files are kept. Wake it here, or send a message and the assistant will.
       </PaneNote>
     );
+  if (space.appStarting)
+    return (
+      <PaneNote icon={Orbit} mark={<LogoLoader />} status title="Starting the app…">
+        Your workspace is awake. The project&apos;s server is starting again.
+      </PaneNote>
+    );
   return (
     <PaneNote icon={TerminalIcon} title="Nothing to preview yet">
       Ask for something to build, like “Build a site for my lab&apos;s reading group.” The running app appears here.
@@ -206,8 +212,10 @@ function Preview({ id, space, bridge, shown }: { id: string; space: Space; bridg
         setPicking(false);
         const element = pickedElement(data);
         if (element) {
-          // Into the message box, which shows it and takes the keys.
+          // Into the message box in words, which shows it and takes the keys; the
+          // selector goes with the message to the model only.
           store.draft = withPicked(store.draft, element);
+          store.picked = [...store.picked, element];
           store.emit();
         }
       }

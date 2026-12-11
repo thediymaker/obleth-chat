@@ -540,6 +540,67 @@ async fn files_kept_in_postgres_move_into_the_bucket(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_jobs_output_is_kept_however_old_it_is(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = login(&f.plain, "test-admin").await;
+    let person: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE username = 'test-admin'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let cluster = Uuid::new_v4();
+    sqlx::query("INSERT INTO connections (id, name, url) VALUES ($1, 'Cluster', 'https://slurm.example.edu')")
+        .bind(cluster)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let key = format!("job-output/{person}/{cluster}/old");
+    f.objects
+        .lock()
+        .unwrap()
+        .insert(key.clone(), b"epoch 9 done".to_vec());
+    sqlx::query("INSERT INTO slurm_job_outputs (connection_id, user_id, job_id, object_key, created_at) VALUES ($1, $2, 41, $3, NOW() - INTERVAL '400 days')")
+        .bind(cluster)
+        .bind(person)
+        .bind(&key)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // The worker runs until it has moved the chat's two files, so it has made a pass.
+    chat_with_files(&f.plain, &admin).await;
+    let stop = CancellationToken::new();
+    tokio::spawn(f.files.clone().worker(stop.clone()));
+    let mut moved = false;
+    for _ in 0..100 {
+        let left: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM attachments WHERE data IS NOT NULL)
+                  + (SELECT COUNT(*) FROM generated_images WHERE data IS NOT NULL)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if left == 0 {
+            moved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    stop.cancel();
+    assert!(moved, "the worker made a pass");
+    empty_trash(&pool, &f.store).await;
+
+    let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM slurm_job_outputs WHERE job_id = 41")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 1, "the record of the job's output is still there");
+    assert_eq!(
+        f.objects.lock().unwrap().get(&key).map(Vec::as_slice),
+        Some(b"epoch 9 done".as_slice())
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn uploads_no_row_claims_are_deleted_after_a_grace_period(pool: PgPool) {
     let f = fixture(pool.clone()).await;
     let placed = f

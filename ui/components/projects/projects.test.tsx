@@ -104,6 +104,15 @@ describe("the project form", () => {
   });
 });
 
+describe("deleting a project", () => {
+  it("says what goes with the project and what is kept, before and in the question", async () => {
+    wrap(<ProjectDialog open onOpenChange={() => {}} project={project("p1", "Assay Lab") as never} />);
+    expect(screen.getByText(/Its synced code, board, notebooks, log, papers and slides go with it\./)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+    expect(await screen.findByText(/the code synced to it, its board, notebooks, log, papers and slides\. Its chats and saved items are kept, outside any project, and each chat's workspace keeps its files\./)).toBeInTheDocument();
+  });
+});
+
 describe("the chat's Context panel", () => {
   it("offers to move a chat that is in no project", async () => {
     wrap(<ProjectContextSection conversationId="c1" />);

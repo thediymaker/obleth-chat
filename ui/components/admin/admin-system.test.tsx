@@ -79,3 +79,9 @@ test("knowledge search is asked for only where knowledge is on, and a failed par
   expect(calls.some((c) => c.path === "/api/admin/knowledge/embedding")).toBe(false);
   expect(screen.getByRole("button", { name: "Save retention" })).toBeInTheDocument();
 });
+
+test("the guide for connections names Globus among what it sets up", async () => {
+  mockApi((path) => (path === "/api/admin/retention" ? { conversationDays: null, unusedFileDays: null, auditDays: null } : {}));
+  renderPage(<SystemTab />);
+  expect(await screen.findByText("MCP servers, Slurm, Kubernetes and Globus")).toBeInTheDocument();
+});

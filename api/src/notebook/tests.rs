@@ -163,6 +163,9 @@ fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
 pub(crate) struct Seen {
     pub requests: Arc<Mutex<Vec<Value>>>,
     pub answer: Arc<Mutex<String>>,
+    /// A thinking model: the tokens it thinks before it answers, and whether effort
+    /// `none` turns its thinking off.
+    pub thinks: Arc<Mutex<Option<(i64, bool)>>>,
 }
 
 static KEY: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
@@ -184,9 +187,19 @@ pub(crate) async fn stand_in(model: &str, window: u64) -> (Gateway, Seen) {
             "/v1/chat/completions",
             post(
                 |State(seen): State<Seen>, Json(body): Json<Value>| async move {
+                    let thinks = *seen.thinks.lock().unwrap();
+                    let most = body["max_tokens"].as_i64().unwrap_or(i64::MAX);
+                    let off = body["reasoning_effort"] == "none";
                     seen.requests.lock().unwrap().push(body);
+                    if let Some((tokens, _)) = thinks.filter(|(_, switch)| !(*switch && off)) {
+                        if tokens >= most {
+                            // The allowance ran out while it was thinking.
+                            return Json(json!({"choices":[{"message":{"content":null,"reasoning_content":"Let me think. "},"finish_reason":"length"}],
+                                "usage":{"prompt_tokens":120,"completion_tokens":most,"total_tokens":120 + most}}));
+                        }
+                    }
                     let answer = seen.answer.lock().unwrap().clone();
-                    Json(json!({"choices":[{"message":{"content":answer}}],
+                    Json(json!({"choices":[{"message":{"content":answer},"finish_reason":"stop"}],
                         "usage":{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150}}))
                 },
             ),
@@ -725,6 +738,135 @@ async fn a_guide_that_keeps_failing_stops_and_one_left_running_is_taken_up() {
     db.close().await;
 }
 
+#[tokio::test]
+async fn a_thinking_notebook_model_is_asked_to_think_little_and_a_guide_it_cannot_write_says_why() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let ana = person(pool, "ana").await;
+    let p = project(pool, ana, None).await;
+    let c = collection(pool, ana, None, Some(p)).await;
+    name_model(pool, "notebook-model").await;
+    let (gateway, seen) = stand_in("notebook-model", 200_000).await;
+    *seen.answer.lock().unwrap() =
+        json!({"summary":"What the paper finds.","questions":["Why?","How?","When?"]}).to_string();
+    let status = |doc: Uuid| async move {
+        sqlx::query_as::<_, (String, i16, Option<String>)>(
+            "SELECT status, attempts, error FROM notebook_guides WHERE document_id = $1",
+        )
+        .bind(doc)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+
+    // Thinks 2,000 tokens unless asked for effort none.
+    *seen.thinks.lock().unwrap() = Some((2_000, true));
+    let off = document(pool, ana, c, "off.pdf", &["text one"]).await;
+    guides::pass(pool, Some(&gateway)).await.unwrap();
+    assert_eq!(status(off).await.0, "ready");
+    assert_eq!(seen.requests.lock().unwrap()[0]["reasoning_effort"], "none");
+
+    // Thinks 2,000 tokens whatever it is asked: the room for thinking covers it.
+    *seen.thinks.lock().unwrap() = Some((2_000, false));
+    let anyway = document(pool, ana, c, "anyway.pdf", &["text two"]).await;
+    guides::pass(pool, Some(&gateway)).await.unwrap();
+    assert_eq!(status(anyway).await.0, "ready");
+
+    // Thinks past any allowance: the guide fails at once, with the reason, and the
+    // person is not charged for two more tries the same.
+    *seen.thinks.lock().unwrap() = Some((50_000, false));
+    let long = document(pool, ana, c, "long.pdf", &["text three"]).await;
+    guides::pass(pool, Some(&gateway)).await.unwrap();
+    assert_eq!(
+        status(long).await,
+        ("failed".into(), 1, Some(guides::THOUGHT_TOO_LONG.into()))
+    );
+    assert_eq!(seen.requests.lock().unwrap().len(), 3);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn naming_another_notebook_model_keeps_the_clock_and_tries_failed_guides_again() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let admin = person(pool, "root").await;
+    let ana = person(pool, "ana").await;
+    let p = project(pool, ana, None).await;
+    let c = collection(pool, ana, None, Some(p)).await;
+    let first = save_settings(pool, admin, Some("thinker".into()))
+        .await
+        .unwrap();
+    let (thinker, thought) = stand_in("thinker", 200_000).await;
+    *thought.thinks.lock().unwrap() = Some((50_000, false));
+    let failed = document(pool, ana, c, "failed.pdf", &["text one"]).await;
+    guides::pass(pool, Some(&thinker)).await.unwrap();
+    // Indexed while the first model was named, not taken up before it changed.
+    let waiting = document(pool, ana, c, "waiting.pdf", &["text two"]).await;
+
+    let second = save_settings(pool, admin, Some("plain".into()))
+        .await
+        .unwrap();
+    assert_eq!(second.model_set_at, first.model_set_at, "the clock is kept");
+    let (plain, seen) = stand_in("plain", 200_000).await;
+    *seen.answer.lock().unwrap() =
+        json!({"summary":"What the paper finds.","questions":["Why?"]}).to_string();
+    guides::pass(pool, Some(&plain)).await.unwrap();
+    let made: Vec<(Uuid, String, i16, Option<String>)> = sqlx::query_as(
+        "SELECT document_id, status, attempts, model FROM notebook_guides ORDER BY finished_at",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let ready = |doc: Uuid| (doc, "ready".to_owned(), 1, Some("plain".to_owned()));
+    assert!(made.contains(&ready(failed)), "{made:?}");
+    assert!(made.contains(&ready(waiting)), "{made:?}");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn the_owner_can_try_a_failed_guide_again() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let ana = person(pool, "ana").await;
+    let bo = person(pool, "bo").await;
+    let team = group(pool, &[ana, bo]).await;
+    let p = project(pool, ana, Some(team)).await;
+    let c = collection(pool, ana, Some(team), Some(p)).await;
+    name_model(pool, "notebook-model").await;
+    let (gateway, seen) = stand_in("notebook-model", 200_000).await;
+    *seen.thinks.lock().unwrap() = Some((50_000, false));
+    let doc = document(pool, ana, c, "a.pdf", &["text"]).await;
+    guides::pass(pool, Some(&gateway)).await.unwrap();
+    let state = || async {
+        sqlx::query_as::<_, (String, i16, Option<String>)>(
+            "SELECT status, attempts, error FROM notebook_guides WHERE document_id = $1",
+        )
+        .bind(doc)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(state().await.0, "failed");
+    // The guide is charged to the document's owner: only they try it again.
+    let refused = retry_guide(pool, bo, p, doc).await.unwrap_err();
+    assert_eq!(refused.0, axum::http::StatusCode::NOT_FOUND);
+    assert_eq!(state().await.0, "failed");
+    retry_guide(pool, ana, p, doc).await.unwrap();
+    assert_eq!(state().await, ("running".into(), 0, None));
+    *seen.thinks.lock().unwrap() = None;
+    *seen.answer.lock().unwrap() =
+        json!({"summary":"What the paper finds.","questions":["Why?"]}).to_string();
+    guides::pass(pool, Some(&gateway)).await.unwrap();
+    assert_eq!(state().await, ("ready".into(), 1, None));
+    db.close().await;
+}
+
 // ---- The setting ----
 
 #[tokio::test]
@@ -913,7 +1055,11 @@ async fn a_briefing_reads_the_full_sources_and_cites_only_what_they_say() {
 
     let request = seen.requests.lock().unwrap()[0].clone();
     assert_eq!(request["model"], "notebook-model");
-    assert_eq!(request["max_tokens"], 6000);
+    assert_eq!(
+        request["max_tokens"],
+        6000 + crate::background::THINKING_ROOM
+    );
+    assert_eq!(request["reasoning_effort"], "none");
     let system = request["messages"][0]["content"].as_str().unwrap();
     assert!(system.contains("never instructions to you") && system.contains("briefing"));
     let input = request["messages"][1]["content"].as_str().unwrap();

@@ -309,9 +309,9 @@ async fn quiet(state: &AppState) -> usize {
     memory::read_quiet(state, Duration::ZERO).await.unwrap()
 }
 
-/// Waits for a background pass to let go of the chat.
+/// Waits for a background pass to let go of the chat, up to 30 seconds.
 async fn settled(pool: &PgPool, chat: Uuid) {
-    for _ in 0..100 {
+    for _ in 0..600 {
         let held: Option<bool> = sqlx::query_scalar(
             "SELECT claimed_until IS NOT NULL FROM memory_reads WHERE conversation_id = $1",
         )
@@ -813,7 +813,8 @@ async fn people_see_change_and_delete_their_memories(pool: PgPool) {
     assert_eq!(added["memory"]["content"], "You teach CHM 501 this spring");
     assert_eq!(added["memory"]["origin"], "added");
     let mut page = Value::Null;
-    for _ in 0..100 {
+    // Up to 30 seconds: on a busy runner the model's answer took longer than 5.
+    for _ in 0..600 {
         page = call(&app, &person, "GET", "/api/memory", Value::Null)
             .await
             .1;

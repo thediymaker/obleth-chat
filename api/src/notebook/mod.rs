@@ -56,23 +56,31 @@ pub async fn settings(pool: &PgPool) -> Result<Settings, sqlx::Error> {
         .await
 }
 
-/// Names the Notebook model, or clears it, and records who did. Naming a different
-/// model restarts the clock guides count from.
+/// Names the Notebook model, or clears it, and records who did. Naming one where none
+/// was starts the clock guides count from; changing it keeps the clock. A newly named
+/// model tries the guides that failed again.
 pub async fn save_settings(
     pool: &PgPool,
     admin: Uuid,
     model: Option<String>,
 ) -> Result<Settings, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    let before: Option<String> =
+        sqlx::query_scalar("SELECT model FROM notebook_settings WHERE id FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await?;
     let saved: Settings = sqlx::query_as(
         "UPDATE notebook_settings SET model = $1,
-             model_set_at = CASE WHEN $1 IS NULL THEN NULL WHEN model IS DISTINCT FROM $1 THEN NOW() ELSE model_set_at END,
+             model_set_at = CASE WHEN $1 IS NULL THEN NULL WHEN model_set_at IS NULL THEN NOW() ELSE model_set_at END,
              updated_at = NOW()
          WHERE id RETURNING model, model_set_at",
     )
     .bind(model)
     .fetch_one(&mut *tx)
     .await?;
+    if saved.model.is_some() && saved.model != before {
+        guides::try_again(&mut *tx, None).await?;
+    }
     audit::record(
         &mut *tx,
         Some(admin),
@@ -419,6 +427,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/notebook/reads/{id}/retry", post(web::try_again))
         .route(
+            "/api/projects/{id}/notebook/sources/{document}/guide",
+            post(guide_again),
+        )
+        .route(
             "/api/notebook/reads/{id}",
             axum::routing::delete(web::forget),
         )
@@ -468,6 +480,7 @@ pub async fn view(s: &AppState, user: &Identity, project: Uuid) -> Result<Value,
             SELECT d.id, d.collection_id, d.name, d.mime_type, d.size, d.status, d.stage, d.progress_done, d.progress_total,
                    d.pages, d.passages, d.error, d.created_at, d.source_url, d.read_at,
                    s.document_id IS NOT NULL AS ticked, g.status AS guide_status, g.summary, g.questions,
+                   g.error AS guide_error, g.owner_id = $1 AS guide_mine,
                    r.id AS read_id, r.status AS read_status, r.error AS read_error,
                    ROW_NUMBER() OVER (PARTITION BY d.collection_id ORDER BY d.created_at DESC, d.id) AS n
             FROM knowledge_documents d
@@ -560,6 +573,11 @@ fn document_json(r: &sqlx::postgres::PgRow) -> Value {
         .get::<Option<String>, _>("guide_status")
         .map(|status| match status.as_str() {
             "ready" => json!({"status":status,"summary":r.get::<String,_>("summary"),"questions":r.get::<Vec<String>,_>("questions")}),
+            // Why it failed is the owner's to read, since it can name their limits,
+            // and theirs to try again, since the guide is charged to them.
+            "failed" if r.get::<bool, _>("guide_mine") => {
+                json!({"status":status,"error":r.get::<Option<String>,_>("guide_error"),"canRetry":true})
+            }
             _ => json!({"status":status}),
         });
     // A web page being read again, or whose last reading failed, for its owner.
@@ -571,6 +589,44 @@ fn document_json(r: &sqlx::postgres::PgRow) -> Value {
         "pages":r.get::<Option<i32>,_>("pages"),"passages":r.get::<i32,_>("passages"),"error":r.get::<Option<String>,_>("error"),
         "createdAt":r.get::<DateTime<Utc>,_>("created_at"),"ticked":r.get::<bool,_>("ticked"),"guide":guide,
         "sourceUrl":r.get::<Option<String>,_>("source_url"),"readAt":r.get::<Option<DateTime<Utc>>,_>("read_at"),"reading":reading})
+}
+
+/// Try again on a failed guide, by the document's owner, who is charged for it.
+pub async fn retry_guide(
+    pool: &PgPool,
+    user: Uuid,
+    project: Uuid,
+    document: Uuid,
+) -> Result<(), ApiError> {
+    usable(pool, user, project).await?;
+    if settings(pool).await?.model.is_none() {
+        return Err(ApiError::feature_off(
+            "No Notebook model is set on this server",
+        ));
+    }
+    let mine: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM notebook_guides WHERE document_id = $1 AND owner_id = $2)",
+    )
+    .bind(document)
+    .bind(user)
+    .fetch_one(pool)
+    .await?;
+    if !mine || tickable(pool, user, project, &[document]).await?.is_empty() {
+        return Err(ApiError::not_found());
+    }
+    guides::try_again(pool, Some(document)).await?;
+    Ok(())
+}
+
+async fn guide_again(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((id, document)): Path<(Uuid, Uuid)>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let user = s.auth.require(&headers, true).await?;
+    knowledge_on(&s)?;
+    retry_guide(&s.store.pool, user.id, id, document).await?;
+    Ok((StatusCode::ACCEPTED, Json(view(&s, &user, id).await?)))
 }
 
 async fn read(

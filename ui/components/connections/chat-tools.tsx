@@ -108,7 +108,7 @@ export function ToolsChooser({ chatId, open, onOpenChange }: { chatId: string | 
     }
   }
   return (
-    <FormDialog open={open} onOpenChange={onOpenChange} title="Tools in this chat" description="The model can use the clusters, devices and MCP servers that are on. Changes apply from the next message.">
+    <FormDialog open={open} onOpenChange={onOpenChange} title="Tools in this chat" description="The model can use the clusters, devices, Globus and MCP servers that are on. Changes apply from the next message.">
       {autoAllowed && (
         <div className="flex items-center gap-3 rounded-md border p-3">
           <Zap className="size-4 shrink-0 text-amber" />
@@ -148,7 +148,7 @@ export function ToolsChooser({ chatId, open, onOpenChange }: { chatId: string | 
           </Button>
         )}
         <Button variant="ghost" size="sm" asChild>
-          <Link href="/settings/mcp">MCP servers</Link>
+          <Link href="/settings/mcp">Connections</Link>
         </Button>
         <Button onClick={() => onOpenChange(false)}>Done</Button>
       </FormActions>

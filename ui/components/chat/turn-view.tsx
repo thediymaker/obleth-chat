@@ -8,18 +8,22 @@
 
 import { Bookmark, Check, ChevronDown, Clock, Download, File, Globe, MessageSquare, Orbit, PanelLeft, Play, Terminal, Users } from "lucide-react";
 import { useEffect, useState } from "react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Pill } from "@/components/manage/kit";
+import { api } from "@/lib/api";
 import { clock } from "@/lib/chat/composer";
 import { steerDraft } from "@/lib/chat/steer-draft";
-import { changeOf, FILE_TOOLS, filterOf, gist, isLive, runState, stagesOf, stats as statsOf, steerPlaceholder, stepMark, stepTime, browsing, TOOL_ICONS, workOf, type Row, type Stats, type Work } from "@/lib/chat/turn";
+import { changeOf, FILE_TOOLS, filterOf, gist, isLive, runState, stagesOf, stats as statsOf, steerPlaceholder, stepMark, stepTime, browsing, TOOL_ICONS, workOf, type ChangeItem, type Row, type Stats, type Work } from "@/lib/chat/turn";
 import type { ActivityEntry, Message } from "@/lib/chat/types";
 import { cn } from "@/lib/utils";
+import { versionLabels } from "@/lib/chat/build-view";
 import { useChatStore } from "./chat-provider";
 import { NamedIcon } from "./icon";
 import { Markdown } from "./markdown-view";
 import { duration, count, compact } from "@/lib/format";
 import { JobCards } from "./job-card";
+import { TransferCards } from "./transfer-card";
 
 const MARK_TONE: Record<string, string> = {
   bad: "text-destructive-foreground",
@@ -136,23 +140,29 @@ function StepText({ s }: { s: ActivityEntry }) {
   return <>{s.summary || s.tool}</>;
 }
 
-const DECISIONS: ["allow" | "chat" | "deny", (s: ActivityEntry) => string, boolean][] = [
+const DECISIONS: ["allow" | "chat" | "routine" | "deny", (s: ActivityEntry) => string, boolean][] = [
   ["allow", (s) => (s.question ? "Allow once" : "Allow"), true],
   ["chat", (s) => s.remember || "Allow for this chat", false],
+  ["routine", () => "Allow for this routine", false],
   ["deny", () => "Deny", false],
 ];
+const decisionTitle = (decision: string, s: ActivityEntry) =>
+  decision === "chat" ? `Run ${s.summary} without asking for the rest of this chat` : decision === "routine" ? `Run ${s.summary} without asking in this routine's runs from now on` : undefined;
 function Decisions({ s, size = "xs" }: { s: ActivityEntry; size?: "xs" | "sm" }) {
   const store = useChatStore();
   const [busy, setBusy] = useState(false);
+  // A card in a routine's run may allow the tool for the routine, when the change
+  // cannot destroy anything (the server says so with `routine`).
+  const decisions = DECISIONS.filter(([decision]) => decision !== "routine" || s.routine);
   return (
     <>
-      {DECISIONS.map(([decision, label, primary]) => (
+      {decisions.map(([decision, label, primary]) => (
         <Button
           key={decision}
           size={size}
           variant={primary ? "default" : "outline"}
           disabled={busy}
-          title={decision === "chat" ? `Run ${s.summary} without asking for the rest of this chat` : undefined}
+          title={decisionTitle(decision, s)}
           onClick={async () => {
             setBusy(true);
             await store.decide(s.id!, decision);
@@ -174,6 +184,40 @@ function Approval({ s }: { s: ActivityEntry }) {
       <div className="flex flex-wrap items-center gap-2">
         <Decisions s={s} />
       </div>
+    </div>
+  );
+}
+
+/** A routine's run that stopped at a step for the person's say, after it ended: what
+ *  they can do now, without a run waiting for the answer. */
+function Unanswered({ s }: { s: ActivityEntry }) {
+  const [state, setState] = useState<"" | "busy" | "done">("");
+  const routine = s.routine as { id: string; name: string; connectionId?: string; tool?: string } | undefined;
+  async function allow() {
+    setState("busy");
+    try {
+      await api.request(`/api/routines/${encodeURIComponent(routine!.id)}/grants`, { method: "POST", body: { connectionId: routine!.connectionId, tool: routine!.tool } });
+      setState("done");
+    } catch (e) {
+      toast((e as Error).message);
+      setState("");
+    }
+  }
+  return (
+    <div className="mt-2 grid gap-2 rounded-lg border border-amber/40 bg-amber/[0.06] px-3 py-2.5">
+      <span className={EYEBROW_ASK}>Needs your say</span>
+      <span className="text-md">The run stopped here, since nobody was there to answer. Reply in this chat to carry on, and you will be asked again.</span>
+      {routine?.connectionId && routine.tool && (
+        <div className="flex flex-wrap items-center gap-2">
+          {state === "done" ? (
+            <span className="text-sm text-text-2">Allowed for “{routine.name}” from its next run.</span>
+          ) : (
+            <Button size="xs" variant="outline" disabled={state === "busy"} onClick={allow} title={`Run ${s.summary} without asking in this routine's runs from now on`}>
+              Allow for this routine
+            </Button>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -336,6 +380,13 @@ function Step({ s }: { s: ActivityEntry }) {
         <Approval s={s} />
       </>
     );
+  else if (s.unanswered)
+    body = (
+      <>
+        <div className="flex items-center">{head}</div>
+        <Unanswered s={s} />
+      </>
+    );
   else if (detail && !(FILE_TOOLS.has(s.tool || "") && s.status === "completed"))
     body = (
       <details open={s.status === "error" || !!s.flagged} className="group/step">
@@ -395,9 +446,9 @@ function TraceRow({ r }: { r: Row }) {
           <Bookmark />
         </RailMark>
         <span className="min-w-0 flex-1 text-md">
-          {r.e.summary} saved <span className="text-faint">· {r.e.stat || "project saved"}</span>
+          {checkpointName(store, r.e)} saved <span className="text-faint">· {r.e.stat || "project saved"}</span>
         </span>
-        <button type="button" className="text-sm text-muted-foreground hover:text-foreground hover:underline" onClick={() => store.workspace.restoreCheckpoint(store.route.id, r.e.sha, r.e.summary || "")}>
+        <button type="button" className="text-sm text-muted-foreground hover:text-foreground hover:underline" onClick={() => store.workspace.restoreCheckpoint(store.route.id, r.e.sha, checkpointName(store, r.e))}>
           Restore
         </button>
       </li>
@@ -590,10 +641,62 @@ function Asked({ name, text }: { name: string; text: string }) {
   );
 }
 
+/** A Globus transfer waiting for approval: from where to where, each item, and what it does to files already there. */
+export function TransferAsk({ c }: { c: ChangeItem }) {
+  const t = c.transfer!;
+  const side = (label: string, s: { id: string; name: string }) => (
+    <div className="grid min-w-0 grid-cols-[2.75rem_minmax(0,1fr)] items-baseline gap-x-2">
+      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dd className="min-w-0">
+        <span className="block text-md font-medium break-words">{s.name}</span>
+        {s.name !== s.id && <span className="block font-mono text-xs break-all text-muted-foreground">{s.id}</span>}
+      </dd>
+    </div>
+  );
+  return (
+    <div className="grid min-w-0 gap-2.5 rounded-md border bg-card px-2.5 py-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-2 text-md">
+        <Pill>{c.verb}</Pill>
+        <span className="min-w-0 break-words">{c.what}</span>
+      </div>
+      <dl className="grid gap-1.5">
+        {side("From", t.from)}
+        {side("To", t.to)}
+      </dl>
+      <div className="grid gap-1">
+        <span className="text-xs text-muted-foreground">{count(t.items.length, "item")}</span>
+        <ul className="grid gap-1.5">
+          {t.items.map((item, i) => (
+            <li key={i} className="grid min-w-0 gap-0.5 rounded-sm bg-muted/50 px-2 py-1.5">
+              <span className="font-mono text-[12px] break-all">{item.from}</span>
+              <span className="flex min-w-0 items-baseline gap-1.5 font-mono text-[12px] break-all text-text-2">
+                <span aria-hidden="true" className="shrink-0 text-muted-foreground">→</span>
+                <span className="min-w-0">{item.to}</span>
+              </span>
+              {item.folder && <span className="text-xs text-muted-foreground">Folder, with everything in it</span>}
+            </li>
+          ))}
+        </ul>
+      </div>
+      {t.notes.length > 0 && (
+        <ul className="grid gap-0.5 text-sm text-text-2">
+          {t.notes.map((note) => (
+            <li key={note} className="flex gap-2">
+              <span aria-hidden="true" className="text-muted-foreground">·</span>
+              <span>{note}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 /** Why a change waits, in the words that fit where it runs. */
 export function changeNote(service?: string): string {
   if (service === "device") return "It changes the device, so it waits for you. Your browser sends it.";
   if (service === "slurm" || service === "kubernetes") return "It changes the cluster, so it waits for you. It runs as your own account.";
+  if (service === "globus") return "It acts on Globus as your own account, so it waits for you.";
   return "It changes something outside Chat, so it waits for you. It runs as your own account.";
 }
 
@@ -620,25 +723,29 @@ function AskCard({ s, now }: { s: ActivityEntry; now: number }) {
       </div>
       {change && change.items.length > 0 && (
         <div className="grid gap-2">
-          {change.items.map((c, i) => (
-            <div key={i} className="rounded-md border bg-card px-2.5 py-2">
-              <div className="flex flex-wrap items-center gap-2 text-md">
-                <Pill tone={c.verb === "Delete" || c.verb === "Cancel" ? "danger" : ""}>{c.verb}</Pill>
-                <span className="break-all font-mono text-[12px]">{c.what}</span>
-                {c.where && <span className="text-sm text-muted-foreground">in {c.where}</span>}
+          {change.items.map((c, i) =>
+            c.transfer ? (
+              <TransferAsk key={i} c={c} />
+            ) : (
+              <div key={i} className="rounded-md border bg-card px-2.5 py-2">
+                <div className="flex flex-wrap items-center gap-2 text-md">
+                  <Pill tone={c.verb === "Delete" || c.verb === "Cancel" ? "danger" : ""}>{c.verb}</Pill>
+                  <span className="break-all font-mono text-[12px]">{c.what}</span>
+                  {c.where && <span className="text-sm text-muted-foreground">in {c.where}</span>}
+                </div>
+                {c.facts.length > 0 && (
+                  <dl className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-0.5 text-sm sm:grid-cols-4">
+                    {c.facts.map(([k, v]) => (
+                      <div key={k}>
+                        <dt className="text-xs text-muted-foreground">{k}</dt>
+                        <dd className="break-all font-mono text-[12px]">{v}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                )}
               </div>
-              {c.facts.length > 0 && (
-                <dl className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-0.5 text-sm sm:grid-cols-4">
-                  {c.facts.map(([k, v]) => (
-                    <div key={k}>
-                      <dt className="text-xs text-muted-foreground">{k}</dt>
-                      <dd className="break-all font-mono text-[12px]">{v}</dd>
-                    </div>
-                  ))}
-                </dl>
-              )}
-            </div>
-          ))}
+            ),
+          )}
         </div>
       )}
       {change ? (
@@ -660,9 +767,13 @@ function AskCard({ s, now }: { s: ActivityEntry; now: number }) {
       <div className="flex flex-wrap items-center gap-2">
         <Decisions s={s} size="sm" />
       </div>
+      {change?.items.some((c) => c.transfer) && <p className="text-xs text-muted-foreground">{TRANSFER_FOR_CHAT}</p>}
     </div>
   );
 }
+
+/** What "Allow for this chat" covers on a Globus transfer: the tool, not these two collections. */
+export const TRANSFER_FOR_CHAT = "Allow for this chat lets every later transfer in this chat start without asking, between any collections.";
 
 /** The workers of a delegate step as lanes: each one's steps as they happen, and the one picked in full.
  *  The worker picked for the detail panel is kept on the store. */
@@ -838,7 +949,7 @@ function RunCard({ m, work }: { m: Message; work: Work }) {
   );
   return (
     <>
-      <section className="grid gap-3 rounded-lg border bg-card p-3" aria-label="Working">
+      <section className="grid grid-cols-[minmax(0,1fr)] gap-3 rounded-lg border bg-card p-3" aria-label="Working">
         <div className="flex items-center gap-3">
           <LiveDot tone={run.waiting[0] ? "amber" : "signal"} className="size-2.5" />
           <div className="min-w-0 flex-1">
@@ -912,7 +1023,7 @@ function ResultCard({ m, s }: { m: Message; s: Stats }) {
   const id = store.route.id;
   const previews = store.capabilities.features?.previews === true;
   return (
-    <section className="grid gap-3 rounded-lg border bg-card p-3" aria-label="What changed">
+    <section className="grid grid-cols-[minmax(0,1fr)] gap-3 rounded-lg border bg-card p-3" aria-label="What changed">
       <div className="flex flex-wrap items-start gap-3">
         <div className="min-w-0 flex-1">
           <span className="text-2xs font-medium tracking-wider text-muted-foreground uppercase">
@@ -977,6 +1088,11 @@ function ResultCard({ m, s }: { m: Message; s: Stats }) {
   );
 }
 
+/** A checkpoint's name as Versions numbers it across the chat. */
+function checkpointName(store: ReturnType<typeof useChatStore>, e: ActivityEntry) {
+  return versionLabels(store.active?.messages).get(String(e.sha || "")) || String(e.summary || "");
+}
+
 function Checkpoints({ s }: { s: Stats }) {
   const store = useChatStore();
   if (!s.checkpoints.length) return null;
@@ -992,9 +1108,9 @@ function Checkpoints({ s }: { s: Stats }) {
       <div className="flex gap-2 overflow-x-auto pb-1">
         {list.map((c, i) => (
           <div key={c.id || i} className={cn("grid min-w-40 shrink-0 gap-0.5 rounded-md border px-2.5 py-2", i === list.length - 1 && "border-foreground/40")}>
-            <strong className="truncate text-sm font-medium">{c.summary}</strong>
+            <strong className="truncate text-sm font-medium">{checkpointName(store, c)}</strong>
             <small className="truncate text-xs text-muted-foreground">{c.stat || "Project saved"}</small>
-            <button type="button" className="justify-self-start text-xs text-muted-foreground hover:text-foreground hover:underline" onClick={() => store.workspace.restoreCheckpoint(store.route.id, c.sha, c.summary || "")}>
+            <button type="button" className="justify-self-start text-xs text-muted-foreground hover:text-foreground hover:underline" onClick={() => store.workspace.restoreCheckpoint(store.route.id, c.sha, checkpointName(store, c))}>
               {i === list.length - 1 ? "Restore this" : "Restore"}
             </button>
           </div>
@@ -1011,6 +1127,7 @@ export function TurnBefore({ m }: { m: Message }) {
     <div className="mb-3 grid gap-2">
       {isLive(m) ? <RunCard m={m} work={work} /> : <ResultCard m={m} s={statsOf(work)} />}
       <JobCards m={m} />
+      <TransferCards m={m} />
     </div>
   );
 }

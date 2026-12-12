@@ -2,24 +2,29 @@
 //! person's own workspace pod, in a fresh folder of its own under the paper's folder in
 //! `.obleth-papers` (no chat's folder), holding only the paper's folder as it was on
 //! main when the person asked for the build, with the drafts they had then laid over
-//! it, so a build that waits builds what they saw. Its files go to the pod as a tar on standard input, and the PDF, the log and
-//! BibTeX's or biber's notes come back as one; the folder goes when the build ends. A
-//! name that climbs out of the folder is refused and links are left out. The command
-//! is latexmk with the workspace image's TeX Live by default (OBLETH_CHAT_PAPER_BUILD),
-//! with nothing fetched. The engine is pdfLaTeX unless one of the main file's first
-//! five lines is `% !TEX program = xelatex` or `lualatex`. latexmk reads no rc file,
-//! since one in the paper's folder is Perl it would run; TeX runs with shell escape off
-//! (no \write18, no `\input|`, no os.execute or io.popen in LuaLaTeX) and
-//! openout_any=p. TeX Live 2026 made openin_any a no-op, biber and BibTeX open a .bib
-//! by any path and LuaLaTeX's io.open reads any file, so TeX's own settings cannot keep
-//! a co-author's source from reading the builder's other files. The build therefore
-//! runs under Landlock (CONFINE): latexmk and all it starts (the engines, BibTeX,
-//! biber, makeindex) read only the build's folder and the system's programs, including
-//! TeX Live, write only in the build's folder, and on kernels with Landlock's network
-//! rules connect nowhere. A pod whose kernel has no Landlock does not build.
-//! Tectonic, the other setting, runs untrusted (shell escape off) under the same
-//! limits, with its package cache in the person's volume, which it may also write,
-//! and HTTPS to fetch the packages a paper uses on its first build.
+//! it, so a build that waits builds what they saw. Its files go to the pod as a tar on
+//! standard input, and the PDF, the log and BibTeX's or biber's notes come back as
+//! one; the folder goes when the build ends, keeping only TeX's and biber's caches and
+//! a good build's output for the paper's next build. A name that climbs out of the
+//! folder is refused and links are left out. The command is latexmk with the workspace
+//! image's TeX Live by default (OBLETH_CHAT_PAPER_BUILD), with nothing fetched. The
+//! engine is pdfLaTeX unless one of the main file's first five lines is
+//! `% !TEX program = xelatex` or `lualatex`. latexmk reads no rc file, since one in
+//! the paper's folder is Perl it would run; TeX runs with shell escape off (no
+//! \write18, no `\input|`, no os.execute or io.popen in LuaLaTeX) and openout_any=p.
+//!
+//! TeX Live 2026 made openin_any a no-op, biber and BibTeX open a .bib by any path and
+//! LuaLaTeX's io.open reads any file, so TeX's own settings cannot keep a co-author's
+//! source from reading the builder's other files. The build is confined instead, by
+//! the first that works in the pod: a user, mount and process namespace (JAIL) whose
+//! root holds only the system's programs, TeX Live, a few /dev nodes and the build's
+//! folder, with no network for latexmk and no /proc; or Landlock (CONFINE), with the
+//! same reach. Under gVisor namespaces work and Landlock does not; under runc with the
+//! default seccomp profile it is the other way round. Where neither works the build
+//! does not run, unless OBLETH_CHAT_PAPER_BUILD_UNCONFINED lets it. Tectonic, the other
+//! setting, runs untrusted (shell escape off) under the same limits, with its package
+//! cache in the person's volume, which it may also write, and the network to fetch
+//! the packages a paper uses on its first build.
 //!
 //! One build runs at a time for a person. One asked for while another runs waits, one
 //! waiting build for each paper, and they run in the order asked for. The last
@@ -211,40 +216,119 @@ except OSError as error:
     sys.exit(127)
 "#;
 
+/// Runs as root of a new user, mount and process namespace (and, without the network,
+/// a network namespace), in the build's folder $1, then runs the build ($b/run) with
+/// the main file $2 in a root of its own: a tmpfs holding only /usr and /etc (read
+/// only), the /bin, /sbin and /lib links, the font cache, four /dev nodes and the
+/// build's folder at /build, plus the folders after $2 at their own paths, written to
+/// (Tectonic's cache), or read only when given as `ro:<path>`. No /proc, no /tmp, no home, nothing else of the workspace. The
+/// environment is the one it was started with, which is the build's alone.
+pub const JAIL: &str = r#"set -e
+b=$1; main=$2; shift 2
+r=$b/root
+mkdir "$r"
+mount -t tmpfs -o mode=755 obleth "$r"
+for d in usr etc; do mkdir "$r/$d"; mount --rbind "/$d" "$r/$d"; mount -o remount,bind,ro "$r/$d" || :; done
+for d in bin sbin lib lib64; do
+  if [ -L "/$d" ]; then ln -s "$(readlink "/$d")" "$r/$d"
+  elif [ -d "/$d" ]; then mkdir "$r/$d"; mount --rbind "/$d" "$r/$d"; mount -o remount,bind,ro "$r/$d" || :; fi
+done
+mkdir -p "$r/dev" "$r/build" "$r/var/cache/fontconfig"
+if [ -d /var/cache/fontconfig ]; then
+  mount --bind /var/cache/fontconfig "$r/var/cache/fontconfig"; mount -o remount,bind,ro "$r/var/cache/fontconfig" || :
+fi
+for n in null zero random urandom; do : > "$r/dev/$n"; mount --bind "/dev/$n" "$r/dev/$n"; done
+mount --bind "$b" "$r/build"
+for d in "$@"; do
+  case $d in
+    ro:*) d=${d#ro:}; mkdir -p "$r$d"; mount --rbind "$d" "$r$d"; mount -o remount,bind,ro "$r$d" || : ;;
+    *) mkdir -p "$r$d"; mount --bind "$d" "$r$d" ;;
+  esac
+done
+mount -o remount,ro "$r" || :
+cd "$r"
+exec /usr/sbin/chroot "$r" /bin/sh -c 'cd /build/src && exec /bin/sh /build/run "$1"' sh "$main"
+"#;
+
 /// Runs in the paper's build folder with the paper's files as a tar on standard input,
-/// the main file as $1 and the time limit in seconds as $2. Each build gets a fresh
-/// folder of its own, holding only the paper's files, and removes it when it ends;
-/// what an earlier build left after its replica stopped goes once it is old. Links are
-/// removed before TeX starts. TeX runs with nothing of the pod's environment, a home
-/// and temporary folder inside the build's folder, shell escape off, (for TeX Live) no
-/// writing outside the sources and the output folder, its log unwrapped, and under
-/// CONFINE, so neither TeX nor latexmk, BibTeX, biber or makeindex reads anything of
-/// the pod's but the build's folder and the TeX distribution. Prints a tar of what it
-/// made: its exit code, what the build printed, the log, BibTeX's or biber's notes and
-/// the PDF.
+/// the main file as $1, the time limit in seconds as $2, and `unconfined` as $3 when
+/// an administrator lets builds run where they cannot be confined. Each build gets a
+/// fresh folder of its own, holding only the paper's files, and removes it when it
+/// ends; what an earlier build left after its replica stopped goes once it is old.
+/// What the paper's last build kept (TeX's and biber's caches in its home and
+/// temporary folder, and its output after a build that worked) is moved in at the
+/// start and back at the end, so one build at a time has it and the next is short.
+/// Links are removed before TeX starts. The build (latexmk and everything it starts:
+/// the engines, BibTeX, biber, makeindex; or Tectonic) runs with an environment of its
+/// own, a home and temporary folder inside the build's folder, shell escape off,
+/// (for TeX Live) no writing outside the sources and the output folder, its log
+/// unwrapped, under the time limit, and confined by the first of these that works in
+/// the pod: namespaces (JAIL), where it sees only the system's programs, TeX Live and
+/// its folder, with no network for latexmk; Landlock (CONFINE), with the same reach;
+/// neither, only when $3 allows it; otherwise it does not run (92). Prints a tar of
+/// what it made: its exit code, what the build printed, the log, BibTeX's or biber's
+/// notes and the PDF.
 fn script(build: PaperBuild, engine: Engine) -> String {
-    let (cache, cache_env, allow) = match build {
+    let (cache, cache_env, allow, bind, net) = match build {
         PaperBuild::Tectonic => (
             format!(" {CACHE}"),
             format!(" TECTONIC_CACHE_DIR={CACHE}"),
             format!(" {CACHE} tcp:443"),
+            format!(" {CACHE}"),
+            "",
         ),
-        PaperBuild::Latexmk => (String::new(), String::new(), String::new()),
+        PaperBuild::Latexmk => (
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            "n",
+        ),
     };
     format!(
-        r#"find . -mindepth 1 -maxdepth 1 ! -name 'build.*' -exec rm -rf {{}} +
+        r#"find . -mindepth 1 -maxdepth 1 ! -name 'build.*' ! -name kept -exec rm -rf {{}} +
 find . -mindepth 1 -maxdepth 1 -name 'build.*' -mmin +{STALE_MINUTES} -exec rm -rf {{}} +
-b=$(mktemp -d "$PWD/build.XXXXXXXX") || exit 90
-trap 'rm -rf "$b"' EXIT
-cd "$b" && mkdir -p src out home tmp{cache} || exit 90
+top=$PWD
+b=$(mktemp -d "$top/build.XXXXXXXX") || exit 90
+keep() {{
+  if [ -d "$b/home" ]; then
+    mkdir -p "$b/kept" && mv "$b/home" "$b/tmp" "$b/kept/"
+    if [ "$(cat "$b/out/obleth-exit" 2>/dev/null)" = 0 ]; then rm -f "$b"/out/obleth*; mv "$b/out" "$b/kept/"; fi
+    mv -T "$b/kept" "$top/kept" 2>/dev/null
+  fi
+  rm -rf "$b"
+}}
+trap 'cd "$top" && keep' EXIT
+cd "$b" || exit 90
+if mv -T "$top/kept" kept 2>/dev/null; then mv kept/* . 2>/dev/null; rm -rf kept; fi
+rm -f out/obleth*
+mkdir -p src out home tmp{cache} || exit 90
 tar -x -C src --no-same-owner --no-same-permissions -f - || exit 91
 find src -type l -exec rm -f {{}} +
-cd src || exit 90
-env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$b/home" TMPDIR="$b/tmp" LANG=C.UTF-8{cache_env} \
-  shell_escape=f openin_any=p openout_any=p max_print_line=10000 \
-  timeout -k 5 "$2" python3 -I -S -c '{CONFINE}' "$b"{allow} -- {command} > ../out/obleth-output.txt 2>&1
-echo $? > ../out/obleth-exit
-cd ../out || exit 90
+cat > run <<'OBLETH_RUN'
+exec {command}
+OBLETH_RUN
+cat > jail <<'OBLETH_JAIL'
+{JAIL}OBLETH_JAIL
+clean() {{ h=$1; shift; env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$h/home" TMPDIR="$h/tmp" LANG=C.UTF-8{cache_env} shell_escape=f openin_any=p openout_any=p max_print_line=10000 "$@"; }}
+if clean /build unshare -Urm{net} -pf --kill-child /bin/sh -c 'mount -t tmpfs obleth "$1"' sh "$b/tmp" 2>/dev/null; then
+  how="Confined: namespaces"
+  clean /build timeout -k 5 "$2" unshare -Urm{net} -pf --kill-child /bin/sh "$b/jail" "$b" "$1"{bind} > out/obleth-output.txt 2>&1
+elif py=$(command -v python3) && py=$(readlink -f -- "$py") && clean "$b" "$py" -I -S -c '{CONFINE}' "$b" -- /bin/true 2>/dev/null; then
+  how="Confined: Landlock"
+  (cd src && clean "$b" timeout -k 5 "$2" "$py" -I -S -c '{CONFINE}' "$b" "ro:${{py%/*/*}}"{allow} -- /bin/sh ../run "$1") > out/obleth-output.txt 2>&1
+elif [ "$3" = unconfined ]; then
+  how="Not confined: allowed by OBLETH_CHAT_PAPER_BUILD_UNCONFINED"
+  (cd src && clean "$b" timeout -k 5 "$2" /bin/sh ../run "$1") > out/obleth-output.txt 2>&1
+else
+  how="Neither namespaces nor Landlock can keep this build to its own folder"
+  : > out/obleth-output.txt
+  (exit 92)
+fi
+code=$?
+echo "$how" >> out/obleth-output.txt
+echo $code > out/obleth-exit
+cd out || exit 90
 stem=${{1%.tex}}
 pdf=
 [ -f "$stem.pdf" ] && pdf=$stem.pdf
@@ -266,6 +350,8 @@ pub struct BuildPod<'a> {
     pub sandboxes: &'a Sandboxes,
     pub pod: &'a OwnPod,
     pub paper: Uuid,
+    /// Whether the build may run where it cannot be confined.
+    pub unconfined: bool,
 }
 
 impl Shell for BuildPod<'_> {
@@ -280,6 +366,11 @@ impl Shell for BuildPod<'_> {
         let script = format!("mkdir -p {dir} && cd {dir} || exit 1\n{script}");
         let mut argv = vec!["sh", "-c", script.as_str(), "sh"];
         argv.extend_from_slice(args);
+        argv.push(if self.unconfined {
+            "unconfined"
+        } else {
+            "confined"
+        });
         // Sending the files gets a second for every MiB.
         let more = (stdin.map_or(0, <[u8]>::len) / (1024 * 1024)) as u64;
         let output = tokio::time::timeout(
@@ -702,7 +793,7 @@ fn read_result(raw: Result<Raw, String>, build: PaperBuild) -> (Outcome, Vec<log
             "The build took longer than {} minutes and was stopped",
             BUILD_SECONDS / 60
         )),
-        Some(92) => Some("Your workspace cannot keep a build to the paper's own files (that needs Linux's Landlock), so the build did not run. Ask an administrator to turn Landlock on where workspaces run".to_owned()),
+        Some(92) => Some("Your workspace cannot keep a build to the paper's own files, so the build did not run. It needs either user namespaces or Landlock where workspaces run; an administrator can turn one on".to_owned()),
         Some(126 | 127) => Some(match build {
             PaperBuild::Latexmk => "TeX Live is not in your workspace. Building needs this release's workspace image, or one of the site's own with TeX Live",
             PaperBuild::Tectonic => "Tectonic is not in your workspace. Building with Tectonic needs a workspace image that carries it",
@@ -1033,6 +1124,7 @@ async fn in_pod(
         sandboxes,
         pod: &pod,
         paper: paper.id,
+        unconfined: s.paper_build_unconfined,
     };
     let outcome = execute_run(pool, &paper, owner, run, s.paper_build, &shell).await;
     sandboxes.touch_pod(&pod).await;
@@ -1415,15 +1507,133 @@ mod tests {
             tectonic.contains("env -i ")
                 && tectonic.contains("TECTONIC_CACHE_DIR=/workspace/.cache/tectonic")
         );
-        assert!(tectonic.contains(" /workspace/.cache/tectonic tcp:443 -- tectonic "));
+        assert!(tectonic.contains(" /workspace/.cache/tectonic tcp:443 -- /bin/sh ../run "));
+        assert!(tectonic.contains("exec tectonic --untrusted "));
+        // Tectonic keeps the network, to fetch packages, and writes its cache.
+        assert!(tectonic.contains("unshare -Urm -pf --kill-child /bin/sh \"$b/jail\" \"$b\" \"$1\" /workspace/.cache/tectonic "));
         let latexmk = script(PaperBuild::Latexmk, Engine::PdfLatex);
         assert!(latexmk.contains("shell_escape=f openin_any=p openout_any=p"));
         assert!(!latexmk.contains("tectonic"));
-        // Every build runs confined, from a fresh folder that goes when it ends.
-        assert!(latexmk.contains(&format!("python3 -I -S -c '{CONFINE}' \"$b\" -- latexmk ")));
-        assert!(!CONFINE.contains('\''));
-        assert!(latexmk.contains("mktemp -d") && latexmk.contains("trap 'rm -rf \"$b\"' EXIT"));
+        // Every build runs confined, by namespaces without the network, else by
+        // Landlock, else only where an administrator allows it; from a fresh folder.
+        assert!(latexmk.contains("exec latexmk -norc "));
+        assert!(latexmk.contains("timeout -k 5 \"$2\" unshare -Urmn -pf --kill-child /bin/sh \"$b/jail\" \"$b\" \"$1\" >"));
+        assert!(latexmk.contains(&format!(
+            "\"$py\" -I -S -c '{CONFINE}' \"$b\" \"ro:${{py%/*/*}}\" -- /bin/sh ../run "
+        )));
+        assert!(latexmk.contains("elif [ \"$3\" = unconfined ]; then"));
+        assert!(latexmk.contains("(exit 92)"));
+        assert!(!CONFINE.contains('\'') && !JAIL.contains("proc"));
+        assert!(
+            latexmk.contains("mktemp -d") && latexmk.contains("trap 'cd \"$top\" && keep' EXIT")
+        );
         assert!(folder(Uuid::nil()).starts_with("/workspace/.obleth-papers/"));
+    }
+
+    /// The build script where neither namespaces nor Landlock work: it does not build,
+    /// unless an administrator lets it, and then says it was not confined.
+    #[test]
+    fn a_build_that_cannot_be_confined_runs_only_when_allowed() {
+        let script = script(PaperBuild::Latexmk, Engine::PdfLatex)
+            .replace(
+                "if clean /build unshare",
+                "if false && clean /build unshare",
+            )
+            .replace("elif py=", "elif false && py=");
+        let run = |allowed: &str| {
+            use std::io::Write;
+            let dir = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", &script, "sh", "main.tex", "10", allowed])
+                .current_dir(dir.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let sources = tempfile::tempdir().unwrap();
+            std::fs::write(sources.path().join("main.tex"), "\\documentclass{article}").unwrap();
+            let tar = std::process::Command::new("tar")
+                .args(["-c", "-f", "-", "-C"])
+                .arg(sources.path())
+                .arg("main.tex")
+                .output()
+                .unwrap()
+                .stdout;
+            child.stdin.take().unwrap().write_all(&tar).unwrap();
+            let out = child.wait_with_output().unwrap();
+            let files = untar(&out.stdout);
+            let text = |name: &str| String::from_utf8_lossy(&files[name]).trim().to_owned();
+            (text("obleth-exit"), text("obleth-stdout.txt"))
+        };
+        let (exit, said) = run("confined");
+        assert_eq!(exit, "92");
+        assert!(
+            said.ends_with("Neither namespaces nor Landlock can keep this build to its own folder"),
+            "{said}"
+        );
+        let (exit, said) = run("unconfined");
+        assert_ne!(exit, "92");
+        assert!(
+            said.ends_with("Not confined: allowed by OBLETH_CHAT_PAPER_BUILD_UNCONFINED"),
+            "{said}"
+        );
+    }
+
+    /// The namespace root run as the build runs it, with a command in place of TeX.
+    /// Where unprivileged namespaces work, the command sees the system's programs and
+    /// its folder and nothing else; where they do not, the build takes another way.
+    #[test]
+    fn a_build_in_namespaces_sees_only_the_system_and_its_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let b = root.path().join("build");
+        std::fs::create_dir_all(b.join("src")).unwrap();
+        std::fs::write(root.path().join("private.txt"), "PRIVATE").unwrap();
+        std::fs::write(b.join("src/paper.tex"), "PAPER").unwrap();
+        let probe = std::process::Command::new("unshare")
+            .args(["-Urmn", "-pf", "--kill-child", "/bin/sh", "-c"])
+            .arg("mount -t tmpfs obleth \"$1\"")
+            .arg("sh")
+            .arg(&b)
+            .output();
+        if !probe.is_ok_and(|out| out.status.success()) {
+            return;
+        }
+        std::fs::write(
+            b.join("run"),
+            "cat paper.tex; echo; cat ../../private.txt || echo no-private; \
+             ls /proc >/dev/null 2>&1 || echo no-proc; ls /workspace >/dev/null 2>&1 || echo no-workspace; \
+             echo x > /usr/x 2>/dev/null || echo no-usr; echo x > /x 2>/dev/null || echo no-root; \
+             echo x > made.txt && echo made; ls /\n",
+        )
+        .unwrap();
+        let out = std::process::Command::new("unshare")
+            .args(["-Urmn", "-pf", "--kill-child", "/bin/sh", "-c", JAIL, "sh"])
+            .arg(&b)
+            .arg("main.tex")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{text} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for line in [
+            "PAPER",
+            "no-private",
+            "no-proc",
+            "no-workspace",
+            "no-usr",
+            "no-root",
+            "made",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}: {text}");
+        }
+        assert!(!text.contains("PRIVATE"));
+        assert!(b.join("src/made.txt").exists());
+        assert!(!root.path().join("x").exists());
     }
 
     #[test]

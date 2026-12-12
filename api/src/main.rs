@@ -63,6 +63,7 @@ async fn main() -> Result<()> {
     state.admin_gateway_url = config.admin_gateway_url;
     state.ui_url = config.ui_url;
     state.paper_build = config.paper_build;
+    state.paper_build_unconfined = config.paper_build_unconfined;
     // One bucket holds Knowledge documents and, when set, every other file's bytes.
     let objects = obleth_chat::knowledge::ObjectStore::from_env()?;
     if objects.is_some() {

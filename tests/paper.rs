@@ -2059,16 +2059,16 @@ impl Shell for LocalPod {
         // OBLETH_CHAT_TEST_TECTONIC_CACHE keeps the packages between runs.
         let cache = std::env::var("OBLETH_CHAT_TEST_TECTONIC_CACHE")
             .unwrap_or_else(|_| format!("{root}/.cache/tectonic"));
+        // TeX lives outside /usr here: the confined build may read it too.
+        let tex = std::fs::canonicalize(format!("{}/../..", self.bin))
+            .map_err(|e| e.to_string())?
+            .display()
+            .to_string();
         let confine = format!("'{}'", build::CONFINE);
+        let jail = "/bin/sh \"$b/jail\" \"$b\" \"$1\"";
         let script = script
-            .replace(
-                &confine,
-                &if landlock() {
-                    format!("{confine} ro:{}/../..", self.bin)
-                } else {
-                    format!("'{PASS}'")
-                },
-            )
+            .replace(&confine, &format!("{confine} ro:{tex}"))
+            .replace(jail, &format!("{jail} ro:{tex}"))
             .replace("PATH=/usr/local/bin:", &format!("PATH={}:", self.bin))
             .replace(build::CACHE, &cache)
             .replace("/workspace/", &format!("{root}/"));
@@ -2077,6 +2077,13 @@ impl Shell for LocalPod {
         if let Some(seconds) = self.seconds {
             args[1] = seconds;
         }
+        // Where this machine can confine nothing, the build runs as an administrator
+        // could let it, so the rest is still tested.
+        args.push(if confinement() == "none" {
+            "unconfined"
+        } else {
+            "confined"
+        });
         let mut child = tokio::process::Command::new("sh")
             .arg("-c")
             .arg(format!(
@@ -2104,15 +2111,30 @@ impl Shell for LocalPod {
     }
 }
 
-/// Runs the command after `--` as it is, in place of the confinement.
-const PASS: &str = "import os, sys; a = sys.argv[sys.argv.index(\"--\") + 1:]; os.execvp(a[0], a)";
-
-/// Whether this machine's kernel has Landlock, so a build here runs confined.
-fn landlock() -> bool {
-    std::process::Command::new("python3")
-        .args(["-I", "-S", "-c", build::CONFINE, "/", "--", "true"])
-        .status()
-        .is_ok_and(|status| status.success())
+/// How a build is confined on this machine, as the build script decides it:
+/// "namespaces", "Landlock" or "none".
+fn confinement() -> &'static str {
+    let dir = tempfile::tempdir().unwrap();
+    let namespaces = std::process::Command::new("unshare")
+        .args(["-Urmn", "-pf", "--kill-child", "/bin/sh", "-c"])
+        .arg("mount -t tmpfs obleth \"$1\"")
+        .arg("sh")
+        .arg(dir.path())
+        .output()
+        .is_ok_and(|out| out.status.success());
+    let landlock = || {
+        std::process::Command::new("python3")
+            .args(["-I", "-S", "-c", build::CONFINE, "/", "--", "true"])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    };
+    if namespaces {
+        "namespaces"
+    } else if landlock() {
+        "Landlock"
+    } else {
+        "none"
+    }
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -2252,6 +2274,12 @@ async fn the_build_script_builds_each_skeleton_with_latexmk(pool: PgPool) {
         assert!(outcome.pdf.as_ref().unwrap().starts_with(b"%PDF-"));
         // A new paper starts without a warning.
         assert_eq!(problems(&outcome), [], "{template}");
+        // The build says how it was confined, as this machine allows.
+        let how = match confinement() {
+            "none" => "Not confined: allowed by OBLETH_CHAT_PAPER_BUILD_UNCONFINED".to_owned(),
+            how => format!("Confined: {how}"),
+        };
+        assert!(outcome.log_tail.contains(&how), "{}", outcome.log_tail);
         // Built again, from a fresh folder, it is the same paper.
         let again = build::execute(&pool, &paper, ana.who.id, PaperBuild::Latexmk, &pod).await;
         assert!(
@@ -2466,7 +2494,7 @@ async fn a_latexmk_build_writes_only_in_its_folders_and_runs_nothing(pool: PgPoo
         }
         // TeX Live 2026 made openin_any a no-op; Landlock keeps the person's other
         // files from a paper, by a path above its folder or from the root.
-        if landlock() {
+        if confinement() != "none" {
             for path in [
                 "../../../../notes.tex".to_owned(),
                 format!("{root}/notes.tex"),
@@ -2485,7 +2513,7 @@ async fn a_latexmk_build_writes_only_in_its_folders_and_runs_nothing(pool: PgPoo
                 );
             }
         } else {
-            eprintln!("No Landlock on this machine: reading is not confined here");
+            eprintln!("Nothing confines a build on this machine: reading is not checked");
         }
     }
 

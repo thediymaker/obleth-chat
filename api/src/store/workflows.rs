@@ -374,39 +374,49 @@ impl Store {
 
     pub async fn export(&self, owner: Uuid, ids: &[Uuid]) -> Result<ChatArchive, ApiError> {
         validate_ids(ids)?;
-        // Under the owner's lock: the chats and which files go with them. The
-        // files' bytes are read after the commit, as for a turn, since only the
-        // archive's own size check needs them.
+        // Under the owner's lock: the chats and which files go with them, read for
+        // all of them at once so the lock is held for the same few statements
+        // however many chats there are. The files' bytes are read after the
+        // commit, as for a turn, since only the archive's own size check needs them.
         let mut tx = self.owner_transaction(owner).await?;
+        let rows: Vec<(Uuid, String, String, String, Value, bool)> = sqlx::query_as(
+            "SELECT id,title,model,reasoning_effort,settings,temporary FROM conversations WHERE owner_id=$1 AND id=ANY($2)",
+        )
+        .bind(owner)
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut paths = read_paths(&mut tx, owner, ids).await?;
         let mut chats = Vec::new();
-        let mut budget = ARCHIVE_BYTES;
         for id in ids {
-            let chat = read_conversation(&mut tx, owner, *id).await?;
-            refuse_temporary(&chat, "exported")?;
-            if chat.messages.iter().any(|m| m.status == "pending") {
+            let (_, title, model, reasoning_effort, settings, temporary) = rows
+                .iter()
+                .find(|row| row.0 == *id)
+                .cloned()
+                .ok_or_else(ApiError::not_found)?;
+            if temporary {
+                return Err(ApiError::bad("A temporary chat can't be exported"));
+            }
+            let messages = paths.remove(id).unwrap_or_default();
+            if messages.iter().any(|m| m.status == "pending") {
                 return Err(ApiError::conflict("Stop responses before exporting"));
             }
-            let ids = chat.messages.iter().map(|m| m.id).collect::<Vec<_>>();
-            let archive = attachments::load_for_archive(&mut tx, owner, &ids, budget).await?;
-            // The files' encoded size is what the archive budget is spent on;
-            // the messages' text is counted when the archive is built below.
-            budget = budget.saturating_sub(
-                archive
-                    .files
-                    .values()
-                    .flatten()
-                    .map(|f| (f.meta().size as usize).div_ceil(3) * 4)
-                    .sum(),
-            );
-            chats.push((chat, archive));
+            chats.push((title, model, reasoning_effort, settings, messages));
         }
+        let messages = chats
+            .iter()
+            .map(|chat| chat.4.iter().map(|m| m.id).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let archives =
+            attachments::load_for_archives(&mut tx, owner, &messages, ARCHIVE_BYTES).await?;
+        let chats = chats.into_iter().zip(archives).collect::<Vec<_>>();
         tx.commit().await?;
 
         let mut conversations = Vec::new();
         let mut omitted = Vec::new();
         let mut bytes = 0usize;
         for (
-            chat,
+            (title, model, reasoning_effort, settings, messages),
             attachments::ForArchive {
                 files,
                 mut left_out,
@@ -415,14 +425,12 @@ impl Store {
         {
             let mut files = attachments::read_messages(&self.files, files).await?;
             let exported = ArchivedChat {
-                title: chat.title,
-                model: chat.model,
-                reasoning_effort: serde_json::from_value(json!(chat.reasoning_effort))
+                title,
+                model,
+                reasoning_effort: serde_json::from_value(json!(reasoning_effort))
                     .map_err(|_| ApiError::internal())?,
-                settings: serde_json::from_value(chat.settings)
-                    .map_err(|_| ApiError::internal())?,
-                messages: chat
-                    .messages
+                settings: serde_json::from_value(settings).map_err(|_| ApiError::internal())?,
+                messages: messages
                     .into_iter()
                     .map(|m| {
                         let mut content = m.content;
@@ -673,6 +681,38 @@ fn search_error(error: sqlx::Error) -> ApiError {
         _ => error.into(),
     }
 }
+/// Each chat's selected path, as `read_path` reads one, for several chats in one
+/// statement; without attachment metadata, versions or ratings, which an
+/// archive does not carry.
+async fn read_paths(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<Message>>, ApiError> {
+    let rows = sqlx::query(
+        "WITH RECURSIVE path AS (
+           SELECT m.*,0 AS depth FROM messages m JOIN conversations c ON c.selected_leaf_id=m.id
+             WHERE c.id=ANY($1) AND c.owner_id=$2 AND m.conversation_id=c.id
+           UNION ALL SELECT m.*,p.depth+1 FROM messages m JOIN path p ON m.id=p.parent_message_id
+             WHERE m.conversation_id=p.conversation_id AND p.depth<200
+         ) SELECT conversation_id,id,role,content,reasoning_content,status,usage,request_id,settings,finish_reason,error_message,created_at,parent_message_id,follow_ups,
+           follow_ups_status,activity
+           FROM path ORDER BY conversation_id,depth DESC",
+    )
+    .bind(ids)
+    .bind(owner)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut paths: HashMap<Uuid, Vec<Message>> = HashMap::new();
+    for row in rows {
+        paths
+            .entry(row.try_get("conversation_id")?)
+            .or_default()
+            .push(Message::from_row(&row)?);
+    }
+    Ok(paths)
+}
+
 fn validate_ids(ids: &[Uuid]) -> Result<(), ApiError> {
     if ids.is_empty()
         || ids.len() > MAX_ARCHIVE_CONVERSATIONS

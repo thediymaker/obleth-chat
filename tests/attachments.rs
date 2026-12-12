@@ -1495,3 +1495,116 @@ async fn a_chat_with_a_file_too_large_to_export_still_exports(pool: PgPool) {
     let json = serde_json::to_value(&archive).unwrap();
     assert_eq!(json["leftOut"], json!(["weights.npy"]));
 }
+
+thread_local! {
+    static QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// Counts the statements sqlx runs on each thread. It is the process's
+/// subscriber, so it sees every callsite whichever test reaches it first.
+struct CountQueries;
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CountQueries {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "sqlx::query" {
+            QUERIES.with(|n| n.set(n.get() + 1));
+        }
+    }
+}
+/// The statements this thread runs in `f`.
+async fn statements<T>(f: impl std::future::Future<Output = T>) -> (T, usize) {
+    use tracing_subscriber::layer::SubscriberExt;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::subscriber::set_global_default(tracing_subscriber::registry().with(CountQueries))
+            .unwrap()
+    });
+    let before = QUERIES.with(|n| n.get());
+    let value = f.await;
+    (value, QUERIES.with(|n| n.get()) - before)
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn exporting_many_chats_reads_them_together(pool: PgPool) {
+    use obleth_chat::store::Store;
+    let app = fixture(&pool).await;
+    let alice = session(&pool).await;
+    let store = Store::new(pool.clone());
+    let mut chats = vec![];
+    for n in 0..4 {
+        let chat = store
+            .create(alice.id, &format!("Chat {n}"), "text")
+            .await
+            .unwrap();
+        for turn in 0..2 {
+            let file = uploaded(
+                &app,
+                &alice,
+                text_file(
+                    &format!("notes-{n}-{turn}.md"),
+                    format!("# {n} {turn}\n").as_bytes(),
+                ),
+            )
+            .await;
+            let started = store
+                .start_turn_attached(
+                    alice.id,
+                    chat.id,
+                    &format!("Question {turn}"),
+                    "text",
+                    "",
+                    0.7,
+                    256,
+                    None,
+                    1.0,
+                    "text",
+                    &[file],
+                    false,
+                )
+                .await
+                .unwrap();
+            store
+                .finish_turn(
+                    alice.id,
+                    chat.id,
+                    started.generation_id,
+                    &format!("Answer {turn}"),
+                    "completed",
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            // A rating, which an archive does not carry.
+            let reply = started.messages.last().unwrap().id;
+            sqlx::query("INSERT INTO message_feedback(message_id,user_id,rating,model)VALUES($1,$2,1,'text')")
+                .bind(reply)
+                .bind(alice.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        chats.push(chat.id);
+    }
+    let mut alone = vec![];
+    let mut one = 0;
+    for chat in &chats {
+        let (archive, n) = statements(store.export(alice.id, &[*chat])).await;
+        one = one.max(n);
+        alone.push(serde_json::to_value(&archive.unwrap().conversations[0]).unwrap());
+    }
+    let (together, all) = statements(store.export(alice.id, &chats)).await;
+    let together = together.unwrap();
+    assert!(one > 0);
+    // Four chats take no more statements than one.
+    assert_eq!(all, one, "one chat: {one} statements, four: {all}");
+    // And each comes out as it does on its own.
+    let together = serde_json::to_value(&together).unwrap();
+    assert_eq!(together["conversations"], json!(alone));
+    let first = &together["conversations"][0];
+    assert_eq!(first["title"], "Chat 0");
+    assert_eq!(first["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        first["messages"][2]["attachments"][0]["name"],
+        "notes-0-1.md"
+    );
+    assert_eq!(first["messages"][3]["content"], "Answer 1");
+}

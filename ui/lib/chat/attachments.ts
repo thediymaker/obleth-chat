@@ -84,6 +84,8 @@ export function createAttachments({ api, toast, streaming }: AttachmentsOptions)
         if (most && file.size > most) throw new Error(`${file.name} is ${formatBytes(file.size)}, and files can be at most ${formatBytes(most)}.`);
         // The file's own bytes, unread here and not re-encoded.
         const query = new URLSearchParams({ name: file.name, type: file.type || "" });
+        // Marked as pasted, so it can go with a temporary chat it was pasted into.
+        if (text !== undefined) query.set("pasted", "1");
         const r = await api.request(`/api/attachments?${query}`, { method: "POST", raw: file, contentType: "application/octet-stream" });
         if (epoch !== sequence) return;
         const attachment: Attachment = r.attachment || r;

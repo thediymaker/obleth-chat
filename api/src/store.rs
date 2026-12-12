@@ -1164,6 +1164,20 @@ async fn delete_in(
         }
         Some(None) => {}
     }
+    // Text pasted into a temporary chat, and attached nowhere else, goes with it.
+    let pasted: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT a.id FROM attachments a
+           JOIN message_attachments ma ON ma.attachment_id = a.id
+           JOIN messages m ON m.id = ma.message_id
+           JOIN conversations c ON c.id = m.conversation_id
+         WHERE c.id = $1 AND c.owner_id = $2 AND c.temporary AND a.owner_id = $2 AND a.pasted
+           AND NOT EXISTS (SELECT 1 FROM message_attachments o JOIN messages om ON om.id = o.message_id
+                           WHERE o.attachment_id = a.id AND om.conversation_id <> $1)",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_all(&mut **tx)
+    .await?;
     let changed = sqlx::query("DELETE FROM conversations WHERE id = $1 AND owner_id = $2")
         .bind(id)
         .bind(owner)
@@ -1171,6 +1185,16 @@ async fn delete_in(
         .await?;
     if changed.rows_affected() == 0 {
         return Err(ApiError::not_found());
+    }
+    if !pasted.is_empty() {
+        sqlx::query(
+            "DELETE FROM attachments a WHERE a.id = ANY($1) AND a.owner_id = $2
+               AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id = a.id)",
+        )
+        .bind(&pasted)
+        .bind(owner)
+        .execute(&mut **tx)
+        .await?;
     }
     Ok(())
 }

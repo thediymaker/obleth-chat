@@ -463,6 +463,10 @@ async fn upload(
     // way to storage, before the body is read.
     let _held = hold(if raw { length } else { length * 2 }).await?;
     let body = crate::error::upload(body, length, too_large).await?;
+    // Text pasted into the message box is marked, so it can go with a temporary chat.
+    let pasted = raw
+        && url::form_urlencoded::parse(query.as_deref().unwrap_or("").as_bytes())
+            .any(|(key, value)| key == "pasted" && value == "1");
     // The JSON decode and the hash walk the whole file: off the async workers.
     let (incoming, digest) = tokio::task::spawn_blocking(move || {
         let incoming = if raw {
@@ -514,6 +518,12 @@ async fn upload(
         let mut tx = s.store.pool.begin().await?;
         require_owner(&mut tx, user.id, Require::Enabled).await?;
         insert_in(&mut tx, &limits, user.id, &file, &placed, &digest).await?;
+        if pasted {
+            sqlx::query("UPDATE attachments SET pasted = TRUE WHERE id = $1")
+                .bind(file.meta.id)
+                .execute(&mut *tx)
+                .await?;
+        }
         if file.searched() {
             crate::knowledge::attached::stage_in(&mut tx, user.id, &file.meta).await?;
         }

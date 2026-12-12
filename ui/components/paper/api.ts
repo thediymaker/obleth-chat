@@ -257,6 +257,9 @@ export function useNumbers(projectId: string, paperId: string, at: string) {
 
 export const fetchFile = (projectId: string, paperId: string, path: string) =>
   api.request<FileDetail>(`${paperPath(projectId, paperId)}/file?path=${enc(path)}`);
+/** Up to 30 text files of one revision of main in one request, each with the person's draft (no `base`). */
+export const fetchFiles = async (projectId: string, paperId: string, paths: string[]) =>
+  (await api.request<{ files: FileDetail[] }>(`${paperPath(projectId, paperId)}/files`, { method: "POST", body: { paths } })).files;
 
 /** `text` and `references` take the place of a template's main file and refs.bib, as a chat's suggestion wrote them. */
 export const startPaper = (projectId: string, body: { title: string; kind?: "paper" | "slides"; template?: TemplateId | DeckFormat; folder?: string; main?: string; text?: string; references?: string }) =>

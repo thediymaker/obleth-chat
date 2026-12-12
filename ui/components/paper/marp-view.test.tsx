@@ -132,4 +132,19 @@ describe("Marp slides in the browser", () => {
     expect(screen.queryByTestId("marp-print")).toBeNull();
     await waitFor(() => expect(screen.getByTestId("marp-print").getAttribute("srcdoc")).toContain("New"));
   });
+
+  it("reads a deck's images a few at a time", async () => {
+    let now = 0;
+    let most = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      most = Math.max(most, ++now);
+      await new Promise((r) => setTimeout(r, 5));
+      now--;
+      return new Response(SVG);
+    });
+    const many = Array.from({ length: 12 }, (_, i) => `![](figures/p${i}.svg)`).join("\n\n");
+    renderPage(<MarpView projectId="p1" paperId="pa1" folder="slides" deckFolder="slides" text={`---\nmarp: true\n---\n\n${many}\n`} mainSha="abc" title="Decode throughput" />);
+    await waitFor(() => expect(globalThis.fetch).toHaveBeenCalledTimes(12), { timeout: 10_000 });
+    expect(most).toBeLessThanOrEqual(4);
+  });
 });

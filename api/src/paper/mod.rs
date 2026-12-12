@@ -104,6 +104,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/projects/{id}/papers/{paper}/state", get(state_route))
         .route("/api/projects/{id}/papers/{paper}/file", get(file))
+        .route("/api/projects/{id}/papers/{paper}/files", post(files))
         .route(
             "/api/projects/{id}/papers/{paper}/draft",
             axum::routing::put(put_draft)
@@ -887,6 +888,78 @@ async fn file(
         "draft": draft.map(|(content, base, at)| json!({"content": content, "base": base, "updatedAt": at})),
         "base": base,
     })))
+}
+
+/// The most files one read of several returns.
+const MAX_FILES_AT_ONCE: usize = 30;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilesInput {
+    paths: Vec<String>,
+}
+
+/// Several text files of the paper from the same revision of main, each with the
+/// person's draft of it, as the outline reads them: the project's code is loaded
+/// once for all of them rather than once a file.
+async fn files(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((project, id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<FilesInput>,
+) -> Result<Json<Value>, ApiError> {
+    let user = s.auth.require(&headers, true).await?;
+    let pool = &s.store.pool;
+    let paper = paper_of(pool, user.id, project, id).await?;
+    if body.paths.len() > MAX_FILES_AT_ONCE {
+        return Err(ApiError::bad(format!(
+            "Ask for at most {MAX_FILES_AT_ONCE} files at once"
+        )));
+    }
+    let mut paths: Vec<String> = vec![];
+    for path in &body.paths {
+        let path = write::within(&paper.folder, path)?;
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    let drafts: Vec<(String, String, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT path, content, base, updated_at FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2 AND path = ANY($3)",
+    )
+    .bind(id)
+    .bind(user.id)
+    .bind(&paths)
+    .fetch_all(pool)
+    .await?;
+    let mut db = pool.acquire().await?;
+    let server = Repo::load(&mut db, project).await?;
+    drop(db);
+    let wanted: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let found = match &server.main {
+        Some(sha) => server.entries(sha, &wanted).await?,
+        None => vec![],
+    };
+    let mut out = vec![];
+    for path in &paths {
+        let main = match &server.main {
+            Some(sha) => match found.iter().find(|e| &e.path == path && e.is_file()) {
+                None => json!({"sha": sha, "exists": false}),
+                Some(e) if e.size.unwrap_or(0) > write::MAX_TEXT as i64 => {
+                    json!({"sha": sha, "exists": true, "size": e.size, "tooLarge": true})
+                }
+                Some(e) => {
+                    let text = as_text(server.read_file(sha, path).await?.unwrap_or_default());
+                    json!({"sha": sha, "exists": true, "size": e.size, "binary": text.is_none(), "content": text})
+                }
+            },
+            None => Value::Null,
+        };
+        let draft = drafts.iter().find(|d| &d.0 == path).map(
+            |(_, content, base, at)| json!({"content": content, "base": base, "updatedAt": at}),
+        );
+        out.push(json!({"path": path, "kind": file_kind(path), "main": main, "draft": draft, "base": null}));
+    }
+    Ok(Json(json!({"files": out})))
 }
 
 #[derive(Deserialize)]

@@ -71,6 +71,21 @@ const TYPES: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpe
 /** A figure as a data: URL, typed by its name as the figure route serves it. An SVG
  *  shown as an image runs no script. */
 async function readFigure(projectId: string, paperId: string, path: string): Promise<string> {
+  // A few at a time: each read loads the project's code on the server.
+  while (reading >= MAX_READS) await new Promise<void>((go) => waiting.push(go));
+  reading++;
+  try {
+    return await readOne(projectId, paperId, path);
+  } finally {
+    reading--;
+    waiting.shift()?.();
+  }
+}
+const MAX_READS = 4;
+let reading = 0;
+const waiting: (() => void)[] = [];
+
+async function readOne(projectId: string, paperId: string, path: string): Promise<string> {
   // Read as the PDF is: from the page's own origin, with the person's session.
   const response = await fetch(figureUrl(projectId, paperId, path), { credentials: "same-origin", cache: "no-store" });
   if (!response.ok) throw new Error(`The image could not be read (${response.status})`);

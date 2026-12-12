@@ -41,6 +41,11 @@ pub struct Config {
     pub knowledge_quota_mb: u32,
     /// OBLETH_CHAT_PAPER_BUILD: what builds a paper's PDF in a person's workspace.
     pub paper_build: PaperBuild,
+    /// OBLETH_CHAT_PAPER_BUILD_UNCONFINED: whether a paper builds in a workspace where
+    /// neither namespaces nor Landlock can keep the build to its own folder (off by
+    /// default). On, a paper's sources there can put the builder's other workspace
+    /// files into the PDF.
+    pub paper_build_unconfined: bool,
 }
 /// OBLETH_CHAT_PAPER_BUILD: `latexmk` (the default), with the TeX Live the workspace
 /// image carries; or `tectonic`, for a site whose own lighter workspace image carries
@@ -197,6 +202,8 @@ impl Config {
             knowledge_quota_mb: env::number("OBLETH_CHAT_KNOWLEDGE_USER_MB", 1..=10_000_000)?
                 .unwrap_or(2048),
             paper_build: PaperBuild::from_env()?,
+            paper_build_unconfined: env::flag("OBLETH_CHAT_PAPER_BUILD_UNCONFINED")?
+                .unwrap_or(false),
         })
     }
 }

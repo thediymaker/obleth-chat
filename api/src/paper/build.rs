@@ -1,21 +1,30 @@
 //! Building a paper's PDF. TeX never runs on this server: a build runs in the
-//! person's own workspace pod, in a folder of the paper's under `.obleth-papers` that
-//! is no chat's folder, with the paper's folder as it is on main and the person's
-//! unsaved text laid over it. Its files go to the pod as a tar on standard input and
-//! the PDF, the log and BibTeX's or biber's notes come back as one. The command is
-//! latexmk with the workspace image's TeX Live by default (OBLETH_CHAT_PAPER_BUILD),
-//! with nothing fetched. The engine is pdfLaTeX unless one of the main file's first
-//! five lines is `% !TEX program = xelatex` or `lualatex`. latexmk reads no rc file,
-//! since one in the paper's folder is Perl it would run; TeX runs with shell escape off
-//! (no \write18, no `\input|`, no os.execute or io.popen in LuaLaTeX) and openout_any=p,
-//! so it writes only in the paper's sources and its output folder. Reading is not
-//! confined: TeX Live 2026 made openin_any a no-op, biber and BibTeX open a .bib by
-//! any path, and LuaLaTeX's io.open reads any file, so a co-author's source built in
-//! my pod could put my workspace's files into the PDF; co-authors are trusted, and the
-//! build keeps only a bare environment and a home of its own. The output folder is
-//! kept after a build that succeeded, so latexmk's files make the next one short.
-//! Tectonic, the other setting, runs untrusted (shell escape off) and fetches the
-//! packages a paper uses on its first build into the person's volume.
+//! person's own workspace pod, in a fresh folder of its own under the paper's folder in
+//! `.obleth-papers` (no chat's folder), holding only the paper's folder as it was on
+//! main when the person asked for the build, with the drafts they had then laid over
+//! it, so a build that waits builds what they saw. Its files go to the pod as a tar on
+//! standard input, and the PDF, the log and BibTeX's or biber's notes come back as
+//! one; the folder goes when the build ends, keeping only TeX's and biber's caches and
+//! a good build's output for the paper's next build. A name that climbs out of the
+//! folder is refused and links are left out. The command is latexmk with the workspace
+//! image's TeX Live by default (OBLETH_CHAT_PAPER_BUILD), with nothing fetched. The
+//! engine is pdfLaTeX unless one of the main file's first five lines is
+//! `% !TEX program = xelatex` or `lualatex`. latexmk reads no rc file, since one in
+//! the paper's folder is Perl it would run; TeX runs with shell escape off (no
+//! \write18, no `\input|`, no os.execute or io.popen in LuaLaTeX) and openout_any=p.
+//!
+//! TeX Live 2026 made openin_any a no-op, biber and BibTeX open a .bib by any path and
+//! LuaLaTeX's io.open reads any file, so TeX's own settings cannot keep a co-author's
+//! source from reading the builder's other files. The build is confined instead, by
+//! the first that works in the pod: a user, mount and process namespace (JAIL) whose
+//! root holds only the system's programs, TeX Live, a few /dev nodes and the build's
+//! folder, with no network for latexmk and no /proc; or Landlock (CONFINE), with the
+//! same reach. Under gVisor namespaces work and Landlock does not; under runc with the
+//! default seccomp profile it is the other way round. Where neither works the build
+//! does not run, unless OBLETH_CHAT_PAPER_BUILD_UNCONFINED lets it. Tectonic, the other
+//! setting, runs untrusted (shell escape off) under the same limits, with its package
+//! cache in the person's volume, which it may also write, and the network to fetch
+//! the packages a paper uses on its first build.
 //!
 //! One build runs at a time for a person. One asked for while another runs waits, one
 //! waiting build for each paper, and they run in the order asked for. The last
@@ -53,8 +62,14 @@ pub const BUILD_SECONDS: u64 = 300;
 pub const MAX_PDF: usize = 32 * 1024 * 1024;
 /// The most a paper's folder may hold to be built.
 const MAX_INPUT: i64 = 64 * 1024 * 1024;
-/// How long a run stays claimed: the build, and time to send and read its files.
-const CLAIM_SECONDS: i64 = BUILD_SECONDS as i64 + 120;
+/// How long a run stays claimed without word from the replica running it. While the
+/// build runs (starting the pod, building, keeping the PDF) the claim is renewed every
+/// RENEW, so only a run whose replica stopped outlives it.
+const CLAIM_SECONDS: i64 = 120;
+/// How often a running build renews its claim.
+const RENEW: Duration = Duration::from_secs(30);
+/// A build folder older than this was left by a build that is over.
+const STALE_MINUTES: u64 = 15;
 /// The end of the log kept with a build.
 const LOG_KEPT: usize = 20_000;
 /// Tectonic's package cache, in the person's volume so it lasts.
@@ -129,29 +144,191 @@ pub fn command(build: PaperBuild, engine: Engine) -> String {
     }
 }
 
+/// Confines what it runs to the folders it is given and the system's programs, then
+/// runs the command after `--`: with Landlock, the program and everything it starts
+/// may read and run only /usr, /etc and the like, write only in the folders named,
+/// read nothing else of the pod (the person's workspace, /proc, /tmp), make no TCP
+/// connection but to the ports named (`tcp:443`) and, on kernels that have it, signal
+/// nothing outside itself. `ro:<path>` adds a folder to read. Where the kernel has no
+/// Landlock it exits 92 without running anything.
+pub const CONFINE: &str = r#"import ctypes, os, struct, sys
+def stop(why):
+    sys.stderr.write("obleth-confine: " + why + "\n")
+    sys.exit(92)
+args = sys.argv[1:]
+if "--" not in args:
+    stop("no command")
+cut = args.index("--")
+opts, cmd = args[:cut], args[cut + 1:]
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+def call(*a):
+    r = libc.syscall(*a)
+    if r < 0:
+        stop(os.strerror(ctypes.get_errno()))
+    return r
+abi = libc.syscall(ctypes.c_long(444), None, ctypes.c_size_t(0), ctypes.c_uint32(1))
+if abi < 1:
+    stop("Landlock is not available: " + os.strerror(ctypes.get_errno()))
+fs = [0x1FFF, 0x3FFF, 0x7FFF, 0x7FFF, 0xFFFF][min(abi, 5) - 1]
+net = 3 if abi >= 4 else 0
+scoped = 3 if abi >= 6 else 0
+size = 24 if abi >= 6 else 16 if abi >= 4 else 8
+attr = ctypes.create_string_buffer(struct.pack("=QQQ", fs, net, scoped)[:size], size)
+ruleset = call(ctypes.c_long(444), attr, ctypes.c_size_t(size), ctypes.c_uint32(0))
+file_rights = (1 | 2 | 4 | 0x4000 | 0x8000) & fs
+read = 1 | 4 | 8
+def allow(path, rights):
+    try:
+        fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return
+    try:
+        if not os.path.isdir(path):
+            rights &= file_rights
+        rule = ctypes.create_string_buffer(struct.pack("=Qi", rights, fd), 12)
+        call(ctypes.c_long(445), ctypes.c_int(ruleset), ctypes.c_int(1), rule, ctypes.c_uint32(0))
+    finally:
+        os.close(fd)
+for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/var/cache/fontconfig"]:
+    allow(path, read)
+for path in ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"]:
+    allow(path, 2 | 4 | 0x4000)
+for opt in opts:
+    if opt.startswith("ro:"):
+        allow(opt[3:], read)
+    elif opt.startswith("tcp:"):
+        if net:
+            rule = ctypes.create_string_buffer(struct.pack("=QQ", 2, int(opt[4:])), 16)
+            call(ctypes.c_long(445), ctypes.c_int(ruleset), ctypes.c_int(2), rule, ctypes.c_uint32(0))
+    else:
+        if not os.path.isdir(opt):
+            stop("no folder " + opt)
+        allow(opt, fs)
+if libc.prctl(38, 1, 0, 0, 0) != 0:
+    stop("no_new_privs: " + os.strerror(ctypes.get_errno()))
+call(ctypes.c_long(446), ctypes.c_int(ruleset), ctypes.c_uint32(0))
+os.close(ruleset)
+try:
+    os.execvp(cmd[0], cmd)
+except OSError as error:
+    sys.stderr.write(cmd[0] + ": " + error.strerror + "\n")
+    sys.exit(127)
+"#;
+
+/// Runs as root of a new user, mount and process namespace (and, without the network,
+/// a network namespace), in the build's folder $1, then runs the build ($b/run) with
+/// the main file $2 in a root of its own: a tmpfs holding only /usr and /etc (read
+/// only), the /bin, /sbin and /lib links, the font cache, four /dev nodes and the
+/// build's folder at /build, plus the folders after $2 at their own paths, written to
+/// (Tectonic's cache), or read only when given as `ro:<path>`. No /proc, no /tmp, no home, nothing else of the workspace. The
+/// environment is the one it was started with, which is the build's alone.
+pub const JAIL: &str = r#"set -e
+b=$1; main=$2; shift 2
+r=$b/root
+mkdir "$r"
+mount -t tmpfs -o mode=755 obleth "$r"
+for d in usr etc; do mkdir "$r/$d"; mount --rbind "/$d" "$r/$d"; mount -o remount,bind,ro "$r/$d" || :; done
+for d in bin sbin lib lib64; do
+  if [ -L "/$d" ]; then ln -s "$(readlink "/$d")" "$r/$d"
+  elif [ -d "/$d" ]; then mkdir "$r/$d"; mount --rbind "/$d" "$r/$d"; mount -o remount,bind,ro "$r/$d" || :; fi
+done
+mkdir -p "$r/dev" "$r/build" "$r/var/cache/fontconfig"
+if [ -d /var/cache/fontconfig ]; then
+  mount --bind /var/cache/fontconfig "$r/var/cache/fontconfig"; mount -o remount,bind,ro "$r/var/cache/fontconfig" || :
+fi
+for n in null zero random urandom; do : > "$r/dev/$n"; mount --bind "/dev/$n" "$r/dev/$n"; done
+mount --bind "$b" "$r/build"
+for d in "$@"; do
+  case $d in
+    ro:*) d=${d#ro:}; mkdir -p "$r$d"; mount --rbind "$d" "$r$d"; mount -o remount,bind,ro "$r$d" || : ;;
+    *) mkdir -p "$r$d"; mount --bind "$d" "$r$d" ;;
+  esac
+done
+mount -o remount,ro "$r" || :
+cd "$r"
+exec /usr/sbin/chroot "$r" /bin/sh -c 'cd /build/src && exec /bin/sh /build/run "$1"' sh "$main"
+"#;
+
 /// Runs in the paper's build folder with the paper's files as a tar on standard input,
-/// the main file as $1 and the time limit in seconds as $2. Links are removed before
-/// TeX starts. TeX runs with nothing of the pod's environment, a home of its own,
-/// shell escape off, (for TeX Live) no writing outside the sources and the output
-/// folder, and its log unwrapped. The output folder stays from a build that succeeded
-/// and goes after one that did not. Prints a tar of what it made: its exit code, what
-/// the build printed, the log, BibTeX's or biber's notes and the PDF.
+/// the main file as $1, the time limit in seconds as $2, and `unconfined` as $3 when
+/// an administrator lets builds run where they cannot be confined. Each build gets a
+/// fresh folder of its own, holding only the paper's files, and removes it when it
+/// ends; what an earlier build left after its replica stopped goes once it is old.
+/// What the paper's last build kept (TeX's and biber's caches in its home and
+/// temporary folder, and its output after a build that worked) is moved in at the
+/// start and back at the end, so one build at a time has it and the next is short.
+/// Links are removed before TeX starts. The build (latexmk and everything it starts:
+/// the engines, BibTeX, biber, makeindex; or Tectonic) runs with an environment of its
+/// own, a home and temporary folder inside the build's folder, shell escape off,
+/// (for TeX Live) no writing outside the sources and the output folder, its log
+/// unwrapped, under the time limit, and confined by the first of these that works in
+/// the pod: namespaces (JAIL), where it sees only the system's programs, TeX Live and
+/// its folder, with no network for latexmk; Landlock (CONFINE), with the same reach;
+/// neither, only when $3 allows it; otherwise it does not run (92). Prints a tar of
+/// what it made: its exit code, what the build printed, the log, BibTeX's or biber's
+/// notes and the PDF.
 fn script(build: PaperBuild, engine: Engine) -> String {
-    let (cache, cache_env) = match build {
-        PaperBuild::Tectonic => (format!(" {CACHE}"), format!(" TECTONIC_CACHE_DIR={CACHE}")),
-        PaperBuild::Latexmk => (String::new(), String::new()),
+    let (cache, cache_env, allow, bind, net) = match build {
+        PaperBuild::Tectonic => (
+            format!(" {CACHE}"),
+            format!(" TECTONIC_CACHE_DIR={CACHE}"),
+            format!(" {CACHE} tcp:443"),
+            format!(" {CACHE}"),
+            "",
+        ),
+        PaperBuild::Latexmk => (
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            "n",
+        ),
     };
     format!(
-        r#"[ "$(cat out/obleth-exit 2>/dev/null)" = 0 ] || rm -rf out
-rm -rf src home out/obleth-* && mkdir -p src out home{cache} || exit 90
+        r#"find . -mindepth 1 -maxdepth 1 ! -name 'build.*' ! -name kept -exec rm -rf {{}} +
+find . -mindepth 1 -maxdepth 1 -name 'build.*' -mmin +{STALE_MINUTES} -exec rm -rf {{}} +
+top=$PWD
+b=$(mktemp -d "$top/build.XXXXXXXX") || exit 90
+keep() {{
+  if [ -d "$b/home" ]; then
+    mkdir -p "$b/kept" && mv "$b/home" "$b/tmp" "$b/kept/"
+    if [ "$(cat "$b/out/obleth-exit" 2>/dev/null)" = 0 ]; then rm -f "$b"/out/obleth*; mv "$b/out" "$b/kept/"; fi
+    mv -T "$b/kept" "$top/kept" 2>/dev/null
+  fi
+  rm -rf "$b"
+}}
+trap 'cd "$top" && keep' EXIT
+cd "$b" || exit 90
+if mv -T "$top/kept" kept 2>/dev/null; then mv kept/* . 2>/dev/null; rm -rf kept; fi
+rm -f out/obleth*
+mkdir -p src out home tmp{cache} || exit 90
 tar -x -C src --no-same-owner --no-same-permissions -f - || exit 91
 find src -type l -exec rm -f {{}} +
-cd src || exit 90
-env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$PWD/../home" LANG=C.UTF-8{cache_env} \
-  shell_escape=f openin_any=p openout_any=p max_print_line=10000 \
-  timeout -k 5 "$2" {command} > ../out/obleth-output.txt 2>&1
-echo $? > ../out/obleth-exit
-cd ../out || exit 90
+cat > run <<'OBLETH_RUN'
+exec {command}
+OBLETH_RUN
+cat > jail <<'OBLETH_JAIL'
+{JAIL}OBLETH_JAIL
+clean() {{ h=$1; shift; env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$h/home" TMPDIR="$h/tmp" LANG=C.UTF-8{cache_env} shell_escape=f openin_any=p openout_any=p max_print_line=10000 "$@"; }}
+if clean /build unshare -Urm{net} -pf --kill-child /bin/sh -c 'mount -t tmpfs obleth "$1"' sh "$b/tmp" 2>/dev/null; then
+  how="Confined: namespaces"
+  clean /build timeout -k 5 "$2" unshare -Urm{net} -pf --kill-child /bin/sh "$b/jail" "$b" "$1"{bind} > out/obleth-output.txt 2>&1
+elif py=$(command -v python3) && py=$(readlink -f -- "$py") && clean "$b" "$py" -I -S -c '{CONFINE}' "$b" -- /bin/true 2>/dev/null; then
+  how="Confined: Landlock"
+  (cd src && clean "$b" timeout -k 5 "$2" "$py" -I -S -c '{CONFINE}' "$b" "ro:${{py%/*/*}}"{allow} -- /bin/sh ../run "$1") > out/obleth-output.txt 2>&1
+elif [ "$3" = unconfined ]; then
+  how="Not confined: allowed by OBLETH_CHAT_PAPER_BUILD_UNCONFINED"
+  (cd src && clean "$b" timeout -k 5 "$2" /bin/sh ../run "$1") > out/obleth-output.txt 2>&1
+else
+  how="Neither namespaces nor Landlock can keep this build to its own folder"
+  : > out/obleth-output.txt
+  (exit 92)
+fi
+code=$?
+echo "$how" >> out/obleth-output.txt
+echo $code > out/obleth-exit
+cd out || exit 90
 stem=${{1%.tex}}
 pdf=
 [ -f "$stem.pdf" ] && pdf=$stem.pdf
@@ -162,7 +339,7 @@ tail -c 1000000 obleth-output.txt > obleth-stdout.txt
 set -- obleth-exit obleth-stdout.txt obleth-log.txt obleth-blg.txt
 [ -f obleth-too-large ] && set -- "$@" obleth-too-large
 if [ -n "$pdf" ]; then cp -f -- "$pdf" obleth.pdf && set -- "$@" obleth.pdf; fi
-exec tar -c -f - -- "$@"
+tar -c -f - -- "$@"
 "#,
         command = command(build, engine)
     )
@@ -173,6 +350,8 @@ pub struct BuildPod<'a> {
     pub sandboxes: &'a Sandboxes,
     pub pod: &'a OwnPod,
     pub paper: Uuid,
+    /// Whether the build may run where it cannot be confined.
+    pub unconfined: bool,
 }
 
 impl Shell for BuildPod<'_> {
@@ -187,6 +366,11 @@ impl Shell for BuildPod<'_> {
         let script = format!("mkdir -p {dir} && cd {dir} || exit 1\n{script}");
         let mut argv = vec!["sh", "-c", script.as_str(), "sh"];
         argv.extend_from_slice(args);
+        argv.push(if self.unconfined {
+            "unconfined"
+        } else {
+            "confined"
+        });
         // Sending the files gets a second for every MiB.
         let more = (stdin.map_or(0, <[u8]>::len) / (1024 * 1024)) as u64;
         let output = tokio::time::timeout(
@@ -277,6 +461,14 @@ fn tail(text: &str, n: usize) -> String {
     }
 }
 
+/// Whether `path` stays where it is put: relative, with no empty, `.` or `..` part.
+fn inside(path: &str) -> bool {
+    !path.is_empty()
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
 /// What goes to the pod: the paper's folder on main with the person's drafts over
 /// it, without links, as a tar of the folder's contents; with the main it came from,
 /// whether drafts were in it, its .tex sources (path in the folder, text) and every
@@ -289,21 +481,86 @@ struct Input {
     files: Vec<String>,
 }
 
-async fn prepare(pool: &PgPool, paper: &Paper, owner: Uuid) -> Result<Input, ApiError> {
+/// What a build is of: main and the person's drafts as they were when they asked for
+/// it. A build from before these were kept has no main, and takes main as it is.
+#[derive(Debug, Clone, Default)]
+pub struct Source {
+    pub main: Option<String>,
+    pub drafts: Vec<(String, String)>,
+}
+
+impl Source {
+    fn from_row(main: Option<String>, drafts: Value) -> Self {
+        let drafts = drafts
+            .as_array()
+            .map(|all| {
+                all.iter()
+                    .filter_map(|d| {
+                        Some((
+                            d.get("path")?.as_str()?.to_owned(),
+                            d.get("content")?.as_str()?.to_owned(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self { main, drafts }
+    }
+}
+
+/// Main and person `owner`'s drafts of `paper` as they are now, as (main, drafts).
+const SOURCE_NOW: &str = "SELECT (SELECT c.main FROM project_papers pp JOIN project_code c ON c.project_id = pp.project_id WHERE pp.id = $1),
+        COALESCE((SELECT jsonb_agg(jsonb_build_object('path', path, 'content', content) ORDER BY path)
+                  FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2), '[]'::jsonb)";
+
+/// Main and person `owner`'s drafts of `paper` as they are now.
+pub async fn source_now(pool: &PgPool, paper: Uuid, owner: Uuid) -> Result<Source, ApiError> {
+    let (main, drafts): (Option<String>, Value) = sqlx::query_as(SOURCE_NOW)
+        .bind(paper)
+        .bind(owner)
+        .fetch_one(pool)
+        .await?;
+    Ok(Source::from_row(main, drafts))
+}
+
+/// What run `run` of `paper` for `owner` was asked to build.
+pub async fn source_of(
+    pool: &PgPool,
+    paper: Uuid,
+    owner: Uuid,
+    run: Uuid,
+) -> Result<Source, ApiError> {
+    let row: Option<(Option<String>, Value)> = sqlx::query_as(
+        "SELECT source_main, source_drafts FROM paper_builds WHERE paper_id = $1 AND owner_id = $2 AND run_id = $3",
+    )
+    .bind(paper)
+    .bind(owner)
+    .bind(run)
+    .fetch_optional(pool)
+    .await?;
+    match row {
+        Some((Some(main), drafts)) => Ok(Source::from_row(Some(main), drafts)),
+        // From before builds kept what they were asked for.
+        _ => source_now(pool, paper, owner).await,
+    }
+}
+
+async fn prepare(pool: &PgPool, paper: &Paper, source: &Source) -> Result<Input, ApiError> {
     let mut db = pool.acquire().await?;
     let server = Repo::load(&mut db, paper.project_id).await?;
     drop(db);
-    let main = server
-        .main
-        .clone()
-        .ok_or_else(|| ApiError::bad("The project has no code yet"))?;
-    let drafts: Vec<(String, String)> = sqlx::query_as(
-        "SELECT path, content FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2",
-    )
-    .bind(paper.id)
-    .bind(owner)
-    .fetch_all(pool)
-    .await?;
+    let main = match &source.main {
+        Some(main) => server.resolve(main).await?.ok_or_else(|| {
+            ApiError::bad(
+                "The code this build was asked for is no longer in the project. Build again",
+            )
+        })?,
+        None => server
+            .main
+            .clone()
+            .ok_or_else(|| ApiError::bad("The project has no code yet"))?,
+    };
+    let drafts = &source.drafts;
     let edits: Vec<Edit> = drafts
         .iter()
         .filter(|(path, _)| write::within(&paper.folder, path).is_ok())
@@ -328,6 +585,13 @@ async fn prepare(pool: &PgPool, paper: &Paper, owner: Uuid) -> Result<Input, Api
         all.extend(away);
         tree = server.tree_with(Some(&main), &all).await?;
         entries = server.files_under(&tree, &paper.folder).await?;
+    }
+    // A name that would land outside the build's folder is refused.
+    if let Some(entry) = entries.iter().find(|e| !inside(&e.path)) {
+        return Err(ApiError::bad(format!(
+            "{} cannot be built: its name leaves the paper's folder",
+            entry.path
+        )));
     }
     let total: i64 = entries.iter().filter_map(|e| e.size).sum();
     if total > MAX_INPUT {
@@ -396,7 +660,7 @@ async fn prepare(pool: &PgPool, paper: &Paper, owner: Uuid) -> Result<Input, Api
     })
 }
 
-/// Builds `paper` for `owner` in `sh` (their pod, or a stand-in in tests).
+/// Builds `paper` for `owner` as it is now in `sh` (their pod, or a stand-in in tests).
 pub async fn execute(
     pool: &PgPool,
     paper: &Paper,
@@ -404,8 +668,36 @@ pub async fn execute(
     build: PaperBuild,
     sh: &impl Shell,
 ) -> Outcome {
+    match source_now(pool, paper.id, owner).await {
+        Ok(source) => execute_source(pool, paper, &source, build, sh).await,
+        Err(error) => Outcome::failed(error.1),
+    }
+}
+
+/// Builds run `run` of `paper` for `owner` in `sh`: what they asked for when they did.
+pub async fn execute_run(
+    pool: &PgPool,
+    paper: &Paper,
+    owner: Uuid,
+    run: Uuid,
+    build: PaperBuild,
+    sh: &impl Shell,
+) -> Outcome {
+    match source_of(pool, paper.id, owner, run).await {
+        Ok(source) => execute_source(pool, paper, &source, build, sh).await,
+        Err(error) => Outcome::failed(error.1),
+    }
+}
+
+async fn execute_source(
+    pool: &PgPool,
+    paper: &Paper,
+    source: &Source,
+    build: PaperBuild,
+    sh: &impl Shell,
+) -> Outcome {
     let started = Instant::now();
-    let input = match prepare(pool, paper, owner).await {
+    let input = match prepare(pool, paper, source).await {
         Ok(input) => input,
         Err(error) => return Outcome::failed(error.1),
     };
@@ -501,6 +793,7 @@ fn read_result(raw: Result<Raw, String>, build: PaperBuild) -> (Outcome, Vec<log
             "The build took longer than {} minutes and was stopped",
             BUILD_SECONDS / 60
         )),
+        Some(92) => Some("Your workspace cannot keep a build to the paper's own files, so the build did not run. It needs either user namespaces or Landlock where workspaces run; an administrator can turn one on".to_owned()),
         Some(126 | 127) => Some(match build {
             PaperBuild::Latexmk => "TeX Live is not in your workspace. Building needs this release's workspace image, or one of the site's own with TeX Live",
             PaperBuild::Tectonic => "Tectonic is not in your workspace. Building with Tectonic needs a workspace image that carries it",
@@ -542,22 +835,48 @@ async fn lock_owner(tx: &mut sqlx::PgConnection, owner: Uuid) -> Result<(), ApiE
     Ok(())
 }
 
-/// Marks `paper`'s build for `owner` running as a new run.
-async fn begin(tx: &mut sqlx::PgConnection, paper: Uuid, owner: Uuid) -> Result<Uuid, ApiError> {
+/// Marks `paper`'s build for `owner` running as a new run of what they asked for:
+/// main `source_main` with drafts `source_drafts`.
+async fn begin(
+    tx: &mut sqlx::PgConnection,
+    paper: Uuid,
+    owner: Uuid,
+    source_main: Option<String>,
+    source_drafts: Value,
+) -> Result<Uuid, ApiError> {
     let run = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO paper_builds (paper_id, owner_id, status, run_id, started_at, claimed_until)
-         VALUES ($1,$2,'running',$3,NOW(),NOW() + make_interval(secs => $4))
+        "INSERT INTO paper_builds (paper_id, owner_id, status, run_id, started_at, claimed_until, source_main, source_drafts)
+         VALUES ($1,$2,'running',$3,NOW(),NOW() + make_interval(secs => $4),$5,$6)
          ON CONFLICT (paper_id, owner_id) DO UPDATE SET status = 'running', run_id = $3, started_at = NOW(),
-             claimed_until = NOW() + make_interval(secs => $4)",
+             claimed_until = NOW() + make_interval(secs => $4), source_main = $5, source_drafts = $6",
     )
     .bind(paper)
     .bind(owner)
     .bind(run)
     .bind(CLAIM_SECONDS as f64)
+    .bind(source_main)
+    .bind(source_drafts)
     .execute(&mut *tx)
     .await?;
     Ok(run)
+}
+
+/// Extends the claim of run `run` of `paper` for `owner` while it is that build's
+/// running run; false once it is not.
+pub async fn renew(pool: &PgPool, paper: Uuid, owner: Uuid, run: Uuid) -> Result<bool, ApiError> {
+    let renewed = sqlx::query(
+        "UPDATE paper_builds SET claimed_until = NOW() + make_interval(secs => $4)
+         WHERE paper_id = $1 AND owner_id = $2 AND run_id = $3 AND status = 'running'",
+    )
+    .bind(paper)
+    .bind(owner)
+    .bind(run)
+    .bind(CLAIM_SECONDS as f64)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(renewed == 1)
 }
 
 /// Asks for a build of `paper` by `owner`: it starts when none of theirs runs, and
@@ -580,13 +899,23 @@ pub async fn request(pool: &PgPool, paper: Uuid, owner: Uuid) -> Result<Requeste
     .bind(owner)
     .fetch_optional(&mut *tx)
     .await?;
+    // The build is of main and the person's drafts as they are now, when they ask.
+    let (main, drafts): (Option<String>, Value) = sqlx::query_as(SOURCE_NOW)
+        .bind(paper)
+        .bind(owner)
+        .fetch_one(&mut *tx)
+        .await?;
     let requested = if running.is_some() {
+        // Asking again keeps the paper's place and builds what is there now.
         sqlx::query(
-            "INSERT INTO paper_build_queue (owner_id, paper_id, requested_at) VALUES ($1,$2,NOW())
-             ON CONFLICT (owner_id, paper_id) DO NOTHING",
+            "INSERT INTO paper_build_queue (owner_id, paper_id, requested_at, source_main, source_drafts)
+             VALUES ($1,$2,NOW(),$3,$4)
+             ON CONFLICT (owner_id, paper_id) DO UPDATE SET source_main = $3, source_drafts = $4",
         )
         .bind(owner)
         .bind(paper)
+        .bind(&main)
+        .bind(&drafts)
         .execute(&mut *tx)
         .await?;
         Requested::Waiting
@@ -597,7 +926,7 @@ pub async fn request(pool: &PgPool, paper: Uuid, owner: Uuid) -> Result<Requeste
             .execute(&mut *tx)
             .await?;
         Requested::Started {
-            run: begin(&mut tx, paper, owner).await?,
+            run: begin(&mut tx, paper, owner, main, drafts).await?,
         }
     };
     tx.commit().await?;
@@ -664,16 +993,31 @@ pub async fn finish(
         .await?;
         kept = Some(pdf_id);
         if !outcome.drafts && outcome.main_sha.is_some() {
-            sqlx::query("UPDATE project_papers SET main_pdf_id = $2 WHERE id = $1")
+            // Two people's builds finish in any order: the paper's row is locked first,
+            // so the check below sees the other's, and a build of an older main than
+            // the published PDF's does not replace it.
+            sqlx::query("SELECT 1 FROM project_papers WHERE id = $1 FOR UPDATE")
                 .bind(paper)
-                .bind(pdf_id)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query(
+                "UPDATE project_papers pp SET main_pdf_id = $2 WHERE pp.id = $1 AND NOT EXISTS (
+                     SELECT 1 FROM paper_pdfs f
+                     JOIN project_code_tips shown ON shown.project_id = pp.project_id AND shown.tip = f.main_sha
+                     JOIN project_code_tips built ON built.project_id = pp.project_id AND built.tip = $3
+                     WHERE f.id = pp.main_pdf_id AND shown.commits > built.commits)",
+            )
+            .bind(paper)
+            .bind(pdf_id)
+            .bind(&outcome.main_sha)
+            .execute(&mut *tx)
+            .await?;
         }
     }
     sqlx::query(
         "UPDATE paper_builds SET status = $4, claimed_until = NULL, finished_at = NOW(), duration_ms = $5,
-             main_sha = $6, drafts = $7, pages = $8, log_tail = $9, problems = $10, error = $11, pdf_id = $12
+             main_sha = $6, drafts = $7, pages = $8, log_tail = $9, problems = $10, error = $11, pdf_id = $12,
+             source_drafts = '[]'
          WHERE paper_id = $1 AND owner_id = $2 AND run_id = $3",
     )
     .bind(paper)
@@ -711,17 +1055,28 @@ pub async fn finish(
     .bind(kept.unwrap_or(Uuid::nil()))
     .execute(&mut *tx)
     .await?;
-    let waiting: Option<Uuid> = sqlx::query_scalar(
+    let waiting: Option<(Uuid, Option<String>, Value)> = sqlx::query_as(
         "DELETE FROM paper_build_queue WHERE (owner_id, paper_id) =
                  (SELECT owner_id, paper_id FROM paper_build_queue WHERE owner_id = $1
                   ORDER BY requested_at, paper_id LIMIT 1)
-             RETURNING paper_id",
+             RETURNING paper_id, source_main, source_drafts",
     )
     .bind(owner)
     .fetch_optional(&mut *tx)
     .await?;
     let next = match waiting {
-        Some(next) => Some((next, begin(&mut tx, next, owner).await?)),
+        // One that waited from before builds kept their source takes main as it is.
+        Some((next, None, _)) => {
+            let (main, drafts): (Option<String>, Value) = sqlx::query_as(SOURCE_NOW)
+                .bind(next)
+                .bind(owner)
+                .fetch_one(&mut *tx)
+                .await?;
+            Some((next, begin(&mut tx, next, owner, main, drafts).await?))
+        }
+        Some((next, main, drafts)) => {
+            Some((next, begin(&mut tx, next, owner, main, drafts).await?))
+        }
         None => None,
     };
     tx.commit().await?;
@@ -739,7 +1094,13 @@ async fn paper_for(pool: &PgPool, owner: Uuid, paper: Uuid) -> Result<Paper, Api
 }
 
 /// One build in the person's pod.
-async fn in_pod(s: &AppState, sandboxes: &Sandboxes, owner: Uuid, paper: Uuid) -> Outcome {
+async fn in_pod(
+    s: &AppState,
+    sandboxes: &Sandboxes,
+    owner: Uuid,
+    paper: Uuid,
+    run: Uuid,
+) -> Outcome {
     let pool = &s.store.pool;
     let paper = match paper_for(pool, owner, paper).await {
         Ok(paper) => paper,
@@ -763,8 +1124,9 @@ async fn in_pod(s: &AppState, sandboxes: &Sandboxes, owner: Uuid, paper: Uuid) -
         sandboxes,
         pod: &pod,
         paper: paper.id,
+        unconfined: s.paper_build_unconfined,
     };
-    let outcome = execute(pool, &paper, owner, s.paper_build, &shell).await;
+    let outcome = execute_run(pool, &paper, owner, run, s.paper_build, &shell).await;
     sandboxes.touch_pod(&pod).await;
     outcome
 }
@@ -774,8 +1136,26 @@ fn spawn(s: AppState, sandboxes: Sandboxes, owner: Uuid, paper: Uuid, run: Uuid)
     tokio::spawn(async move {
         let mut next = Some((paper, run));
         while let Some((paper, run)) = next.take() {
-            let outcome = in_pod(&s, &sandboxes, owner, paper).await;
-            match finish(&s.store.pool, &s.store.files, paper, owner, run, outcome).await {
+            // The claim lasts while the build does, however long the pod takes to start.
+            let keep = tokio::spawn({
+                let pool = s.store.pool.clone();
+                async move {
+                    loop {
+                        tokio::time::sleep(RENEW).await;
+                        match renew(&pool, paper, owner, run).await {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(error) => {
+                                tracing::warn!(%paper, "could not renew a paper build's claim: {}", error.1)
+                            }
+                        }
+                    }
+                }
+            });
+            let outcome = in_pod(&s, &sandboxes, owner, paper, run).await;
+            let finished = finish(&s.store.pool, &s.store.files, paper, owner, run, outcome).await;
+            keep.abort();
+            match finished {
                 Ok(following) => next = following,
                 Err(error) => {
                     tracing::warn!(%paper, "could not record a paper's build: {}", error.1)
@@ -1104,6 +1484,9 @@ mod tests {
         );
         assert!(slow.error.unwrap().contains("was stopped") && problems.is_empty());
         assert!(slow.log_tail.contains("Caught a SIGTERM"));
+        // A pod that cannot confine the build says so.
+        let (open, _) = read_result(raw(&[("obleth-exit", b"92")]), PaperBuild::Latexmk);
+        assert!(open.error.unwrap().contains("Landlock"));
         let (big, _) = read_result(
             raw(&[("obleth-exit", b"0"), ("obleth-too-large", b"")]),
             PaperBuild::Tectonic,
@@ -1124,10 +1507,184 @@ mod tests {
             tectonic.contains("env -i ")
                 && tectonic.contains("TECTONIC_CACHE_DIR=/workspace/.cache/tectonic")
         );
+        assert!(tectonic.contains(" /workspace/.cache/tectonic tcp:443 -- /bin/sh ../run "));
+        assert!(tectonic.contains("exec tectonic --untrusted "));
+        // Tectonic keeps the network, to fetch packages, and writes its cache.
+        assert!(tectonic.contains("unshare -Urm -pf --kill-child /bin/sh \"$b/jail\" \"$b\" \"$1\" /workspace/.cache/tectonic "));
         let latexmk = script(PaperBuild::Latexmk, Engine::PdfLatex);
         assert!(latexmk.contains("shell_escape=f openin_any=p openout_any=p"));
         assert!(!latexmk.contains("tectonic"));
+        // Every build runs confined, by namespaces without the network, else by
+        // Landlock, else only where an administrator allows it; from a fresh folder.
+        assert!(latexmk.contains("exec latexmk -norc "));
+        assert!(latexmk.contains("timeout -k 5 \"$2\" unshare -Urmn -pf --kill-child /bin/sh \"$b/jail\" \"$b\" \"$1\" >"));
+        assert!(latexmk.contains(&format!(
+            "\"$py\" -I -S -c '{CONFINE}' \"$b\" \"ro:${{py%/*/*}}\" -- /bin/sh ../run "
+        )));
+        assert!(latexmk.contains("elif [ \"$3\" = unconfined ]; then"));
+        assert!(latexmk.contains("(exit 92)"));
+        assert!(!CONFINE.contains('\'') && !JAIL.contains("proc"));
+        assert!(
+            latexmk.contains("mktemp -d") && latexmk.contains("trap 'cd \"$top\" && keep' EXIT")
+        );
         assert!(folder(Uuid::nil()).starts_with("/workspace/.obleth-papers/"));
+    }
+
+    /// The build script where neither namespaces nor Landlock work: it does not build,
+    /// unless an administrator lets it, and then says it was not confined.
+    #[test]
+    fn a_build_that_cannot_be_confined_runs_only_when_allowed() {
+        let script = script(PaperBuild::Latexmk, Engine::PdfLatex)
+            .replace(
+                "if clean /build unshare",
+                "if false && clean /build unshare",
+            )
+            .replace("elif py=", "elif false && py=");
+        let run = |allowed: &str| {
+            use std::io::Write;
+            let dir = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", &script, "sh", "main.tex", "10", allowed])
+                .current_dir(dir.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let sources = tempfile::tempdir().unwrap();
+            std::fs::write(sources.path().join("main.tex"), "\\documentclass{article}").unwrap();
+            let tar = std::process::Command::new("tar")
+                .args(["-c", "-f", "-", "-C"])
+                .arg(sources.path())
+                .arg("main.tex")
+                .output()
+                .unwrap()
+                .stdout;
+            child.stdin.take().unwrap().write_all(&tar).unwrap();
+            let out = child.wait_with_output().unwrap();
+            let files = untar(&out.stdout);
+            let text = |name: &str| String::from_utf8_lossy(&files[name]).trim().to_owned();
+            (text("obleth-exit"), text("obleth-stdout.txt"))
+        };
+        let (exit, said) = run("confined");
+        assert_eq!(exit, "92");
+        assert!(
+            said.ends_with("Neither namespaces nor Landlock can keep this build to its own folder"),
+            "{said}"
+        );
+        let (exit, said) = run("unconfined");
+        assert_ne!(exit, "92");
+        assert!(
+            said.ends_with("Not confined: allowed by OBLETH_CHAT_PAPER_BUILD_UNCONFINED"),
+            "{said}"
+        );
+    }
+
+    /// The namespace root run as the build runs it, with a command in place of TeX.
+    /// Where unprivileged namespaces work, the command sees the system's programs and
+    /// its folder and nothing else; where they do not, the build takes another way.
+    #[test]
+    fn a_build_in_namespaces_sees_only_the_system_and_its_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let b = root.path().join("build");
+        std::fs::create_dir_all(b.join("src")).unwrap();
+        std::fs::write(root.path().join("private.txt"), "PRIVATE").unwrap();
+        std::fs::write(b.join("src/paper.tex"), "PAPER").unwrap();
+        let probe = std::process::Command::new("unshare")
+            .args(["-Urmn", "-pf", "--kill-child", "/bin/sh", "-c"])
+            .arg("mount -t tmpfs obleth \"$1\"")
+            .arg("sh")
+            .arg(&b)
+            .output();
+        if !probe.is_ok_and(|out| out.status.success()) {
+            return;
+        }
+        std::fs::write(
+            b.join("run"),
+            "cat paper.tex; echo; cat ../../private.txt || echo no-private; \
+             ls /proc >/dev/null 2>&1 || echo no-proc; ls /workspace >/dev/null 2>&1 || echo no-workspace; \
+             echo x > /usr/x 2>/dev/null || echo no-usr; echo x > /x 2>/dev/null || echo no-root; \
+             echo x > made.txt && echo made; ls /\n",
+        )
+        .unwrap();
+        let out = std::process::Command::new("unshare")
+            .args(["-Urmn", "-pf", "--kill-child", "/bin/sh", "-c", JAIL, "sh"])
+            .arg(&b)
+            .arg("main.tex")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{text} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for line in [
+            "PAPER",
+            "no-private",
+            "no-proc",
+            "no-workspace",
+            "no-usr",
+            "no-root",
+            "made",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}: {text}");
+        }
+        assert!(!text.contains("PRIVATE"));
+        assert!(b.join("src/made.txt").exists());
+        assert!(!root.path().join("x").exists());
+    }
+
+    #[test]
+    fn a_name_that_leaves_the_folder_is_not_laid_out() {
+        assert!(inside("paper/main.tex") && inside("main.tex"));
+        for name in [
+            "",
+            "/etc/passwd",
+            "paper/../../x",
+            "..",
+            "./a",
+            "a//b",
+            "a/",
+        ] {
+            assert!(!inside(name), "{name}");
+        }
+    }
+
+    /// The confinement run as the build runs it. Where the kernel has Landlock, the
+    /// command reads and writes its folder and nothing else of the machine's; where it
+    /// has none, nothing runs.
+    #[test]
+    fn a_confined_build_reads_only_its_folder_or_does_not_run() {
+        let root = tempfile::tempdir().unwrap();
+        let own = root.path().join("build");
+        std::fs::create_dir(&own).unwrap();
+        std::fs::write(root.path().join("private.txt"), "PRIVATE").unwrap();
+        std::fs::write(own.join("paper.tex"), "PAPER").unwrap();
+        let run = |command: &str| {
+            std::process::Command::new("python3")
+                .args(["-I", "-S", "-c", CONFINE])
+                .arg(&own)
+                .args(["--", "sh", "-c", command])
+                .current_dir(&own)
+                .output()
+                .unwrap()
+        };
+        let probe = run("cat paper.tex");
+        if probe.status.code() == Some(92) {
+            assert!(String::from_utf8_lossy(&probe.stderr).contains("Landlock is not available"));
+            assert!(probe.stdout.is_empty());
+            return;
+        }
+        assert_eq!(probe.stdout, b"PAPER");
+        let outside = run("cat ../private.txt");
+        assert!(!outside.status.success() && outside.stdout.is_empty());
+        let wrote = run("echo x > ../written.txt");
+        assert!(!wrote.status.success());
+        assert!(!root.path().join("written.txt").exists());
+        assert!(run("echo x > made.txt && cat made.txt").status.success());
+        assert!(!run("cat /proc/self/environ").status.success());
     }
 
     #[test]

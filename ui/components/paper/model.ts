@@ -242,6 +242,14 @@ export function buildLine(build: Build | null | undefined, now = Date.now(), run
 }
 
 /** "Maria has unsaved changes here", from others' drafts of the file. */
+/** Who gets the PDF a build makes, said before Build is pressed: with the person's
+ * unsaved changes in it, only they see it; a build of main is everyone's in the project. */
+export function buildAudience(drafts: number): string {
+  return drafts
+    ? "Build includes your unsaved changes, so only you get the PDF."
+    : "Build uses the saved paper, so everyone in the project gets the PDF.";
+}
+
 export function othersHere(others: OtherDraft[], path: string): string | null {
   const names = [...new Set(others.filter((o) => o.path === path).map((o) => o.person.name))];
   if (!names.length) return null;

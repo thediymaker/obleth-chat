@@ -62,7 +62,7 @@ import { CommentsPanel, type NewAnchor } from "./comments";
 import { kindName, SaveDialog, StartPaperDialog } from "./dialogs";
 import type { EditorHandle, EditorMark, Selection } from "./editor";
 import type { MarpHandle } from "./marp-view";
-import { askPrompt, buildLine, commentAnchor, hasMarkers, inFolder, othersHere, outline, problemsIn, saveMessage, sortedFiles, type Thread, threadsOf } from "./model";
+import { askPrompt, buildAudience, buildLine, commentAnchor, hasMarkers, inFolder, othersHere, outline, problemsIn, saveMessage, sortedFiles, type Thread, threadsOf } from "./model";
 import { applyFix, insertRunNumber, numberMarks, numbersLine, styleOf } from "./numbers";
 import { InsertNumberDialog, NumbersList } from "./numbers-panel";
 import { slideAt, slideOutline } from "./slides";
@@ -808,7 +808,7 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             {!marp && (
-              <Button size="sm" variant="outline" onClick={() => void build()} disabled={!st?.canBuild.ok || busy} title={st?.canBuild.ok ? "Build the PDF in your workspace" : st?.canBuild.reason || undefined}>
+              <Button size="sm" variant="outline" onClick={() => void build()} disabled={!st?.canBuild.ok || busy} title={st?.canBuild.ok ? `Build the PDF in your workspace. ${buildAudience(myDrafts.length)}` : st?.canBuild.reason || undefined}>
                 <Hammer /> Build
               </Button>
             )}
@@ -894,6 +894,7 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
           </div>
         </div>
         {!marp && !st?.canBuild.ok && st?.canBuild.reason && <p className="px-1.5 text-xs text-muted-foreground">{st.canBuild.reason}</p>}
+        {!marp && st?.canBuild.ok && <p className="px-1.5 text-xs text-muted-foreground">{buildAudience(myDrafts.length)}</p>}
         {last?.status === "failed" && last.error && !problems.length && <p className="px-1.5 text-xs text-destructive-foreground">{last.error}</p>}
         {problems.length > 0 && (
           <div className="grid gap-1">

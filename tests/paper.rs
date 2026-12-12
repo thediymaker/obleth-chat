@@ -1482,6 +1482,62 @@ async fn a_chat_in_the_project_reads_and_changes_a_paper(pool: PgPool) {
     assert!(text.contains("Reefs are very loud.") && text.contains("\\section{Conclusions}"));
 }
 
+/// A tool call that lost its text, or sent it as something else, is refused and
+/// changes nothing; an empty string sent on purpose still removes the words.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_paper_tool_call_without_its_text_changes_nothing(pool: PgPool) {
+    use paper::tools;
+    let ana = person(&pool, "Ana").await;
+    let p = project(&pool, &ana, &[]).await;
+    start(&pool, &ana, p, "article").await;
+    let chat = Uuid::new_v4();
+    let run = |name: &'static str, args: Value| {
+        let (pool, who) = (pool.clone(), ana.who.clone());
+        async move { tools::call(&pool, &who, p, chat, false, name, &args.to_string()).await }
+    };
+    let before = main_of(&pool, p).await;
+    for (name, args) in [
+        (tools::WRITE, json!({"path": "paper/main.tex"})),
+        (
+            tools::WRITE,
+            json!({"path": "paper/main.tex", "content": null}),
+        ),
+        (
+            tools::WRITE,
+            json!({"path": "paper/main.tex", "content": 7}),
+        ),
+        (
+            tools::EDIT,
+            json!({"path": "paper/main.tex", "old_text": "\\section{Introduction}"}),
+        ),
+        (
+            tools::EDIT,
+            json!({"path": "paper/main.tex", "old_text": "\\section{Introduction}", "new_text": null}),
+        ),
+        (
+            tools::EDIT,
+            json!({"path": "paper/main.tex", "new_text": "x"}),
+        ),
+    ] {
+        let called = run(name, args.clone()).await;
+        assert!(!called.ok, "{name} {args}");
+        assert!(
+            called.output.contains("is missing or is not a string"),
+            "{}",
+            called.output
+        );
+    }
+    assert_eq!(main_of(&pool, p).await, before, "nothing was written");
+    let removed = run(
+        tools::EDIT,
+        json!({"path": "paper/main.tex", "old_text": "\\section{Introduction}\n", "new_text": ""}),
+    )
+    .await;
+    assert!(removed.ok, "{}", removed.output);
+    let text = git(&pool, p, &["show", "main:paper/main.tex"]).await;
+    assert!(!text.contains("\\section{Introduction}"));
+}
+
 fn tar_of(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     for (name, data) in files {
@@ -1881,6 +1937,176 @@ async fn builds_run_one_at_a_time_and_each_paper_waits_its_turn(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_build_builds_what_was_there_when_it_was_asked_for(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let p = project(&pool, &ana, &[]).await;
+    let first = start(&pool, &ana, p, "article").await;
+    let second = start(&pool, &ana, p, "ieee").await;
+    let files = Files::new(pool.clone(), None);
+    let pod = FakePod {
+        seen: Arc::default(),
+        gate: Arc::new(tokio::sync::Semaphore::new(10)),
+        exit: "0",
+    };
+    let main_text =
+        |tar: &[u8]| String::from_utf8_lossy(&build::untar(tar)["main.tex"]).into_owned();
+    let asked = main_of(&pool, p).await;
+
+    // Ana asks with one draft, then types on before the build reaches her pod.
+    draft(&pool, &first, &ana, "paper/main.tex", &asked, "Asked for").await;
+    let build::Requested::Started { run } =
+        build::request(&pool, first.id, ana.who.id).await.unwrap()
+    else {
+        panic!("the first build starts");
+    };
+    draft(&pool, &first, &ana, "paper/main.tex", &asked, "Typed after").await;
+    // Her second paper waits, as main is now, with no drafts of hers.
+    assert_eq!(
+        build::request(&pool, second.id, ana.who.id).await.unwrap(),
+        build::Requested::Waiting
+    );
+    let outcome =
+        build::execute_run(&pool, &first, ana.who.id, run, PaperBuild::Tectonic, &pod).await;
+    assert_eq!(main_text(&pod.seen.lock().unwrap()[0]), "Asked for");
+    assert!(outcome.ok && outcome.drafts);
+    assert_eq!(outcome.main_sha.as_deref(), Some(asked.as_str()));
+
+    // Main moves while the second waits; it still builds main as it was when asked.
+    save(&pool, &ana, &first, &[]).await;
+    assert_ne!(main_of(&pool, p).await, asked);
+    let (next, next_run) = build::finish(&pool, &files, first.id, ana.who.id, run, outcome)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next, second.id);
+    let outcome = build::execute_run(
+        &pool,
+        &second,
+        ana.who.id,
+        next_run,
+        PaperBuild::Tectonic,
+        &pod,
+    )
+    .await;
+    assert!(outcome.ok && !outcome.drafts);
+    assert_eq!(outcome.main_sha.as_deref(), Some(asked.as_str()));
+    // What a build was asked for is not kept once it has run.
+    build::finish(&pool, &files, second.id, ana.who.id, next_run, outcome)
+        .await
+        .unwrap();
+    let kept: Value = sqlx::query_scalar(
+        "SELECT source_drafts FROM paper_builds WHERE paper_id = $1 AND owner_id = $2",
+    )
+    .bind(first.id)
+    .bind(ana.who.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(kept, json!([]));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_running_build_keeps_its_claim_while_it_runs(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let p = project(&pool, &ana, &[]).await;
+    let paper = start(&pool, &ana, p, "article").await;
+    let build::Requested::Started { run } =
+        build::request(&pool, paper.id, ana.who.id).await.unwrap()
+    else {
+        panic!("the build starts");
+    };
+    // A pod slow to start leaves the claim nearly spent; renewing extends it.
+    sqlx::query(
+        "UPDATE paper_builds SET claimed_until = NOW() + INTERVAL '1 second' WHERE run_id = $1",
+    )
+    .bind(run)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(build::renew(&pool, paper.id, ana.who.id, run)
+        .await
+        .unwrap());
+    let left: f64 = sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM claimed_until - NOW())::float8 FROM paper_builds WHERE run_id = $1",
+    )
+    .bind(run)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(left > 100.0, "{left}");
+    // So asking again waits behind it rather than starting a second build.
+    assert_eq!(
+        build::request(&pool, paper.id, ana.who.id).await.unwrap(),
+        build::Requested::Waiting
+    );
+    // A run that is no longer the running one is not renewed.
+    assert!(!build::renew(&pool, paper.id, ana.who.id, Uuid::new_v4())
+        .await
+        .unwrap());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_older_build_of_main_finishing_last_does_not_replace_the_newer_pdf(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let ben = person(&pool, "Ben").await;
+    let p = project(&pool, &ana, &[&ben]).await;
+    let paper = start(&pool, &ana, p, "article").await;
+    let files = Files::new(pool.clone(), None);
+    let pod = FakePod {
+        seen: Arc::default(),
+        gate: Arc::new(tokio::sync::Semaphore::new(10)),
+        exit: "0",
+    };
+    let older = main_of(&pool, p).await;
+    // Ben asks for a build of main as it is.
+    let build::Requested::Started { run: bens } =
+        build::request(&pool, paper.id, ben.who.id).await.unwrap()
+    else {
+        panic!("Ben's build starts");
+    };
+    // Ana saves a change and builds main after it, and hers finishes first.
+    draft(&pool, &paper, &ana, "paper/main.tex", &older, "Newer").await;
+    save(&pool, &ana, &paper, &[]).await;
+    let newer = main_of(&pool, p).await;
+    let build::Requested::Started { run: anas } =
+        build::request(&pool, paper.id, ana.who.id).await.unwrap()
+    else {
+        panic!("Ana's build starts");
+    };
+    let outcome =
+        build::execute_run(&pool, &paper, ana.who.id, anas, PaperBuild::Tectonic, &pod).await;
+    assert_eq!(outcome.main_sha.as_deref(), Some(newer.as_str()));
+    build::finish(&pool, &files, paper.id, ana.who.id, anas, outcome)
+        .await
+        .unwrap();
+    let outcome =
+        build::execute_run(&pool, &paper, ben.who.id, bens, PaperBuild::Tectonic, &pod).await;
+    assert_eq!(outcome.main_sha.as_deref(), Some(older.as_str()));
+    build::finish(&pool, &files, paper.id, ben.who.id, bens, outcome)
+        .await
+        .unwrap();
+    let shown: String = sqlx::query_scalar(
+        "SELECT f.main_sha FROM project_papers pp JOIN paper_pdfs f ON f.id = pp.main_pdf_id WHERE pp.id = $1",
+    )
+    .bind(paper.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        shown, newer,
+        "the older build did not replace the newer PDF"
+    );
+    // Ben still has his own build's PDF.
+    let (status, _, _) = raw_call(
+        &app(&pool).await,
+        &ben,
+        &format!("/api/projects/{p}/papers/{}/pdf?build=mine", paper.id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn comments_keep_their_words_and_their_writers(pool: PgPool) {
     let ana = person(&pool, "Ana").await;
     let ben = person(&pool, "Ben").await;
@@ -2199,7 +2425,9 @@ async fn removing_a_paper_names_whose_unsaved_drafts_go(pool: PgPool) {
 /// The build script itself, run on this machine as a workspace pod would run it, with
 /// a real Tectonic: set OBLETH_CHAT_TEST_TECTONIC to the folder that holds the binary.
 /// The pod's paths become a temporary folder's, and OBLETH_CHAT_TEST_TECTONIC_CACHE
-/// may name a package cache to keep between runs.
+/// may name a package cache to keep between runs. Where this machine's kernel has
+/// Landlock the build runs confined as in a pod, also reading the folder TeX is in;
+/// where it has none, it runs unconfined (see `landlock`).
 struct LocalPod {
     root: tempfile::TempDir,
     bin: String,
@@ -2220,7 +2448,16 @@ impl Shell for LocalPod {
         // OBLETH_CHAT_TEST_TECTONIC_CACHE keeps the packages between runs.
         let cache = std::env::var("OBLETH_CHAT_TEST_TECTONIC_CACHE")
             .unwrap_or_else(|_| format!("{root}/.cache/tectonic"));
+        // TeX lives outside /usr here: the confined build may read it too.
+        let tex = std::fs::canonicalize(format!("{}/../..", self.bin))
+            .map_err(|e| e.to_string())?
+            .display()
+            .to_string();
+        let confine = format!("'{}'", build::CONFINE);
+        let jail = "/bin/sh \"$b/jail\" \"$b\" \"$1\"";
         let script = script
+            .replace(&confine, &format!("{confine} ro:{tex}"))
+            .replace(jail, &format!("{jail} ro:{tex}"))
             .replace("PATH=/usr/local/bin:", &format!("PATH={}:", self.bin))
             .replace(build::CACHE, &cache)
             .replace("/workspace/", &format!("{root}/"));
@@ -2229,6 +2466,13 @@ impl Shell for LocalPod {
         if let Some(seconds) = self.seconds {
             args[1] = seconds;
         }
+        // Where this machine can confine nothing, the build runs as an administrator
+        // could let it, so the rest is still tested.
+        args.push(if confinement() == "none" {
+            "unconfined"
+        } else {
+            "confined"
+        });
         let mut child = tokio::process::Command::new("sh")
             .arg("-c")
             .arg(format!(
@@ -2253,6 +2497,32 @@ impl Shell for LocalPod {
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             code: out.status.code(),
         })
+    }
+}
+
+/// How a build is confined on this machine, as the build script decides it:
+/// "namespaces", "Landlock" or "none".
+fn confinement() -> &'static str {
+    let dir = tempfile::tempdir().unwrap();
+    let namespaces = std::process::Command::new("unshare")
+        .args(["-Urmn", "-pf", "--kill-child", "/bin/sh", "-c"])
+        .arg("mount -t tmpfs obleth \"$1\"")
+        .arg("sh")
+        .arg(dir.path())
+        .output()
+        .is_ok_and(|out| out.status.success());
+    let landlock = || {
+        std::process::Command::new("python3")
+            .args(["-I", "-S", "-c", build::CONFINE, "/", "--", "true"])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    };
+    if namespaces {
+        "namespaces"
+    } else if landlock() {
+        "Landlock"
+    } else {
+        "none"
     }
 }
 
@@ -2393,7 +2663,13 @@ async fn the_build_script_builds_each_skeleton_with_latexmk(pool: PgPool) {
         assert!(outcome.pdf.as_ref().unwrap().starts_with(b"%PDF-"));
         // A new paper starts without a warning.
         assert_eq!(problems(&outcome), [], "{template}");
-        // Built again, it is the same paper from the files latexmk kept.
+        // The build says how it was confined, as this machine allows.
+        let how = match confinement() {
+            "none" => "Not confined: allowed by OBLETH_CHAT_PAPER_BUILD_UNCONFINED".to_owned(),
+            how => format!("Confined: {how}"),
+        };
+        assert!(outcome.log_tail.contains(&how), "{}", outcome.log_tail);
+        // Built again, from a fresh folder, it is the same paper.
         let again = build::execute(&pool, &paper, ana.who.id, PaperBuild::Latexmk, &pod).await;
         assert!(
             again.ok && again.pages == Some(1),
@@ -2525,7 +2801,8 @@ async fn a_latexmk_build_writes_only_in_its_folders_and_runs_nothing(pool: PgPoo
     let root = pod.root.path().display().to_string();
     // A file of the person's elsewhere in the workspace.
     std::fs::write(format!("{root}/notes.tex"), "\\typeout{NOTES-WERE-READ}\n").unwrap();
-    // The build runs in .obleth-papers/<paper>/src, three folders below the workspace.
+    // The build runs in .obleth-papers/<paper>/build.*/src, four folders below the
+    // workspace.
     let marks = |name: &str| std::path::Path::new(&format!("{root}/{name}")).exists();
     for (engine, first) in [
         ("pdflatex", ""),
@@ -2539,7 +2816,7 @@ async fn a_latexmk_build_writes_only_in_its_folders_and_runs_nothing(pool: PgPoo
         // Writing by an absolute path, or above the sources, stops the build.
         for (name, target) in [
             ("abs", format!("{root}/written-{engine}.tex")),
-            ("up", format!("../../../written-up-{engine}.tex")),
+            ("up", format!("../../../../written-up-{engine}.tex")),
             ("home", "../home/written.tex".to_owned()),
         ] {
             let outcome = build_drafts(
@@ -2604,19 +2881,29 @@ async fn a_latexmk_build_writes_only_in_its_folders_and_runs_nothing(pool: PgPoo
         for mark in ["ran-write18", "ran-lua", "ran-popen", "ran-pipe"] {
             assert!(!marks(mark), "{engine}: {mark}");
         }
-        // TeX Live 2026 made openin_any a no-op: a paper reads what the pod's user can.
-        let outcome = build_drafts(
-            &pool,
-            &ana,
-            &paper,
-            &pod,
-            &[("main.tex", &doc("\\input{../../../notes.tex}"))],
-        )
-        .await;
-        assert!(
-            outcome.ok && outcome.log_tail.contains("NOTES-WERE-READ"),
-            "{engine}"
-        );
+        // TeX Live 2026 made openin_any a no-op; Landlock keeps the person's other
+        // files from a paper, by a path above its folder or from the root.
+        if confinement() != "none" {
+            for path in [
+                "../../../../notes.tex".to_owned(),
+                format!("{root}/notes.tex"),
+            ] {
+                let outcome = build_drafts(
+                    &pool,
+                    &ana,
+                    &paper,
+                    &pod,
+                    &[("main.tex", &doc(&format!("\\input{{{path}}}")))],
+                )
+                .await;
+                assert!(
+                    !outcome.ok && !outcome.log_tail.contains("NOTES-WERE-READ"),
+                    "{engine} {path}"
+                );
+            }
+        } else {
+            eprintln!("Nothing confines a build on this machine: reading is not checked");
+        }
     }
 
     // latexmk reads no rc file, so one in the paper's folder runs nothing.

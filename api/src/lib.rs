@@ -127,6 +127,9 @@ pub struct AppState {
     pub routines: routines::Running,
     /// What builds papers in people's workspaces (OBLETH_CHAT_PAPER_BUILD).
     pub paper_build: config::PaperBuild,
+    /// Whether a paper builds where it cannot be confined
+    /// (OBLETH_CHAT_PAPER_BUILD_UNCONFINED).
+    pub paper_build_unconfined: bool,
     /// How long the model may write nothing before a turn stops waiting for it
     /// (STALL_SECS; shorter only in tests).
     pub stall: Duration,
@@ -152,6 +155,7 @@ impl AppState {
             wakeups: connections::wakeups::Wakeups::default(),
             routines: routines::Running::default(),
             paper_build: config::PaperBuild::default(),
+            paper_build_unconfined: false,
             stall: Duration::from_secs(STALL_SECS),
         }
     }

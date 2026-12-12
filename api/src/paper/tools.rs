@@ -11,7 +11,7 @@ use crate::code::{
     write::{self, Edit, Written},
 };
 use crate::projects::VISIBLE;
-use crate::sandbox::tools::{numbered, replace};
+use crate::sandbox::tools::{numbered, replace, required};
 use crate::{auth::Identity, error::ApiError};
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -471,7 +471,10 @@ pub async fn call(
         };
     }
     let (result, verb, detail) = if name == WRITE {
-        let content = arg(&args, "content").to_owned();
+        let content = match required(&args, "content") {
+            Ok(content) => content.to_owned(),
+            Err(why) => return failed(failing, why),
+        };
         let lines = content.lines().count();
         let result = save(
             pool,
@@ -486,7 +489,10 @@ pub async fn call(
         .await;
         (result, "Wrote", format!("{lines} lines"))
     } else {
-        let (old, new) = (arg(&args, "old_text"), arg(&args, "new_text"));
+        let (old, new) = match (required(&args, "old_text"), required(&args, "new_text")) {
+            (Ok(old), Ok(new)) => (old, new),
+            (Err(why), _) | (_, Err(why)) => return failed(failing, why),
+        };
         if old.is_empty() {
             return failed(
                 failing,

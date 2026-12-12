@@ -1441,7 +1441,7 @@ async fn transfer_allowed(f: &Fixture, session: &(String, String), pool: &PgPool
         &f.app,
         "POST",
         &format!("/api/conversations/{chat}/approvals"),
-        json!({"callId":"call_move","decision":"allow"}),
+        json!({"callId":"call_move","generationId":approval_generation(pool, "call_move").await,"decision":"allow"}),
         session,
     )
     .await;

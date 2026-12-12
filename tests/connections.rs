@@ -2054,7 +2054,7 @@ async fn a_slurm_cluster_brings_job_output_back(pool: PgPool) {
         &f.app,
         "POST",
         &format!("/api/conversations/{again}/approvals"),
-        json!({"callId":"call_again","decision":"allow"}),
+        json!({"callId":"call_again","generationId":approval_generation(&pool, "call_again").await,"decision":"allow"}),
         &admin,
     )
     .await;

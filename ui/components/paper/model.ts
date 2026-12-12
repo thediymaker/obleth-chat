@@ -117,35 +117,50 @@ export function outline(texts: Record<string, string | undefined>, mainPath: str
 
 /** What to keep of a selection to comment on: the words, a little before and after
  *  them without white space, how far in they start counted the same way, and the
- *  line they start on. */
-export function commentAnchor(text: string, from: number, to: number) {
+ *  line they start on. Others read the words around them, so with `saved`, the saved
+ *  text under the person's unsaved draft, those come from the saved text only: for a
+ *  selection in a part the draft changed, there are none. */
+export function commentAnchor(text: string, from: number, to: number, saved: string = text) {
   const before = compact(text.slice(0, from));
-  return {
-    quote: text.slice(from, to).trim().slice(0, MAX_QUOTE),
-    prefix: before.slice(-SIDE),
-    suffix: compact(text.slice(to)).slice(0, SIDE),
-    position: before.length,
-    line: text.slice(0, from).split("\n").length,
-  };
+  const quote = text.slice(from, to).trim().slice(0, MAX_QUOTE);
+  let prefix = before.slice(-SIDE);
+  let suffix = compact(text.slice(to)).slice(0, SIDE);
+  if (saved !== text) {
+    // Each side is kept only where the saved text has it next to the same words.
+    const flat = compact(saved);
+    const words = compact(quote);
+    if (!flat.includes(prefix + words)) prefix = "";
+    if (!flat.includes(words + suffix)) suffix = "";
+  }
+  return { quote, prefix, suffix, position: before.length, line: text.slice(0, from).split("\n").length };
+}
+
+/** A text without its white space, with the place in the text of each character
+ *  left, so the words of every comment on it are found from one pass. */
+export interface FlatText {
+  flat: string;
+  where: number[];
+}
+export function flatten(text: string): FlatText {
+  const where: number[] = [];
+  const kept: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    if (!/\s/.test(text[i]!)) {
+      kept.push(text[i]!);
+      where.push(i);
+    }
+  }
+  return { flat: kept.join(""), where };
 }
 
 /** Where a comment's words are in `text` now, as [from, to), or null when they are
  *  gone. Replies and comments without words have no place of their own. */
-export function placeComment(text: string, comment: Pick<Comment, "quote" | "prefix" | "suffix" | "position">): [number, number] | null {
+export function placeComment(text: string, comment: Pick<Comment, "quote" | "prefix" | "suffix" | "position">, index: FlatText = flatten(text)): [number, number] | null {
   const words = compact(comment.quote);
   if (!words) return null;
-  // Each character of the text without white space, by its place in the text.
-  const where: number[] = [];
-  let flat = "";
-  for (let i = 0; i < text.length; i++) {
-    if (!/\s/.test(text[i]!)) {
-      flat += text[i];
-      where.push(i);
-    }
-  }
-  const at = locate(flat, { statement: comment.quote, prefix: comment.prefix, suffix: comment.suffix, position: comment.position });
+  const at = locate(index.flat, { statement: comment.quote, prefix: comment.prefix, suffix: comment.suffix, position: comment.position });
   if (at < 0) return null;
-  return [where[at]!, where[at + words.length - 1]! + 1];
+  return [index.where[at]!, index.where[at + words.length - 1]! + 1];
 }
 
 /** The line a position in `text` is on, from 1. */
@@ -161,12 +176,34 @@ export interface Thread {
 }
 
 /** A file's comment threads: placed ones in the order of the text, then those whose
- *  words have changed. */
+ *  words have changed. The text is read once for all of them. */
 export function threadsOf(comments: Comment[], path: string, text: string): { placed: Thread[]; changed: Thread[] } {
   const firsts = comments.filter((c) => !c.parentId && c.path === path);
+  if (!firsts.length) return { placed: [], changed: [] };
+  const replies = new Map<string, Comment[]>();
+  for (const c of comments) {
+    if (!c.parentId) continue;
+    const list = replies.get(c.parentId);
+    if (list) list.push(c);
+    else replies.set(c.parentId, [c]);
+  }
+  const index = flatten(text);
+  // Where each line starts, for the line a comment's words are on.
+  const starts = [0];
+  for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) starts.push(i + 1);
+  const lineAt = (at: number) => {
+    let low = 0;
+    let high = starts.length - 1;
+    while (low < high) {
+      const mid = (low + high + 1) >> 1;
+      if (starts[mid]! <= at) low = mid;
+      else high = mid - 1;
+    }
+    return low + 1;
+  };
   const threads = firsts.map((first) => {
-    const range = placeComment(text, first);
-    return { first, replies: comments.filter((c) => c.parentId === first.id), range, line: range ? lineOf(text, range[0]) : null };
+    const range = placeComment(text, first, index);
+    return { first, replies: replies.get(first.id) || [], range, line: range ? lineAt(range[0]) : null };
   });
   return {
     placed: threads.filter((t) => t.range).sort((a, b) => a.range![0] - b.range![0]),

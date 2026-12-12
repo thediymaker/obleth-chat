@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Build, Comment } from "./api";
-import { askPrompt, buildLine, commentAnchor, hasMarkers, inputsOf, othersHere, outline, placeComment, plainTitle, saveMessage, stripComment, threadsOf } from "./model";
+import { askPrompt, buildLine, commentAnchor, hasMarkers, inputsOf, lineOf, othersHere, outline, placeComment, plainTitle, saveMessage, stripComment, threadsOf } from "./model";
 
 const main = String.raw`\documentclass{article}
 \begin{document}
@@ -69,6 +69,26 @@ describe("comments find their words", () => {
     expect(anchor.suffix.startsWith("buysless.")).toBe(true);
     expect(placeComment(text, anchor)).toEqual([from, from + "each doubling".length]);
   });
+  it("takes the words around them from the saved text only, none beside unsaved text", () => {
+    const draft = text.replace("Decode", "Decode (private note)") + "\nA new paragraph not saved yet.";
+    // Unsaved words before them: that side is left out, the saved side kept.
+    const early = draft.indexOf("throughput rises");
+    const first = commentAnchor(draft, early, early + "throughput rises".length, text);
+    expect(first.prefix).toBe("");
+    expect(first.suffix.startsWith("withmax-num-seqsatevery")).toBe(true);
+    // Unsaved words after them.
+    const late = draft.indexOf("each doubling");
+    const second = commentAnchor(draft, late, late + "each doubling".length, text);
+    expect(second.prefix.endsWith("weran,but")).toBe(true);
+    expect(second.suffix).toBe("");
+    expect(placeComment(draft, second)).toEqual([late, late + "each doubling".length]);
+    // In a part only the draft has: the words, and nothing around them.
+    const fresh = draft.indexOf("new paragraph");
+    expect(commentAnchor(draft, fresh, fresh + "new paragraph".length, text)).toMatchObject({ quote: "new paragraph", prefix: "", suffix: "" });
+    // With nothing unsaved, as before.
+    expect(commentAnchor(text, 0, 6, text)).toEqual(commentAnchor(text, 0, 6));
+    expect(commentAnchor(text, 0, 6).suffix).not.toBe("");
+  });
   it("finds them again after the text around them changes", () => {
     const from = text.indexOf("each doubling");
     const anchor = commentAnchor(text, from, from + 13);
@@ -92,6 +112,31 @@ describe("comments find their words", () => {
     expect(here[0]!.replies.map((r) => r.id)).toEqual(["r"]);
     expect(here[0]!.line).toBe(2);
     expect(changed.map((t) => t.first.id)).toEqual(["b"]);
+  });
+});
+
+describe("a file's comment threads", () => {
+  it("places many threads in the order of the text, with their replies and lines, in any script", () => {
+    // Accents, CJK, an emoji (two UTF-16 units) and a no-break space among the words.
+    const line = (i: number) => `Line ${i}: café 日本語 😀 naïve\u00a0text number ${i} ends here.`;
+    const text = Array.from({ length: 400 }, (_, i) => line(i)).join("\n");
+    const firsts = [310, 5, 77, 199, 0, 398].map((n, k) => {
+      const from = text.indexOf(`number ${n} ends`);
+      return comment({ id: `t${k}`, ...commentAnchor(text, from - 22, from + `number ${n}`.length) });
+    });
+    const replies = firsts.flatMap((f, k) => Array.from({ length: k % 3 }, (_, j) => comment({ id: `${f.id}-r${j}`, parentId: f.id, body: `reply ${j}` })));
+    // Replies arrive interleaved with the threads, as the list is ordered by time.
+    const all = [...replies.slice(0, 2), ...firsts, ...replies.slice(2)];
+    const { placed, changed } = threadsOf(all, "paper/main.tex", text);
+    expect(changed).toEqual([]);
+    expect(placed.map((t) => t.first.id)).toEqual(["t4", "t1", "t2", "t3", "t0", "t5"]);
+    for (const t of placed) {
+      expect(t.range).toEqual(placeComment(text, t.first));
+      expect(text.slice(t.range![0], t.range![1])).toBe(t.first.quote);
+      expect(t.line).toBe(lineOf(text, t.range![0]));
+      expect(t.replies.map((r) => r.id)).toEqual(replies.filter((r) => r.parentId === t.first.id).map((r) => r.id));
+    }
+    expect(placed.find((t) => t.first.id === "t0")!.line).toBe(311);
   });
 });
 

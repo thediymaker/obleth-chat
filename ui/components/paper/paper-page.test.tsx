@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { mockApi, renderPage } from "@/components/manage/test-utils";
 import { fakeStore } from "@/components/workspace/test-store";
 import { chatDraft } from "@/lib/chat/chat-draft";
-import type { RequestOptions } from "@/lib/api";
+import { ApiError, type RequestOptions } from "@/lib/api";
 import type { Comment, FileDetail, NumberItem, Numbers, Paper, PaperDetail } from "./api";
 import { ProjectPaper } from "./paper-page";
 
@@ -125,12 +125,14 @@ interface Setup {
   save?: unknown;
   numbers?: Numbers;
   features?: Record<string, boolean>;
+  remove?: (path: string) => unknown;
 }
-function setup({ papers = [paper], detail = state(), files = {}, comments = [], save, numbers = { available: false }, features = {} }: Setup = {}) {
+function setup({ papers = [paper], detail = state(), files = {}, comments = [], save, numbers = { available: false }, features = {}, remove }: Setup = {}) {
   const all: Record<string, FileDetail> = { "paper/main.tex": file("paper/main.tex", MAIN), "paper/refs.bib": file("paper/refs.bib", "@book{x,}\n"), ...files };
   return mockApi((path: string, options: RequestOptions) => {
     if (path === "/api/projects/p1/papers" && options.method === "POST") return { paper };
     if (path === "/api/projects/p1/papers") return { papers, limit: 10, templates: [], decks: [] };
+    if (remove && options.method === "DELETE" && path.startsWith("/api/projects/p1/papers/pa1?")) return remove(path);
     if (path === "/api/projects/p1/papers/pa1" || path === "/api/projects/p1/papers/pa1/state") return detail;
     if (path.startsWith("/api/projects/p1/papers/pa1/file?path=")) return all[decodeURIComponent(path.split("path=")[1]!)] ?? file("x", "");
     if (path === "/api/projects/p1/papers/pa1/files") return { files: (options.body as { paths: string[] }).paths.map((p) => all[p] ?? file(p, "")) };
@@ -213,7 +215,7 @@ describe("the Paper tab", () => {
     const editor = await screen.findByLabelText("Text of paper/main.tex");
     fireEvent.change(editor, { target: { value: MAIN + "More.\n" } });
     expect(await screen.findByRole("button", { name: "Save (1)" })).toBeEnabled();
-    await waitFor(() => expect(calls.find((c) => c.path.endsWith("/draft"))?.body).toEqual({ path: "paper/main.tex", base: SHA, content: MAIN + "More.\n" }), { timeout: 3000 });
+    await waitFor(() => expect(calls.find((c) => c.path.endsWith("/draft"))?.body).toEqual({ path: "paper/main.tex", base: SHA, content: MAIN + "More.\n", revision: null }), { timeout: 3000 });
   });
 
   it("says quietly who else has unsaved changes, and when main moved under a draft", async () => {
@@ -289,7 +291,7 @@ describe("the Paper tab", () => {
     const calls = setup({
       detail: state({ drafts: [{ path: "paper/main.tex", base: SHA, updatedAt: "x", bytes: 10 }] }),
       files: { "paper/main.tex": file("paper/main.tex", MAIN, { draft: { content: MAIN + "my text\n", base: SHA, updatedAt: "x" } }) },
-      save: { state: "conflict", main: SHA, conflicts: [{ path: "paper/main.tex", mine: "my text", theirs: "their text", merged: "<<<<<<< your version", removed: false, by: ["Ana"] }] },
+      save: { state: "conflict", main: SHA, conflicts: [{ path: "paper/main.tex", mine: "my text", theirs: "their text", merged: "<<<<<<< your version", removed: false, by: ["Ana"], revision: "x" }] },
     });
     renderPage(<ProjectPaper projectId="p1" />);
     await userEvent.click(await screen.findByRole("button", { name: "Save (1)" }));
@@ -302,7 +304,53 @@ describe("the Paper tab", () => {
     expect(within(clash).getByRole("button", { name: "Save with these choices" })).toBeDisabled();
     await userEvent.click(within(clash).getByRole("button", { name: "Keep mine" }));
     await userEvent.click(within(clash).getByRole("button", { name: "Save with these choices" }));
-    await waitFor(() => expect(calls.filter((c) => c.path.endsWith("/save")).at(-1)?.body).toEqual({ choices: { "paper/main.tex": "mine" } }));
+    await waitFor(() => expect(calls.filter((c) => c.path.endsWith("/save")).at(-1)?.body).toEqual({ choices: { "paper/main.tex": "mine" }, main: SHA, revisions: { "paper/main.tex": "x" } }));
+  });
+
+  it("asks again when the clash changed before the choices were saved", async () => {
+    const clash = (revision: string, theirs: string) => ({ state: "conflict", main: SHA, conflicts: [{ path: "paper/main.tex", mine: "my text", theirs, merged: null, removed: false, by: ["Ana"], revision }] });
+    const answer = clash("r1", "their text");
+    const calls = setup({
+      detail: state({ drafts: [{ path: "paper/main.tex", base: SHA, updatedAt: "r1", bytes: 10 }] }),
+      files: { "paper/main.tex": file("paper/main.tex", MAIN, { draft: { content: MAIN + "my text\n", base: SHA, updatedAt: "r1" } }) },
+      save: answer,
+    });
+    renderPage(<ProjectPaper projectId="p1" />);
+    await userEvent.click(await screen.findByRole("button", { name: "Save (1)" }));
+    await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Save" }));
+    const first = await screen.findByRole("dialog", { name: "Someone else changed the same lines" });
+    await userEvent.click(within(first).getByRole("button", { name: "Keep mine" }));
+    Object.assign(answer, clash("r2", "Cat's text"));
+    await userEvent.click(within(first).getByRole("button", { name: "Save with these choices" }));
+    const again = await screen.findByRole("dialog", { name: "Someone else changed the same lines" });
+    expect(await within(again).findByText("Cat's text")).toBeInTheDocument();
+    expect(within(again).getByRole("button", { name: "Save with these choices" })).toBeDisabled();
+    expect(calls.filter((c) => c.path.endsWith("/save")).at(-1)?.body).toEqual({ choices: { "paper/main.tex": "mine" }, main: SHA, revisions: { "paper/main.tex": "r1" } });
+  });
+
+  it("names who loses unsaved changes when the paper is removed, and asks again when that changed", async () => {
+    const detail = state({ othersPeople: [{ id: "u2", name: "Ben" }] });
+    const removes: string[] = [];
+    setup({
+      detail,
+      remove: (path) => {
+        removes.push(path);
+        if (removes.length > 1) return {};
+        detail.othersPeople = [{ id: "u2", name: "Ben" }, { id: "u3", name: "Cat" }];
+        return new ApiError("Ben and Cat have unsaved changes in it, which removing it deletes. Remove it again to delete them too", 409, "others_drafts");
+      },
+    });
+    renderPage(<ProjectPaper projectId="p1" />);
+    await screen.findByLabelText("Text of paper/main.tex");
+    await userEvent.click(screen.getByRole("button", { name: "More for this paper" }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: /Remove from the list/ }));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog).toHaveTextContent("Ben has unsaved changes in it, not in the code, which go too.");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+    expect(await within(dialog).findByText(/Ben and Cat have unsaved changes/)).toBeInTheDocument();
+    expect(removes).toEqual(["/api/projects/p1/papers/pa1?others=1"]);
+    await userEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(removes).toEqual(["/api/projects/p1/papers/pa1?others=1", "/api/projects/p1/papers/pa1?others=2"]));
   });
 
   it("tells a person without a workspace why Build is not offered", async () => {

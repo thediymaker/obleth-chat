@@ -89,6 +89,8 @@ export interface PaperState {
   main: { sha: string; commits: number } | null;
   drafts: DraftInfo[];
   others: OtherDraft[];
+  /** Everyone else with unsaved text in the paper. */
+  othersPeople?: Person[];
   build: Build | null;
   mainPdf: MainPdf | null;
   canBuild: { ok: boolean; reason: string | null };
@@ -114,6 +116,8 @@ export interface Conflict {
   merged: string | null;
   removed: boolean;
   by: string[];
+  /** The person's stored draft of the file when the clash was found. */
+  revision: string;
 }
 export type SaveResult =
   | { state: "saved"; main: string; saved: string[]; message: string }
@@ -185,7 +189,7 @@ export interface Comment {
 }
 
 /** The limits the API keeps to (api/src/paper). */
-export const LIMITS = { title: 200, comment: 2000, openComments: 500, papers: 10, text: 500_000, figure: 10 * 1024 * 1024 } as const;
+export const LIMITS = { title: 200, comment: 2000, openComments: 500, papers: 10, text: 500_000, figure: 10 * 1024 * 1024, startBody: 4 * 1024 * 1024 } as const;
 /** The figures a paper's folder takes: LaTeX places PNG, JPEG and PDF; a Marp deck, drawn by the browser, shows PNG, JPEG, GIF, WebP and SVG, and no PDF. */
 export function figureTypes(format: string | null | undefined): string[] {
   return format === "marp" ? ["png", "jpg", "jpeg", "gif", "webp", "svg"] : ["png", "jpg", "jpeg", "pdf"];
@@ -266,12 +270,24 @@ export const startPaper = (projectId: string, body: { title: string; kind?: "pap
   api.request<{ paper: Paper }>(papersPath(projectId), { method: "POST", body });
 export const renamePaper = (projectId: string, paperId: string, title: string) =>
   api.request<{ paper: Paper }>(paperPath(projectId, paperId), { method: "PATCH", body: { title } });
-export const removePaper = (projectId: string, paperId: string) => api.request(paperPath(projectId, paperId), { method: "DELETE" });
-export const putDraft = (projectId: string, paperId: string, body: { path: string; base: string; content: string }) =>
+/** `others` is how many other people the person was told have unsaved drafts in it; the server refuses (OTHERS_DRAFTS) when that changed. */
+export const removePaper = (projectId: string, paperId: string, others: number) => api.request(`${paperPath(projectId, paperId)}?others=${others}`, { method: "DELETE" });
+/** The error code of a removal refused because others' unsaved drafts changed since. */
+export const OTHERS_DRAFTS = "others_drafts";
+/** `revision` is the stored draft the text was typed over (its `updatedAt`), or null for
+ *  none; the server refuses the write (DRAFT_CHANGED) when a newer one is stored. */
+export const putDraft = (projectId: string, paperId: string, body: { path: string; base: string; content: string; revision: string | null }) =>
   api.request<{ draft: { path: string; base: string; updatedAt: string } }>(`${paperPath(projectId, paperId)}/draft`, { method: "PUT", body });
-export const discardDraft = (projectId: string, paperId: string, path: string) =>
-  api.request(`${paperPath(projectId, paperId)}/draft?path=${enc(path)}`, { method: "DELETE" });
-export const savePaper = (projectId: string, paperId: string, body: { message?: string; paths?: string[]; choices?: Record<string, "mine" | "theirs"> }) =>
+export const discardDraft = (projectId: string, paperId: string, path: string, revision: string | null) =>
+  api.request(`${paperPath(projectId, paperId)}/draft?path=${enc(path)}${revision ? `&revision=${enc(revision)}` : ""}`, { method: "DELETE" });
+/** The error code of a draft write refused because the stored draft changed since. */
+export const DRAFT_CHANGED = "draft_changed";
+/** Choices on a clash carry the main and the draft revisions it showed; when either moved since, the clash comes back. */
+export const savePaper = (
+  projectId: string,
+  paperId: string,
+  body: { message?: string; paths?: string[]; choices?: Record<string, "mine" | "theirs">; main?: string; revisions?: Record<string, string> },
+) =>
   api.request<SaveResult>(`${paperPath(projectId, paperId)}/save`, { method: "POST", body });
 export const buildPaper = (projectId: string, paperId: string) => api.request<PaperState>(`${paperPath(projectId, paperId)}/build`, { method: "POST" });
 export const uploadFigure = (projectId: string, paperId: string, path: string, file: Blob) =>

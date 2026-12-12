@@ -213,17 +213,45 @@ async fn save(
         .iter()
         .map(|(p, c)| (p.to_string(), c.to_string()))
         .collect();
+    // Choices made on main and the drafts as they are now.
+    let (main, revisions) = if choices.is_empty() {
+        (None, BTreeMap::new())
+    } else {
+        (
+            Some(main_of(pool, paper.project_id).await),
+            revisions(pool, paper, who).await,
+        )
+    };
     paper::save_drafts(
         pool,
         &who.who,
         paper,
         SaveInput {
             choices,
+            main,
+            revisions,
             ..Default::default()
         },
     )
     .await
     .unwrap()
+}
+
+async fn revisions(
+    pool: &PgPool,
+    paper: &paper::Paper,
+    who: &Person,
+) -> BTreeMap<String, chrono::DateTime<chrono::Utc>> {
+    sqlx::query_as(
+        "SELECT path, updated_at FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2",
+    )
+    .bind(paper.id)
+    .bind(who.who.id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .collect()
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -419,6 +447,31 @@ async fn a_paper_starts_with_text_given_for_it(pool: PgPool) {
 }
 
 /// A commit with a link in it, made the way a workspace's sync would send one.
+/// A paper offered with long text starts through the route, under the app's own body
+/// limit: LaTeX's backslashes double in JSON and other scripts take several bytes a
+/// character.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_paper_starts_with_long_text_through_the_route(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let p = project(&pool, &ana, &[]).await;
+    // As the whole app has it, for every route that sets no limit of its own.
+    let app = app(&pool)
+        .await
+        .layer(axum::extract::DefaultBodyLimit::max(128 * 1024));
+    let text = "\\section{Ελληνικά} 日本語の文章です。 \\emph{x}\n".repeat(2600);
+    assert!(text.len() > 150_000 && text.len() < write::MAX_TEXT);
+    let (status, made) = call(
+        &app,
+        &ana,
+        "POST",
+        &format!("/api/projects/{p}/papers"),
+        json!({"title": "Long", "template": "article", "text": text}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(git(&pool, p, &["show", "main:paper/main.tex"]).await, text);
+}
+
 async fn add_link(pool: &PgPool, project: Uuid, user: Uuid) {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
@@ -753,6 +806,63 @@ async fn drafts_are_each_persons_and_save_merges_what_others_saved(pool: PgPool)
     assert_eq!(state["others"], json!([]));
 }
 
+/// A draft write names the stored draft it was typed over; one typed over an older
+/// draft, from a second tab or an answer that arrived late, is refused and the newer
+/// text stays.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_draft_typed_over_an_older_draft_is_refused(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let p = project(&pool, &ana, &[]).await;
+    let paper = start(&pool, &ana, p, "article").await;
+    let base = main_of(&pool, p).await;
+    let app = app(&pool).await;
+    let path = format!("/api/projects/{p}/papers/{}/draft", paper.id);
+    let put = |content: &str, revision: Value| json!({"path": "paper/main.tex", "base": base, "content": content, "revision": revision});
+    let stored = || async {
+        sqlx::query_scalar::<_, String>("SELECT content FROM paper_drafts WHERE owner_id = $1")
+            .bind(ana.who.id)
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+    };
+
+    let (status, first) = call(&app, &ana, "PUT", &path, put("one\n", json!(null))).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let one = first["draft"]["updatedAt"].clone();
+    // A second tab that began before the draft existed.
+    let (status, body) = call(&app, &ana, "PUT", &path, put("other tab\n", json!(null))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "draft_changed");
+    assert_eq!(stored().await.as_deref(), Some("one\n"));
+
+    let (status, second) = call(&app, &ana, "PUT", &path, put("one two\n", one.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let two = second["draft"]["updatedAt"].clone();
+    assert_ne!(one, two, "each write moves the revision on");
+    // The first text again, as an answer that arrived late would write it.
+    let (status, _) = call(&app, &ana, "PUT", &path, put("one\n", one.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stored().await.as_deref(), Some("one two\n"));
+
+    // Dropping the draft is held to the same rule.
+    let discard = |revision: &Value| {
+        format!(
+            "{path}?path=paper/main.tex&revision={}",
+            revision.as_str().unwrap().replace('+', "%2B")
+        )
+    };
+    let (status, _) = call(&app, &ana, "DELETE", &discard(&one), json!(null)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stored().await.as_deref(), Some("one two\n"));
+    let (status, _) = call(&app, &ana, "DELETE", &discard(&two), json!(null)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(stored().await, None);
+    // With no draft stored, text typed over the one that went is kept again.
+    let (status, _) = call(&app, &ana, "PUT", &path, put("again\n", two)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stored().await.as_deref(), Some("again\n"));
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn several_files_are_read_at_once_each_with_the_persons_draft(pool: PgPool) {
     let ana = person(&pool, "Ana").await;
@@ -951,6 +1061,157 @@ async fn a_clash_is_not_saved_until_the_person_chooses(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(left, 0);
+}
+
+/// Text typed while Save runs stays a draft from the main it began on, so the next
+/// Save combines it with what others saved instead of writing over their change.
+#[sqlx::test(migrations = "./migrations")]
+async fn text_typed_during_a_save_keeps_what_others_saved(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let ben = person(&pool, "Ben").await;
+    let p = project(&pool, &ana, &[&ben]).await;
+    let paper = start(&pool, &ana, p, "article").await;
+    let base = main_of(&pool, p).await;
+    let original = git(&pool, p, &["show", "main:paper/main.tex"]).await;
+    let mine = original.replace(
+        "\\section{Introduction}",
+        "\\section{Introduction and aims}",
+    );
+    let theirs = original.replace("\\section{Conclusion}", "\\section{Conclusions}");
+    assert!(mine != original && theirs != original);
+    draft(&pool, &paper, &ben, "paper/main.tex", &base, &theirs).await;
+    save(&pool, &ben, &paper, &[]).await;
+    draft(&pool, &paper, &ana, "paper/main.tex", &base, &mine).await;
+
+    // Ana types while her save commits: main moving is the moment.
+    let typed = format!("{mine}% typed while saving\n");
+    sqlx::query(&format!(
+        "CREATE FUNCTION typing() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+           UPDATE paper_drafts SET content = content || '% typed while saving' || chr(10),
+               updated_at = clock_timestamp() WHERE owner_id = '{}';
+           RETURN NEW; END $$",
+        ana.who.id
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER typing AFTER UPDATE ON project_code FOR EACH ROW EXECUTE FUNCTION typing()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let out = save(&pool, &ana, &paper, &[]).await;
+    assert_eq!(out["state"], "saved", "{out}");
+    sqlx::query("DROP TRIGGER typing ON project_code")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let left: (String, String) =
+        sqlx::query_as("SELECT base, content FROM paper_drafts WHERE owner_id = $1")
+            .bind(ana.who.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        left,
+        (base.clone(), typed),
+        "the draft keeps the main it began on"
+    );
+
+    let out = save(&pool, &ana, &paper, &[]).await;
+    assert_eq!(out["state"], "saved", "{out}");
+    let now = git(&pool, p, &["show", "main:paper/main.tex"]).await;
+    assert!(now.contains("\\section{Conclusions}"), "Ben's change stays");
+    assert!(now.contains("Introduction and aims") && now.contains("% typed while saving"));
+}
+
+/// "Keep mine" and "Take theirs" hold only for what the person was shown: when main
+/// moved again, or their draft changed, since the clash was shown, it is shown again.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_choice_on_a_clash_holds_only_for_what_was_shown(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let ben = person(&pool, "Ben").await;
+    let cat = person(&pool, "Cat").await;
+    let p = project(&pool, &ana, &[&ben, &cat]).await;
+    let paper = start(&pool, &ana, p, "article").await;
+    let base = main_of(&pool, p).await;
+    let original = git(&pool, p, &["show", "main:paper/main.tex"]).await;
+    let title =
+        |t: &str| original.replace("\\title{Title of the paper}", &format!("\\title{{{t}}}"));
+    draft(&pool, &paper, &ana, "paper/main.tex", &base, &title("Ana")).await;
+    draft(&pool, &paper, &ben, "paper/main.tex", &base, &title("Ben")).await;
+    save(&pool, &ana, &paper, &[]).await;
+    let shown = save(&pool, &ben, &paper, &[]).await;
+    assert_eq!(shown["state"], "conflict");
+    let shown_main = shown["main"].as_str().unwrap().to_owned();
+    let shown_rev: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(shown["conflicts"][0]["revision"].clone()).unwrap();
+    let choose = |choice: &str, main: &str, rev| SaveInput {
+        choices: BTreeMap::from([("paper/main.tex".to_string(), choice.to_string())]),
+        main: Some(main.to_string()),
+        revisions: BTreeMap::from([("paper/main.tex".to_string(), rev)]),
+        ..Default::default()
+    };
+
+    // Cat saves the same file while Ben's dialog is open.
+    let now = main_of(&pool, p).await;
+    draft(&pool, &paper, &cat, "paper/main.tex", &now, &title("Cat")).await;
+    save(&pool, &cat, &paper, &[]).await;
+    let after_cat = main_of(&pool, p).await;
+    for choice in ["mine", "theirs"] {
+        let out = paper::save_drafts(
+            &pool,
+            &ben.who,
+            &paper,
+            choose(choice, &shown_main, shown_rev),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["state"], "conflict", "{choice}: {out}");
+        assert_eq!(out["main"], after_cat.as_str());
+        assert!(out["conflicts"][0]["theirs"]
+            .as_str()
+            .unwrap()
+            .contains("{Cat}"));
+        assert_eq!(main_of(&pool, p).await, after_cat, "Cat's save stands");
+        assert_eq!(
+            revisions(&pool, &paper, &ben).await.len(),
+            1,
+            "Ben's draft stays"
+        );
+    }
+
+    // Ben types again: a choice on the main now, but on his older text, is asked again.
+    draft(
+        &pool,
+        &paper,
+        &ben,
+        "paper/main.tex",
+        &base,
+        &title("Ben, later"),
+    )
+    .await;
+    let out = paper::save_drafts(
+        &pool,
+        &ben.who,
+        &paper,
+        choose("mine", &after_cat, shown_rev),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["state"], "conflict", "{out}");
+    assert_eq!(main_of(&pool, p).await, after_cat);
+
+    // On what is shown now, the choice is made.
+    let rev = revisions(&pool, &paper, &ben).await["paper/main.tex"];
+    let out = paper::save_drafts(&pool, &ben.who, &paper, choose("mine", &after_cat, rev))
+        .await
+        .unwrap();
+    assert_eq!(out["state"], "saved", "{out}");
+    assert!(git(&pool, p, &["show", "main:paper/main.tex"])
+        .await
+        .contains("{Ben, later}"));
 }
 
 /// A stand-in for the person's pod: it records each build and answers as the
@@ -1849,7 +2110,7 @@ async fn the_paper_routes_list_rename_and_remove(pool: PgPool) {
         &app,
         &ana,
         "DELETE",
-        &format!("/api/projects/{p}/papers/{id}"),
+        &format!("/api/projects/{p}/papers/{id}?others=0"),
         json!(null),
     )
     .await;
@@ -1867,6 +2128,72 @@ async fn the_paper_routes_list_rename_and_remove(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Removing a paper deletes everyone's unsaved drafts in it, so it holds only for the
+/// number of other people the remover was shown, and is refused with the names when
+/// that changed.
+#[sqlx::test(migrations = "./migrations")]
+async fn removing_a_paper_names_whose_unsaved_drafts_go(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let ben = person(&pool, "Ben").await;
+    let cat = person(&pool, "Cat").await;
+    let p = project(&pool, &ana, &[&ben, &cat]).await;
+    let paper = start(&pool, &ana, p, "article").await;
+    let base = main_of(&pool, p).await;
+    let app = app(&pool).await;
+    let path = format!("/api/projects/{p}/papers/{}", paper.id);
+    draft(&pool, &paper, &ana, "paper/main.tex", &base, "mine\n").await;
+    draft(&pool, &paper, &ben, "paper/main.tex", &base, "ben's\n").await;
+    draft(&pool, &paper, &ben, "paper/refs.bib", &base, "ben's\n").await;
+    let (_, state) = call(&app, &ana, "GET", &format!("{path}/state"), json!(null)).await;
+    assert_eq!(state["othersPeople"].as_array().unwrap().len(), 1);
+    assert_eq!(state["othersPeople"][0]["name"], "Ben");
+    let drafts = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM paper_drafts")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+
+    // Without the number, or with one that is out of date, nothing goes.
+    for query in ["", "?others=0"] {
+        let (status, body) =
+            call(&app, &ana, "DELETE", &format!("{path}{query}"), json!(null)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{query}");
+        assert_eq!(body["error"]["code"], paper::OTHERS_DRAFTS);
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Ben has unsaved changes"));
+    }
+    // Cat starts typing after Ana was shown one name.
+    draft(&pool, &paper, &cat, "paper/main.tex", &base, "cat's\n").await;
+    let (status, body) = call(
+        &app,
+        &ana,
+        "DELETE",
+        &format!("{path}?others=1"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("Ben and Cat have unsaved changes"));
+    assert_eq!(drafts().await, 4);
+
+    let (status, _) = call(
+        &app,
+        &ana,
+        "DELETE",
+        &format!("{path}?others=2"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(drafts().await, 0);
 }
 
 /// The build script itself, run on this machine as a workspace pod would run it, with

@@ -97,7 +97,14 @@ pub const MARP_FIGURE: (&str, &[u8]) = (
 
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/api/projects/{id}/papers", get(list).post(start))
+        .route(
+            "/api/projects/{id}/papers",
+            get(list)
+                .post(start)
+                // A new paper's text and references hold up to 500,000 bytes each,
+                // escaped in JSON.
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         .route(
             "/api/projects/{id}/papers/{paper}",
             get(read).patch(rename).delete(remove),
@@ -732,6 +739,16 @@ pub async fn paper_state(s: &AppState, user: &Identity, paper: &Paper) -> Result
     .bind(user.id)
     .fetch_all(pool)
     .await?;
+    // Everyone else with unsaved text in the paper, which removing it would delete.
+    let people: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT u.id, COALESCE(NULLIF(u.display_name, ''), u.username) FROM users u
+         WHERE u.id IN (SELECT owner_id FROM paper_drafts WHERE paper_id = $1 AND owner_id <> $2)
+         ORDER BY 2",
+    )
+    .bind(paper.id)
+    .bind(user.id)
+    .fetch_all(pool)
+    .await?;
     let mut build = build::state_json(s, user, paper).await?;
     if paper.is_marp() {
         build["build"] = Value::Null;
@@ -742,6 +759,7 @@ pub async fn paper_state(s: &AppState, user: &Identity, paper: &Paper) -> Result
         "main": main.map(|(sha, commits)| json!({"sha": sha, "commits": commits})),
         "drafts": drafts.iter().map(|(path, base, at, bytes)| json!({"path": path, "base": base, "updatedAt": at, "bytes": bytes})).collect::<Vec<_>>(),
         "others": others.iter().map(|(path, id, name, at)| json!({"path": path, "person": {"id": id, "name": name}, "updatedAt": at})).collect::<Vec<_>>(),
+        "othersPeople": people.iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>(),
         "build": build["build"],
         "mainPdf": build["mainPdf"],
         "canBuild": build["canBuild"],
@@ -803,20 +821,69 @@ async fn rename(
     Ok(Json(json!({"paper": paper.json()})))
 }
 
+#[derive(Deserialize)]
+struct RemoveQuery {
+    /// How many other people the person was told have unsaved drafts in the paper.
+    others: Option<i64>,
+}
+
+/// The error code of a removal refused because others' unsaved drafts changed since
+/// the person was asked.
+pub const OTHERS_DRAFTS: &str = "others_drafts";
+
+/// "Ana", "Ana and Ben", "Ana, Ben and Cat".
+fn names_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// Takes the paper off the project's list. Its files stay in the code; its drafts,
-/// builds and comments go with it.
+/// builds and comments go with it. Others' drafts are not in the code, so the person
+/// is told whose go, and the removal holds only for the number they were told.
 async fn remove(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path((project, id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<RemoveQuery>,
 ) -> Result<StatusCode, ApiError> {
     let user = s.auth.require(&headers, true).await?;
     let pool = &s.store.pool;
     paper_of(pool, user.id, project, id).await?;
+    let mut tx = pool.begin().await?;
+    // A draft written meanwhile waits for this, so the count holds until the paper goes.
+    sqlx::query("SELECT id FROM project_papers WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT COALESCE(NULLIF(u.display_name, ''), u.username) FROM users u
+         WHERE u.id IN (SELECT owner_id FROM paper_drafts WHERE paper_id = $1 AND owner_id <> $2)
+         ORDER BY 1",
+    )
+    .bind(id)
+    .bind(user.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if q.others != Some(names.len() as i64) {
+        let message = if names.is_empty() {
+            "No one else has unsaved changes in it now. Remove it again to confirm".to_owned()
+        } else {
+            format!(
+                "{} {} unsaved changes in it, which removing it deletes. Remove it again to delete them too",
+                names_list(&names),
+                if names.len() == 1 { "has" } else { "have" }
+            )
+        };
+        return Err(ApiError::conflict(message).with_code(OTHERS_DRAFTS));
+    }
     sqlx::query("DELETE FROM project_papers WHERE id = $1")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -969,7 +1036,13 @@ struct DraftInput {
     /// Main when the person began this text.
     base: String,
     content: String,
+    /// The stored draft this text was typed over (its `updatedAt`), or none.
+    #[serde(default)]
+    revision: Option<DateTime<Utc>>,
 }
+
+/// The error code of a draft write refused because a newer draft is stored.
+pub const DRAFT_CHANGED: &str = "draft_changed";
 
 /// Keeps the person's unsaved text of one file.
 async fn put_draft(
@@ -981,14 +1054,15 @@ async fn put_draft(
     let user = s.auth.require(&headers, true).await?;
     let pool = &s.store.pool;
     let paper = paper_of(pool, user.id, project, id).await?;
-    let path = keep_draft(pool, &paper, user.id, &body.path, &body.base, &body.content).await?;
-    let at: DateTime<Utc> = sqlx::query_scalar(
-        "SELECT updated_at FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2 AND path = $3",
+    let (path, at) = keep_draft_after(
+        pool,
+        &paper,
+        user.id,
+        &body.path,
+        &body.base,
+        &body.content,
+        body.revision,
     )
-    .bind(id)
-    .bind(user.id)
-    .bind(&path)
-    .fetch_one(pool)
     .await?;
     Ok(Json(
         json!({"draft": {"path": path, "base": body.base, "updatedAt": at}}),
@@ -1004,6 +1078,36 @@ pub async fn keep_draft(
     base: &str,
     content: &str,
 ) -> Result<String, ApiError> {
+    Ok(store_draft(pool, paper, owner, path, base, content, None)
+        .await?
+        .0)
+}
+
+/// As `keep_draft`, for text typed over the stored draft of `after` (None when there
+/// was none). A newer draft stored since, from another tab or a write that arrived
+/// late, is never replaced by older text: the write is refused. Returns the path made
+/// plain and the stored draft's new revision.
+pub async fn keep_draft_after(
+    pool: &PgPool,
+    paper: &Paper,
+    owner: Uuid,
+    path: &str,
+    base: &str,
+    content: &str,
+    after: Option<DateTime<Utc>>,
+) -> Result<(String, DateTime<Utc>), ApiError> {
+    store_draft(pool, paper, owner, path, base, content, Some(after)).await
+}
+
+async fn store_draft(
+    pool: &PgPool,
+    paper: &Paper,
+    owner: Uuid,
+    path: &str,
+    base: &str,
+    content: &str,
+    after: Option<Option<DateTime<Utc>>>,
+) -> Result<(String, DateTime<Utc>), ApiError> {
     let path = write::within(&paper.folder, path)?;
     if file_kind(&path) == "figure" {
         return Err(ApiError::bad("Figures are uploaded, not written"));
@@ -1046,19 +1150,49 @@ pub async fn keep_draft(
             "You have unsaved changes in 100 files of this paper. Save them first",
         ));
     }
-    sqlx::query(
+    if let Some(after) = after {
+        let stored: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT updated_at FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2 AND path = $3",
+        )
+        .bind(paper.id)
+        .bind(owner)
+        .bind(&path)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if stored.is_some() && stored != after {
+            return Err(stale_draft(&path));
+        }
+    }
+    // Each write moves the revision on, even two in the same instant.
+    let at: DateTime<Utc> = sqlx::query_scalar(
         "INSERT INTO paper_drafts (paper_id, owner_id, path, base, content, updated_at) VALUES ($1,$2,$3,$4,$5,NOW())
-         ON CONFLICT (paper_id, owner_id, path) DO UPDATE SET base = $4, content = $5, updated_at = NOW()",
+         ON CONFLICT (paper_id, owner_id, path) DO UPDATE SET base = $4, content = $5,
+             updated_at = GREATEST(clock_timestamp(), paper_drafts.updated_at + INTERVAL '1 microsecond')
+         RETURNING updated_at",
     )
     .bind(paper.id)
     .bind(owner)
     .bind(&path)
     .bind(base)
     .bind(content)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(path)
+    Ok((path, at))
+}
+
+fn stale_draft(path: &str) -> ApiError {
+    ApiError::conflict(format!(
+        "Your unsaved text of {path} changed in another tab or window since this text began"
+    ))
+    .with_code(DRAFT_CHANGED)
+}
+
+#[derive(Deserialize)]
+struct DiscardQuery {
+    path: String,
+    /// The stored draft the person saw; a newer one is not dropped.
+    revision: Option<DateTime<Utc>>,
 }
 
 /// Drops the person's unsaved text of one file.
@@ -1066,18 +1200,36 @@ async fn discard_draft(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path((project, id)): Path<(Uuid, Uuid)>,
-    Query(q): Query<PathQuery>,
+    Query(q): Query<DiscardQuery>,
 ) -> Result<StatusCode, ApiError> {
     let user = s.auth.require(&headers, true).await?;
     let pool = &s.store.pool;
     let paper = paper_of(pool, user.id, project, id).await?;
     let path = write::within(&paper.folder, &q.path)?;
-    sqlx::query("DELETE FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2 AND path = $3")
+    let gone = sqlx::query(
+        "DELETE FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2 AND path = $3
+             AND ($4::timestamptz IS NULL OR updated_at = $4)",
+    )
+    .bind(id)
+    .bind(user.id)
+    .bind(&path)
+    .bind(q.revision)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if gone == 0 && q.revision.is_some() {
+        let stored: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2 AND path = $3)",
+        )
         .bind(id)
         .bind(user.id)
         .bind(&path)
-        .execute(pool)
+        .fetch_one(pool)
         .await?;
+        if stored {
+            return Err(stale_draft(&path));
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1091,6 +1243,11 @@ pub struct SaveInput {
     /// "theirs" drops it for what was saved.
     #[serde(default)]
     pub choices: BTreeMap<String, String>,
+    /// With choices: main as the clash showed it, and each chosen file's draft
+    /// revision then. A choice made on what has moved since is asked again.
+    pub main: Option<String>,
+    #[serde(default)]
+    pub revisions: BTreeMap<String, DateTime<Utc>>,
 }
 
 /// One draft as Save reads it.
@@ -1193,7 +1350,12 @@ pub async fn save_drafts(
         let mut settled = Vec::new();
         let (mut added, mut changed) = (Vec::new(), Vec::new());
         for draft in &drafts {
-            let choice = input.choices.get(&draft.path).map(String::as_str);
+            let chosen = input.choices.get(&draft.path).map(String::as_str);
+            // A choice holds only for the main and the text the person was shown.
+            let shown = input.main.as_deref() == Some(main.as_str())
+                && input.revisions.get(&draft.path) == Some(&draft.updated_at);
+            let choice = chosen.filter(|_| shown);
+            let ask_again = chosen.is_some() && !shown;
             if choice == Some("theirs") {
                 settled.push(draft);
                 continue;
@@ -1234,6 +1396,7 @@ pub async fn save_drafts(
                                 conflicts.push(json!({
                                     "path": draft.path, "mine": draft.content, "theirs": their,
                                     "merged": merged, "removed": false, "by": by,
+                                    "revision": draft.updated_at,
                                 }));
                                 continue;
                             }
@@ -1243,12 +1406,25 @@ pub async fn save_drafts(
                             conflicts.push(json!({
                                 "path": draft.path, "mine": draft.content, "theirs": their,
                                 "merged": null, "removed": removed, "by": by,
+                                "revision": draft.updated_at,
                             }));
                             continue;
                         }
                     }
                 }
             };
+            if ask_again {
+                let their_text = theirs.clone().and_then(as_text);
+                conflicts.push(json!({
+                    "path": draft.path, "mine": draft.content,
+                    "merged": if their_text.as_deref() == Some(text.as_str()) { Value::Null } else { json!(text) },
+                    "removed": theirs.is_none() && server.read_file(&draft.base, &draft.path).await?.is_some(),
+                    "theirs": their_text,
+                    "by": changed_by(&server, &draft.base, &draft.path).await?,
+                    "revision": draft.updated_at,
+                }));
+                continue;
+            }
             settled.push(draft);
             if theirs.as_deref() != Some(text.as_bytes()) {
                 if theirs.is_some() {
@@ -1289,20 +1465,15 @@ pub async fn save_drafts(
             Written::Moved { main, .. } => main,
             Written::Unchanged { main } => main.unwrap_or_default(),
         };
-        // Drafts typed into while saving stay, now from the new main.
+        // A draft typed into while saving stays, still from the main it began on: its
+        // text has not taken in what this save combined from others, so the next Save
+        // combines it again rather than writing over that.
         for draft in &settled {
             sqlx::query("DELETE FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2 AND path = $3 AND updated_at = $4")
                 .bind(paper.id)
                 .bind(user.id)
                 .bind(&draft.path)
                 .bind(draft.updated_at)
-                .execute(pool)
-                .await?;
-            sqlx::query("UPDATE paper_drafts SET base = $4 WHERE paper_id = $1 AND owner_id = $2 AND path = $3")
-                .bind(paper.id)
-                .bind(user.id)
-                .bind(&draft.path)
-                .bind(&now)
                 .execute(pool)
                 .await?;
         }

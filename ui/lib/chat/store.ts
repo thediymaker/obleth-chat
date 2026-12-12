@@ -15,6 +15,7 @@ import { createCodeBridge, type CodeBridge } from "@/lib/code/bridge";
 import { createDevicesBridge, type DevicesBridge } from "@/lib/devices/bridge";
 import { createWorkspaceBridge, type WorkspaceBridge } from "@/lib/workspace/bridge";
 import { createAttachments, type Attachments } from "./attachments";
+import { checksKey } from "./checks";
 import { EFFORTS } from "./composer";
 import { conversationBusy, isPendingMessage, mergeProgress, renderSignature, suggestionsPending } from "./conversation-state";
 import { chatToolsKey, clearHeldTools, enableAuto, holdToolsDraft, resetToolsDraft, saveHeldTools, toolsDraft } from "./tools-draft";
@@ -723,7 +724,7 @@ export class ChatStore {
     this.shared = r.share;
     this.chatError = "";
     this.chatMissing = false;
-    this.sharedSignature = sharedSignatureOf(r.conversation);
+    this.sharedSignature = sharedSignatureOf(r.conversation, r.share);
     this.sharedValidator = { tag: "" };
     this.watchShared(r.conversation.id, sequence);
   }
@@ -742,7 +743,9 @@ export class ChatStore {
           try {
             const r = await this.options.api.request<any>(sharedPath(id), { validator: this.sharedValidator });
             if (sequence !== this.loadSequence || !this.shared) return;
-            const signature = r === NOT_MODIFIED ? this.sharedSignature : sharedSignatureOf(r.conversation);
+            const signature = r === NOT_MODIFIED ? this.sharedSignature : sharedSignatureOf(r.conversation, r.share);
+            // Something changed for the server: Source Checks someone else ran may be new.
+            if (r !== NOT_MODIFIED) void this.options.queries?.invalidateQueries({ queryKey: checksKey(id) });
             if (signature !== this.sharedSignature) {
               next = SHARED_IDLE;
               const follow = this.follow?.on() ?? true;
@@ -1520,5 +1523,6 @@ export class ChatStore {
 
 const SHARED_IDLE = 4000,
   SHARED_IDLE_MAX = 30000;
-const sharedSignatureOf = (c: Conversation) =>
-  JSON.stringify([c.title, (c.messages || []).map((m) => [m.id, m.status, m.content?.length, m.reasoningContent?.length, (m.activity || []).length])]);
+// The share details count too: the owner's name, the group and who it is shared with.
+const sharedSignatureOf = (c: Conversation, share?: ShareInfo | null) =>
+  JSON.stringify([c.title, share ?? null, (c.messages || []).map((m) => [m.id, m.status, m.content?.length, m.reasoningContent?.length, (m.activity || []).length])]);

@@ -395,6 +395,25 @@ describe("an open chat", () => {
     expect(polls()).toBe(3);
   });
 
+  it("shows a changed owner name or audience of a shared chat, and refetches its Source Checks", async () => {
+    vi.useFakeTimers();
+    let owner = "Ana";
+    const t = setup({
+      "GET /api/conversations/s1": () => {
+        throw new HttpError("Not found", 404);
+      },
+      "GET /api/shared/s1": () => ({ conversation: conversation({ id: "s1", messages: done("Theirs") }), share: { scope: "link", ownerName: owner } }),
+    });
+    const invalidateQueries = vi.fn(async () => {});
+    (t.store as any).options.queries = { invalidateQueries };
+    t.store.setRoute(routeOf("/chat/s1"));
+    await vi.waitFor(() => expect(t.store.shared).toBeTruthy());
+    owner = "Ana Lee";
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(t.store.shared!.ownerName).toBe("Ana Lee");
+    expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ["checks", "s1"] });
+  });
+
   it("keeps someone else's shared chat read-only", async () => {
     const t = setup({
       "GET /api/conversations/s1": () => {

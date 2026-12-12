@@ -69,6 +69,26 @@ describe("comments find their words", () => {
     expect(anchor.suffix.startsWith("buysless.")).toBe(true);
     expect(placeComment(text, anchor)).toEqual([from, from + "each doubling".length]);
   });
+  it("takes the words around them from the saved text only, none beside unsaved text", () => {
+    const draft = text.replace("Decode", "Decode (private note)") + "\nA new paragraph not saved yet.";
+    // Unsaved words before them: that side is left out, the saved side kept.
+    const early = draft.indexOf("throughput rises");
+    const first = commentAnchor(draft, early, early + "throughput rises".length, text);
+    expect(first.prefix).toBe("");
+    expect(first.suffix.startsWith("withmax-num-seqsatevery")).toBe(true);
+    // Unsaved words after them.
+    const late = draft.indexOf("each doubling");
+    const second = commentAnchor(draft, late, late + "each doubling".length, text);
+    expect(second.prefix.endsWith("weran,but")).toBe(true);
+    expect(second.suffix).toBe("");
+    expect(placeComment(draft, second)).toEqual([late, late + "each doubling".length]);
+    // In a part only the draft has: the words, and nothing around them.
+    const fresh = draft.indexOf("new paragraph");
+    expect(commentAnchor(draft, fresh, fresh + "new paragraph".length, text)).toMatchObject({ quote: "new paragraph", prefix: "", suffix: "" });
+    // With nothing unsaved, as before.
+    expect(commentAnchor(text, 0, 6, text)).toEqual(commentAnchor(text, 0, 6));
+    expect(commentAnchor(text, 0, 6).suffix).not.toBe("");
+  });
   it("finds them again after the text around them changes", () => {
     const from = text.indexOf("each doubling");
     const anchor = commentAnchor(text, from, from + 13);

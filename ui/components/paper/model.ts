@@ -117,16 +117,22 @@ export function outline(texts: Record<string, string | undefined>, mainPath: str
 
 /** What to keep of a selection to comment on: the words, a little before and after
  *  them without white space, how far in they start counted the same way, and the
- *  line they start on. */
-export function commentAnchor(text: string, from: number, to: number) {
+ *  line they start on. Others read the words around them, so with `saved`, the saved
+ *  text under the person's unsaved draft, those come from the saved text only: for a
+ *  selection in a part the draft changed, there are none. */
+export function commentAnchor(text: string, from: number, to: number, saved: string = text) {
   const before = compact(text.slice(0, from));
-  return {
-    quote: text.slice(from, to).trim().slice(0, MAX_QUOTE),
-    prefix: before.slice(-SIDE),
-    suffix: compact(text.slice(to)).slice(0, SIDE),
-    position: before.length,
-    line: text.slice(0, from).split("\n").length,
-  };
+  const quote = text.slice(from, to).trim().slice(0, MAX_QUOTE);
+  let prefix = before.slice(-SIDE);
+  let suffix = compact(text.slice(to)).slice(0, SIDE);
+  if (saved !== text) {
+    // Each side is kept only where the saved text has it next to the same words.
+    const flat = compact(saved);
+    const words = compact(quote);
+    if (!flat.includes(prefix + words)) prefix = "";
+    if (!flat.includes(words + suffix)) suffix = "";
+  }
+  return { quote, prefix, suffix, position: before.length, line: text.slice(0, from).split("\n").length };
 }
 
 /** Where a comment's words are in `text` now, as [from, to), or null when they are

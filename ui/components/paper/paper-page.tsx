@@ -546,7 +546,7 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
 
   function commentOnSelection() {
     if (!open || !selection) return;
-    setDraftComment({ path: open.path, ...commentAnchor(open.text, selection.from, selection.to) });
+    setDraftComment({ path: open.path, ...commentAnchor(open.text, selection.from, selection.to, open.baseText) });
     setPane("comments");
   }
 

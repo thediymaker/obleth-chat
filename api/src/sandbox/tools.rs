@@ -596,16 +596,22 @@ async fn list(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolResult {
 /// Writes standard input to $1, or adds it to the end when $2 is `append`. The new
 /// file is made beside the old one and renamed over it, so a reader never sees half a
 /// file and a failed write leaves the old one as it was; one that would pass 1 MB
-/// (appending included) is refused before the file changes. The file keeps its mode.
+/// (appending included) is refused before the file changes. The file keeps its mode,
+/// and a link stays a link: the file it leads to is the one replaced.
 const WRITE: &str = r#"d=$(dirname -- "$1") && mkdir -p -- "$d" || exit 1
-[ -d "$1" ] && { echo "$1 is a folder" >&2; exit 1; }
-t="$d/.$(basename -- "$1").obleth-$$"
+f=$1
+if [ -L "$f" ]; then
+  f=$(readlink -f -- "$1") && [ -n "$f" ] || { echo "Could not follow the link $1" >&2; exit 1; }
+  d=$(dirname -- "$f")
+fi
+[ -d "$f" ] && { echo "$1 is a folder" >&2; exit 1; }
+t="$d/.$(basename -- "$f").obleth-$$"
 (set -C; : > "$t") 2>/dev/null || { echo "Could not write beside $1" >&2; exit 1; }
 trap 'rm -f -- "$t"' EXIT
-[ -e "$1" ] && chmod --reference="$1" -- "$t" 2>/dev/null
-{ [ "$2" = append ] && [ -f "$1" ] && cat -- "$1"; cat; } > "$t" || exit 1
+[ -e "$f" ] && chmod --reference="$f" -- "$t" 2>/dev/null
+{ [ "$2" = append ] && [ -f "$f" ] && cat -- "$f"; cat; } > "$t" || exit 1
 [ "$(wc -c < "$t")" -le 1048576 ] || { echo 'Files are limited to 1 MB' >&2; exit 1; }
-mv -f -- "$t" "$1""#;
+mv -f -- "$t" "$f""#;
 
 async fn write(
     sb: &Sandboxes,
@@ -1707,6 +1713,30 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left, ["notes.txt"]);
+        // Through a link, the file it leads to changes and the link stays.
+        let target = dir.path().join("sub/target.txt");
+        std::fs::write(&target, "old\n").unwrap();
+        std::os::unix::fs::symlink("target.txt", dir.path().join("sub/link.txt")).unwrap();
+        let link = dir.path().join("sub/link.txt");
+        let through = |mode: &str, input: &[u8]| {
+            use std::io::Write;
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", WRITE, "sh"])
+                .arg(&link)
+                .arg(mode)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            child.wait().unwrap()
+        };
+        assert!(through("replace", b"new\n").success());
+        assert!(through("append", b"more\n").success());
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new\nmore\n");
         // A folder is not written over.
         std::fs::create_dir(dir.path().join("sub/folder")).unwrap();
         let folder = dir.path().join("sub/folder");

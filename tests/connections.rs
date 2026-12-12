@@ -81,6 +81,16 @@ async fn mcp(
             .into_response()
         }
         "tools/call" => {
+            let job = message["params"]["arguments"]["job"].as_str().unwrap_or("");
+            // A server that answers a tool with an error naming an HTTP status.
+            if job == "says-404" {
+                return Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"The archive answered HTTP 404 after the job was moved"}})).into_response();
+            }
+            // A server that forgot the session: the first call under it is not run.
+            let forgotten = seen.lock().unwrap().iter().filter(|m| m["params"]["arguments"]["job"] == "forgotten").count();
+            if job == "forgotten" && forgotten == 1 {
+                return StatusCode::NOT_FOUND.into_response();
+            }
             let name = message["params"]["name"].as_str().unwrap_or("").to_owned();
             let text = format!("{name} ran with {}", message["params"]["arguments"]);
             // Answer as an SSE stream with a notification first.
@@ -857,6 +867,37 @@ async fn read_only_tools_run_and_actions_wait_for_allow(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(left, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_forgotten_session_is_reopened_but_a_tool_error_is_never_sent_again(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = login(&f.app, "test-admin").await;
+    *f.script.lock().unwrap() = tool_script(&[
+        (
+            "call_forgotten",
+            "fixture__lookup",
+            json!({"job":"forgotten"}),
+        ),
+        ("call_says", "fixture__lookup", json!({"job":"says-404"})),
+    ]);
+    let (_, stream) = start_turn(&f, &admin).await;
+    let text = tokio::time::timeout(Duration::from_secs(20), stream)
+        .await
+        .unwrap()
+        .unwrap();
+    let jobs: Vec<String> = f
+        .mcp_seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| m["method"] == "tools/call")
+        .map(|m| m["params"]["arguments"]["job"].as_str().unwrap().to_owned())
+        .collect();
+    // The 404 for a forgotten session means the call never ran: it goes again on a new
+    // session. The server's own error, whatever its words, is the call's answer.
+    assert_eq!(jobs, ["forgotten", "forgotten", "says-404"], "{text}");
+    assert!(text.contains("HTTP 404 after the job was moved"), "{text}");
 }
 
 #[sqlx::test(migrations = "./migrations")]

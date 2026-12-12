@@ -1272,7 +1272,8 @@ impl Toolset {
                 session,
             } => {
                 let mut result = Err(String::new());
-                // A server may forget a session (it then answers 404); reconnect once.
+                // A server may forget a session (it then answers 404 and did not run the
+                // call); reconnect once. Any other failure may have run it: never resent.
                 for attempt in 0..2 {
                     if session.is_none() {
                         match mcp::Session::open(client.clone(), url.clone(), token.clone()).await {
@@ -1289,7 +1290,11 @@ impl Toolset {
                         .call_tool(&name, arguments.clone())
                         .await;
                     match &result {
-                        Err(error) if attempt == 0 && error.contains("HTTP 404") => *session = None,
+                        Err(_)
+                            if attempt == 0 && session.as_ref().is_some_and(mcp::Session::gone) =>
+                        {
+                            *session = None
+                        }
                         _ => break,
                     }
                 }

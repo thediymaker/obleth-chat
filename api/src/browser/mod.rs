@@ -37,9 +37,6 @@ use uuid::Uuid;
 
 /// Where Chromium serves DevTools for Chat inside the pod.
 const PORT: u16 = 9222;
-/// A browser profile unused this long is deleted where no workspace retention is set.
-/// It holds a browser's cookies and cache, not a person's files.
-const PROFILE_RETENTION: Duration = Duration::from_secs(7 * 86_400);
 /// The page size the model's tab gets, in CSS pixels.
 pub const VIEWPORT: (u32, u32) = (1280, 800);
 
@@ -659,8 +656,9 @@ impl Browsers {
     }
 
     /// One replica at a time: stop idle browsers, delete profiles unused past the
-    /// workspace retention (a week where none is set), settle starts whose replica stopped before they finished,
-    /// and remove pods and volumes nobody owns.
+    /// workspace retention when an administrator set one, settle starts whose replica
+    /// stopped before they finished, and remove pods and volumes nobody owns. A profile
+    /// holds the person's saved sign-ins, so without a retention it is kept.
     async fn reconcile(&self) -> Result<()> {
         let pool = &self.inner.pool;
         let mut tx = pool.begin().await?;
@@ -673,20 +671,16 @@ impl Browsers {
             return Ok(());
         }
         let kube = &self.inner.kube;
-        let expired = sqlx::query_as::<_, Browser>(&format!(
-            "{BROWSER} WHERE last_used_at<NOW()-make_interval(secs=>$1)"
-        ))
-        .bind(
-            self.inner
-                .sandbox
-                .retention
-                .unwrap_or(PROFILE_RETENTION)
-                .as_secs() as f64,
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        for browser in expired {
-            self.forget(&browser).await?;
+        if let Some(retention) = self.inner.sandbox.retention {
+            let expired = sqlx::query_as::<_, Browser>(&format!(
+                "{BROWSER} WHERE last_used_at<NOW()-make_interval(secs=>$1)"
+            ))
+            .bind(retention.as_secs() as f64)
+            .fetch_all(&mut *tx)
+            .await?;
+            for browser in expired {
+                self.forget(&browser).await?;
+            }
         }
         let idle = sqlx::query_as::<_, Browser>(&format!(
             "{BROWSER} WHERE status IN ('running','error','starting') AND last_used_at<NOW()-make_interval(secs=>$1)"

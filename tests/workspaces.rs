@@ -14,6 +14,7 @@ use axum::{
 use http_body_util::BodyExt;
 use obleth_chat::{
     auth::{Auth, AuthConfig},
+    browser::{BrowserConfig, Browsers},
     router,
     sandbox::{SandboxConfig, Sandboxes},
     AppState,
@@ -44,6 +45,8 @@ struct FakeKube {
     pods: Mutex<Vec<Value>>,
     /// Volume claims the cluster holds, by the slug on their obleth.io/pod label.
     volumes: Mutex<Vec<String>>,
+    /// Browser profile claims the cluster holds, by the slug on their obleth.io/browser label.
+    browser_volumes: Mutex<Vec<String>>,
     seen: Mutex<Vec<String>>,
     /// Answers 500 to everything, as an API server that is down.
     down: std::sync::atomic::AtomicBool,
@@ -165,7 +168,7 @@ async fn serve_kube(kube: Arc<FakeKube>) -> (String, PathBuf) {
         .route(
             "/api/v1/namespaces/nowhere/persistentvolumeclaims",
             get(|State(kube): State<Arc<FakeKube>>| async move {
-                let items: Vec<Value> = kube
+                let mut items: Vec<Value> = kube
                     .volumes
                     .lock()
                     .unwrap()
@@ -178,6 +181,13 @@ async fn serve_kube(kube: Arc<FakeKube>) -> (String, PathBuf) {
                         }}})
                     })
                     .collect();
+                items.extend(kube.browser_volumes.lock().unwrap().iter().map(|slug| {
+                    json!({"metadata": {"name": format!("brw-{slug}"), "labels": {
+                        "app.kubernetes.io/managed-by": "obleth-chat",
+                        "app.kubernetes.io/name": "obleth-sandbox",
+                        "obleth.io/browser": slug,
+                    }}})
+                }));
                 Json(json!({"items": items}))
             }),
         )
@@ -189,6 +199,10 @@ async fn serve_kube(kube: Arc<FakeKube>) -> (String, PathBuf) {
                         .lock()
                         .unwrap()
                         .retain(|slug| format!("sbx-{slug}") != name);
+                    kube.browser_volumes
+                        .lock()
+                        .unwrap()
+                        .retain(|slug| format!("brw-{slug}") != name);
                     Json(json!({}))
                 },
             ),
@@ -276,7 +290,21 @@ async fn app_retaining(
     )
     .await
     .unwrap();
-    let config = SandboxConfig {
+    let config = sandbox_config(preview_domain, retention);
+    let sandboxes = {
+        let _env = KUBE_ENV.lock().unwrap();
+        std::env::set_var("OBLETH_CHAT_KUBE_API", &api);
+        std::env::set_var("OBLETH_CHAT_KUBE_CA_FILE", &ca);
+        std::env::set_var("OBLETH_CHAT_KUBE_TOKEN_FILE", &token);
+        Sandboxes::new(config, pool.clone()).unwrap()
+    };
+    let mut state = AppState::new(auth, pool, None, 4);
+    state.sandboxes = Some(sandboxes.clone());
+    (router(state, "branding".into()), sandboxes)
+}
+
+fn sandbox_config(preview_domain: Option<&str>, retention: Option<Duration>) -> SandboxConfig {
+    SandboxConfig {
         namespace: "nowhere".into(),
         image: "example.invalid/none".into(),
         runtime_class: None,
@@ -293,17 +321,26 @@ async fn app_retaining(
         chat_origin: ORIGIN.into(),
         idle: Duration::from_secs(3600),
         retention,
+    }
+}
+
+/// The browser half of Chat against `kube`, with the workspace `retention`.
+async fn browsers(pool: PgPool, kube: Arc<FakeKube>, retention: Option<Duration>) -> Browsers {
+    let (api, ca) = serve_kube(kube).await;
+    let token = std::env::temp_dir().join("obleth-workspaces-test-token");
+    std::fs::write(&token, "fixture-kube-token").unwrap();
+    let config = BrowserConfig {
+        image: "example.invalid/none".into(),
+        cpu_limit: "1".into(),
+        memory_limit: "1Gi".into(),
+        storage: "1Gi".into(),
+        idle: Duration::from_secs(900),
     };
-    let sandboxes = {
-        let _env = KUBE_ENV.lock().unwrap();
-        std::env::set_var("OBLETH_CHAT_KUBE_API", &api);
-        std::env::set_var("OBLETH_CHAT_KUBE_CA_FILE", &ca);
-        std::env::set_var("OBLETH_CHAT_KUBE_TOKEN_FILE", &token);
-        Sandboxes::new(config, pool.clone()).unwrap()
-    };
-    let mut state = AppState::new(auth, pool, None, 4);
-    state.sandboxes = Some(sandboxes.clone());
-    (router(state, "branding".into()), sandboxes)
+    let _env = KUBE_ENV.lock().unwrap();
+    std::env::set_var("OBLETH_CHAT_KUBE_API", &api);
+    std::env::set_var("OBLETH_CHAT_KUBE_CA_FILE", &ca);
+    std::env::set_var("OBLETH_CHAT_KUBE_TOKEN_FILE", &token);
+    Browsers::new(config, sandbox_config(None, retention), pool).unwrap()
 }
 
 fn req(path: &str, host: &str, session: &(String, String), body: Option<Value>) -> Request<Body> {
@@ -2039,4 +2076,90 @@ async fn deleting_the_last_chat_with_a_workspace_stops_the_pod_and_keeps_the_vol
         "{:?}",
         kube.seen()
     );
+}
+
+/// Runs the browser reconciler until `done` says so, for five seconds at most.
+async fn reconcile_browsers_until(browsers: &Browsers, mut done: impl FnMut() -> bool) -> bool {
+    let stop = CancellationToken::new();
+    let worker = tokio::spawn(browsers.clone().worker(stop.clone()));
+    let mut ok = done();
+    for _ in 0..50 {
+        if ok {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ok = done();
+    }
+    stop.cancel();
+    worker.await.unwrap();
+    ok
+}
+
+/// A person's browser profile, unused for a month, on record and on the cluster.
+async fn old_browser_profile(pool: &PgPool, kube: &FakeKube) {
+    let owner = Uuid::new_v4();
+    sqlx::query("INSERT INTO users(id,username,display_name) VALUES($1,'browsing','Browsing')")
+        .bind(owner)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO browsers(id,owner_id,slug,status,last_used_at) VALUES($1,$2,$3,'stopped',NOW()-interval '30 days')")
+        .bind(Uuid::new_v4())
+        .bind(owner)
+        .bind(SLUG)
+        .execute(pool)
+        .await
+        .unwrap();
+    *kube.browser_volumes.lock().unwrap() = vec![SLUG.to_owned()];
+}
+
+/// A browser profile holds the person's saved sign-ins: unused for a month, it is still
+/// there unless an administrator set a retention.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_browser_profile_unused_for_a_month_is_kept(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    old_browser_profile(&pool, &kube).await;
+    let browsers = browsers(pool.clone(), kube.clone(), None).await;
+    // The pass that would have deleted it lists the volumes last.
+    let passed = reconcile_browsers_until(&browsers, || {
+        kube.seen()
+            .iter()
+            .any(|r| r == "GET /api/v1/namespaces/nowhere/persistentvolumeclaims")
+    })
+    .await;
+    assert!(passed, "{:?}", kube.seen());
+    assert_eq!(
+        *kube.browser_volumes.lock().unwrap(),
+        [SLUG],
+        "{:?}",
+        kube.seen()
+    );
+    let records: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM browsers")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(records, 1);
+}
+
+/// Where an administrator set a retention, a browser profile unused that long goes.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_set_retention_deletes_a_browser_profile_unused_that_long(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    old_browser_profile(&pool, &kube).await;
+    let browsers = browsers(
+        pool.clone(),
+        kube.clone(),
+        Some(Duration::from_secs(7 * 86400)),
+    )
+    .await;
+    let deleted = reconcile_browsers_until(&browsers, || {
+        kube.browser_volumes.lock().unwrap().is_empty()
+    })
+    .await;
+    assert!(deleted, "{:?}", kube.seen());
+    let records: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM browsers")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(records, 0);
 }

@@ -57,8 +57,9 @@ pub struct SandboxConfig {
     pub preview_scheme: String,
     pub chat_origin: String,
     pub idle: Duration,
-    /// How long after its last use a person's volume is deleted. `None`, the default,
-    /// keeps every volume: Chat deletes one only where an administrator set a time.
+    /// How long after its last use a person's volume, and their browser profile, is
+    /// deleted. `None`, the default, keeps every volume: Chat deletes one only where an
+    /// administrator set a time.
     pub retention: Option<Duration>,
 }
 

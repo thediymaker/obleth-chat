@@ -19,14 +19,19 @@ describe("Add this page to a notebook", () => {
   it("adds the tab's page to the notebook of the chat's project", async () => {
     const calls = mockApi(
       (path) => {
-        if (path === "/api/conversations/c1/project") return { project: { id: "p1", name: "Batching paper" } };
+        if (path === "/api/conversations/c1/project") return { project: { id: "p1", name: "Batching paper", scope: "group", groupName: "HPC lab" } };
         if (path === "/api/conversations/c1/browser/notebook") return { projectId: "p1", documentId: "d1", name: "Report.md" };
         return {};
       },
       { knowledge: true },
     );
     renderPage(<AddToNotebook conversationId="c1" url="https://example.org/report" />);
-    fireEvent.click(await screen.findByRole("button", { name: "Add this page to a notebook" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Add this page to a notebook" }));
+    // Who will read it shows before anything is added.
+    expect(screen.getByText(/Shared with HPC lab: everyone there can read the page/)).toBeInTheDocument();
+    expect(screen.getByText(/including anything you are signed in to see/)).toBeInTheDocument();
+    expect(calls.some((c) => c.path === "/api/conversations/c1/browser/notebook")).toBe(false);
+    await userEvent.click(screen.getByRole("menuitem", { name: "Add to the notebook of Batching paper" }));
     await waitFor(() => expect(calls).toContainEqual({ path: "/api/conversations/c1/browser/notebook", method: "POST", body: {} }));
     await waitFor(() => expect(toast).toHaveBeenCalledWith("Added to the notebook of Batching paper. It is indexed in the background.", expect.anything()));
   });
@@ -35,7 +40,7 @@ describe("Add this page to a notebook", () => {
     const calls = mockApi(
       (path) => {
         if (path === "/api/conversations/c1/project") return { project: null };
-        if (path === "/api/projects") return { projects: [{ id: "p2", name: "Thesis", color: "blue", mine: true }] };
+        if (path === "/api/projects") return { projects: [{ id: "p2", name: "Thesis", color: "blue", mine: true, scope: "personal", groupName: null }] };
         if (path === "/api/conversations/c1/browser/notebook") return new Error("Only the project's owner can add a collection to it");
         return {};
       },
@@ -43,8 +48,9 @@ describe("Add this page to a notebook", () => {
     );
     renderPage(<AddToNotebook conversationId="c1" url="https://example.org/report" />);
     await userEvent.click(await screen.findByRole("button", { name: "Add this page to a notebook" }));
-    expect(screen.getByText("This chat is in no project. Add the page to:")).toBeInTheDocument();
-    await userEvent.click(await screen.findByRole("menuitem", { name: "Thesis" }));
+    expect(screen.getByText("This chat is in no project. Add the page, as this tab shows it now, to:")).toBeInTheDocument();
+    expect(screen.getByText("Only you")).toBeInTheDocument();
+    await userEvent.click(await screen.findByRole("menuitem", { name: /Thesis/ }));
     await waitFor(() => expect(calls).toContainEqual({ path: "/api/conversations/c1/browser/notebook", method: "POST", body: { projectId: "p2" } }));
     await waitFor(() => expect(toast).toHaveBeenCalledWith("Only the project's owner can add a collection to it"));
   });

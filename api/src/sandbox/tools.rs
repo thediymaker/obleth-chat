@@ -715,6 +715,23 @@ pub(crate) fn numbered(
 /// Replaces old with new: an exact match first, then a match that ignores the
 /// line-number prefixes read_file adds, then one that ignores indentation and
 /// trailing spaces line by line. Unless all is set the match must be unique.
+/// The largest text an edit may make: the file limit.
+const MAX_EDITED: usize = 1024 * 1024;
+
+/// Refuses an edit whose result, `text` with `n` passages of `removed` bytes in all
+/// replaced by `new`, would pass the file limit. Worked out before the result is
+/// built, so a short pattern replaced everywhere cannot allocate gigabytes.
+fn fits(text: &str, n: usize, removed: usize, new: &str) -> Result<(), String> {
+    let size = (text.len() - removed).saturating_add(n.saturating_mul(new.len()));
+    if size > MAX_EDITED {
+        return Err(format!(
+            "The edited file would be {} bytes, over the 1 MB limit, so nothing was changed.",
+            size
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<String, String> {
     let unique = |count: usize| -> Result<(), String> {
         match count {
@@ -727,11 +744,13 @@ pub(crate) fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<Str
     let exact = text.matches(old).count();
     match unique(exact) {
         Ok(()) => {
+            let n = if all { exact } else { 1 };
+            fits(text, n, n * old.len(), new)?;
             return Ok(if all {
                 text.replace(old, new)
             } else {
                 text.replacen(old, new, 1)
-            })
+            });
         }
         Err(error) if !error.is_empty() => return Err(error),
         Err(_) => {}
@@ -762,8 +781,11 @@ pub(crate) fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<Str
         .collect();
     unique(spans.len()).map_err(|error| if error.is_empty() { not_found() } else { error })?;
     let new = new.trim_matches('\n');
+    let chosen = if all { spans.len() } else { 1 };
+    let removed = spans.iter().rev().take(chosen).map(|(s, e)| e - s).sum();
+    fits(text, chosen, removed, new)?;
     let mut out = text.to_owned();
-    for &(start, end) in spans.iter().rev().take(if all { usize::MAX } else { 1 }) {
+    for &(start, end) in spans.iter().rev().take(chosen) {
         out.replace_range(start..end, new);
     }
     Ok(out)
@@ -1617,6 +1639,26 @@ async fn logs(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_all_refuses_a_result_over_the_limit_before_making_it() {
+        // A megabyte of one letter, each made into a few kilobytes, would be gigabytes.
+        let text = "a".repeat(1024 * 1024 - 1);
+        let new = "b".repeat(4096);
+        let error = replace(&text, "a", &new, true).unwrap_err();
+        assert!(error.contains("over the 1 MB limit"), "{error}");
+        // Line by line the same holds.
+        let lines = "x\n".repeat(1000);
+        let error = replace(&lines, "  x  ", &"y".repeat(2000), true).unwrap_err();
+        assert!(error.contains("over the 1 MB limit"), "{error}");
+        // Within the limit it is made as before, growing or shrinking.
+        assert_eq!(replace("a-a-a", "a", "bb", true).unwrap(), "bb-bb-bb");
+        assert_eq!(replace("a-a-a", "-", "", true).unwrap(), "aaa");
+        assert_eq!(
+            replace("x\n  y \nz", "y", "w", false).unwrap(),
+            "x\n  w \nz"
+        );
+    }
 
     #[test]
     fn a_text_argument_must_be_there_and_be_text() {

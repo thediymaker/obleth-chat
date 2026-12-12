@@ -1569,6 +1569,15 @@ async fn manager(
     Ok((s.connections.clone().ok_or_else(not_configured)?, user))
 }
 
+/// Whether a new address reaches the same server: the same scheme, host and port.
+fn same_destination(old: &str, new: &Url) -> bool {
+    Url::parse(old).is_ok_and(|old| {
+        old.scheme() == new.scheme()
+            && old.host_str() == new.host_str()
+            && old.port_or_known_default() == new.port_or_known_default()
+    })
+}
+
 fn clean_name(name: &str) -> Result<String, ApiError> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
@@ -2008,6 +2017,14 @@ async fn update(
                 .map_err(ApiError::bad)?,
             None => Url::parse(&row.url).map_err(|_| ApiError::internal())?,
         };
+        // A new scheme, host or port is a new destination: what was trusted for the old
+        // one is not sent there. A changed path or name is the same server.
+        let moved = kind != Kind::Device && !same_destination(&row.url, &url);
+        if moved && row.token.is_some() && body.token.is_none() {
+            return Err(ApiError::bad(
+                "Enter the token again for the new address, or remove it",
+            ));
+        }
         let token = match &body.token {
             Some(_) if kind == Kind::Device => {
                 return Err(ApiError::bad("A device takes no token"));
@@ -2083,6 +2100,7 @@ async fn update(
             (Some(_), Some(token)) => Some(connections.seal(id.as_bytes(), token)),
             (Some(_), None) => None,
         };
+        let mut tx = pool.begin().await?;
         sqlx::query("UPDATE connections SET name=$2,url=$3,token=$4,enabled=$5,confirm_actions=$6,tools=$7,server_name=$8,checked_at=CASE WHEN $9 THEN NOW() ELSE checked_at END,options=$10,updated_at=NOW() WHERE id=$1")
             .bind(id).bind(&name).bind(url.as_str()).bind(sealed)
             .bind(body.enabled.unwrap_or(row.enabled))
@@ -2090,7 +2108,22 @@ async fn update(
             .bind(tools).bind(server_name)
             .bind(probed)
             .bind(&options)
-            .execute(pool).await.map_err(duplicate)?;
+            .execute(&mut *tx).await.map_err(duplicate)?;
+        if moved {
+            // People's own tokens and their "allow" answers were given for the old
+            // server: each person connects and allows again for the new one.
+            for table in ["connection_credentials", "tool_grants", "routine_grants"] {
+                sqlx::query(&format!("DELETE FROM {table} WHERE connection_id=$1"))
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            sqlx::query("UPDATE cluster_sessions SET state='ended', error='The cluster''s address changed' WHERE connection_id=$1 AND state<>'ended'")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         if row.shared() {
             audit(
                 pool,

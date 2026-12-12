@@ -1400,6 +1400,110 @@ async fn a_shared_mcp_server_can_take_each_persons_own_token(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_new_address_drops_tokens_and_allows_given_for_the_old_one(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = login(&f.app, "test-admin").await;
+    let (status, shared) = call(
+        &f.app,
+        "POST",
+        "/api/connections",
+        json!({"name":"Fixture","url":f.mcp_url,"token":TOKEN,"shared":true,"options":{"personalTokens":true}}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shared}");
+    let id: Uuid = shared["id"].as_str().unwrap().parse().unwrap();
+    let path = format!("/api/connections/{id}");
+    let (status, _) = call(
+        &f.app,
+        "PUT",
+        &format!("{path}/credential"),
+        json!({"token":PERSONAL_TOKEN}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let owner: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE username='test-admin'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let conversation = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO conversations(id,owner_id,title,model) VALUES($1,$2,'Jobs','fixture-model')",
+    )
+    .bind(conversation)
+    .bind(owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO tool_grants(conversation_id,connection_id,tool_name) VALUES($1,$2,'submit_job')")
+        .bind(conversation)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let routine = Uuid::new_v4();
+    sqlx::query("INSERT INTO routines(id,owner_id,name,prompt,model,schedule,at_time,time_zone,ends_at) VALUES($1,$2,'Nightly','Check jobs','fixture-model','daily','09:00','UTC',NOW()+INTERVAL '1 day')")
+        .bind(routine)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO routine_grants(routine_id,connection_id,tool_name) VALUES($1,$2,'submit_job')",
+    )
+    .bind(routine)
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let kept = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT (SELECT COUNT(*) FROM connection_credentials WHERE connection_id=$1) + (SELECT COUNT(*) FROM tool_grants WHERE connection_id=$1) + (SELECT COUNT(*) FROM routine_grants WHERE connection_id=$1)")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+
+    // A new name and path on the same server keep everything.
+    let (status, edited) = call(
+        &f.app,
+        "PATCH",
+        &path,
+        json!({"name":"Jobs","url":format!("{}?v=2", f.mcp_url)}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["needsCredential"], false);
+    assert_eq!(kept(pool.clone()).await, 3);
+
+    // A new host is a new server: the saved token is not sent there unasked.
+    let moved = f.mcp_url.replace("127.0.0.1", "localhost");
+    let (status, refused) = call(&f.app, "PATCH", &path, json!({"url":moved}), &admin).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(kept(pool.clone()).await, 3);
+
+    // Entered again, the address changes and everyone's tokens and allows for the
+    // old server go: each person sees they need to connect again.
+    let (status, edited) = call(
+        &f.app,
+        "PATCH",
+        &path,
+        json!({"url":moved,"token":TOKEN}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["url"], moved);
+    assert_eq!(
+        (edited["needsCredential"].clone(), edited["active"].clone()),
+        (json!(true), json!(false))
+    );
+    assert_eq!(kept(pool.clone()).await, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn clusters_can_be_turned_off_for_the_installation(pool: PgPool) {
     let f = fixture_with(pool.clone(), false).await;
     let admin = login(&f.app, "test-admin").await;

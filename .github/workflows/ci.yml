@@ -1,12 +1,20 @@
 name: ci
 
+# Pushes to dev are checked too, and only a dev push that passes publishes the
+# :dev images (dev-images.yml), so the development deployment never runs an
+# untested commit.
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
 
 permissions:
   contents: read
+
+# A newer push to the same branch or pull request supersedes the run in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   rust:
@@ -77,3 +85,11 @@ jobs:
           promtool check config prometheus.yaml
           promtool check rules prometheus-alerts.yaml prometheus-alerts-backup.yaml
           promtool test rules prometheus-alerts.test.yaml
+
+  dev-images:
+    needs: [rust, ui, prometheus]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/dev-images.yml

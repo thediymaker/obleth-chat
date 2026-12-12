@@ -282,7 +282,7 @@ setup_kubernetes() {
   local admin_password=
   if has_secret obleth-chat-env; then
     [ -z "$database" ] || has_secret obleth-chat-postgres ||
-      echo "Keeping the database in Secret obleth-chat-env; edit that Secret to change it."
+      echo "Keeping the database in Secret obleth-chat-env; edit that Secret to change it, then restart deployment/obleth-chat."
   else
     case $database in
       postgres://?* | postgresql://?*) ;;
@@ -299,7 +299,15 @@ setup_kubernetes() {
     render deploy/k8s-workspaces.yaml | kubectl apply -f -
   fi
   say_images deploy/k8s.yaml
-  render deploy/k8s.yaml | kubectl apply -f -
+  local applied
+  applied=$(render deploy/k8s.yaml | kubectl apply -f -)
+  printf '%s\n' "$applied"
+  # Chat reads its settings only when a pod starts: a changed ConfigMap with an
+  # unchanged Deployment would otherwise leave the running pods on the old ones.
+  if grep -qx 'configmap/obleth-chat-config configured' <<<"$applied" &&
+    ! grep -qx 'deployment.apps/obleth-chat configured' <<<"$applied"; then
+    kubectl "${ns[@]}" rollout restart deployment/obleth-chat
+  fi
   kubectl "${ns[@]}" rollout status deployment/obleth-chat-ui --timeout=300s
   kubectl "${ns[@]}" rollout status deployment/obleth-chat --timeout=300s
 

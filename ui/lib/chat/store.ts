@@ -182,6 +182,8 @@ export class ChatStore {
   panes = new Map<string, PaneState>();
   /** Notes sent with Steer per chat, until the reply reads them. */
   queuedNotes = new Map<string, string[]>();
+  /** Follow-ups of offer cards that could not go out when their setup finished, by card key. */
+  heldFollowUps = new Map<string, { conversation: string; text: string }>();
 
   // ---- Parts ----
   readonly attachments: Attachments;
@@ -1109,15 +1111,32 @@ export class ChatStore {
       await this.forkAndSend(m.id, "regenerate");
     }
   }
+  /** Sends an offer card's follow-up into the chat the card belongs to, with no files and
+   *  without the composer's text. When that chat is not on screen or cannot take a message
+   *  now, it is held on the card instead (never sent to another chat); false then. */
+  async followUp(key: string, conversation: string, text: string) {
+    this.syncStreamingState();
+    const here = this.route.page === "chat" && this.route.id === conversation && this.active?.id === conversation;
+    if (!here || this.streaming || this.switchingVersion || !this.model || this.disposed) {
+      this.heldFollowUps.set(key, { conversation, text });
+      this.emit();
+      return false;
+    }
+    this.heldFollowUps.delete(key);
+    await this.send(text, { attached: [], composer: false });
+    return true;
+  }
   async send(
     input: string,
-    options: { kind?: "send" | "edit" | "regenerate"; messageId?: string; userIndex?: number; attached?: Attachment[] } = {},
+    options: { kind?: "send" | "edit" | "regenerate"; messageId?: string; userIndex?: number; attached?: Attachment[]; composer?: boolean } = {},
   ) {
     this.syncStreamingState();
     const prompt = String(input || "").trim();
+    // A message that is not the composer's leaves its text, files and picks alone.
+    const composer = options.composer !== false;
     const kind = options.kind || "send",
       attached = options.attached || this.attachments.current();
-    if ((!prompt && !attached.length && kind !== "regenerate") || this.streaming || this.switchingVersion || !this.model || this.disposed || this.attachments.busy()) return;
+    if ((!prompt && !attached.length && kind !== "regenerate") || this.streaming || this.switchingVersion || !this.model || this.disposed || (composer && this.attachments.busy())) return;
     if (attached.some((a) => a.kind === "image") && this.model !== "auto" && this.policyModel()?.metadata?.supportsVision !== true) {
       this.toast("Choose a vision-capable model to send an image.");
       return;
@@ -1138,14 +1157,14 @@ export class ChatStore {
       kind,
       prompt,
       attached,
-      picked: kind === "send" ? this.picked : [],
+      picked: kind === "send" && composer ? this.picked : [],
       beforeMessageIds: selected?.messages?.map((m) => m.id) || [],
       stopRequested: false,
       stopSent: false,
     };
     this.operations.set(op.key, op);
     if (selected) this.touchConversation(selected.id);
-    if (kind === "send") {
+    if (kind === "send" && composer) {
       this.draft = "";
       this.picked = [];
       this.attachments.consume();

@@ -31,6 +31,8 @@ const reply: Message = { id: "a1", role: "assistant", content: "", status: "comp
 function card(m = reply) {
   const store = new ChatStore({ api: { request: vi.fn(), send: vi.fn() } as never, toast: vi.fn(), go: vi.fn(), chats: { upsert: vi.fn(), remove: vi.fn(), refresh: vi.fn(), find: vi.fn() } });
   store.active = { id: "c1", title: "Thesis", model: "m1", messages: [{ id: "u1", role: "user", content: "Help", status: "completed" }, m] } as never;
+  store.route = { page: "chat", id: "c1" } as never;
+  store.model = "m1";
   const send = vi.spyOn(store, "send").mockResolvedValue(undefined);
   renderWithQueries(
     <ChatStoreProvider store={store}>
@@ -49,7 +51,7 @@ describe("ProjectOffer", () => {
     expect(screen.getByText("New project Coral thesis")).toBeTruthy();
     expect(screen.getByText("From c1")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
-    expect(send).toHaveBeenCalledWith("I started the project “Coral thesis” for this chat. Go ahead.");
+    expect(send).toHaveBeenCalledWith("I started the project “Coral thesis” for this chat. Go ahead.", { attached: [], composer: false });
     expect(screen.getByText(/Started\./)).toBeTruthy();
   });
 

@@ -24,6 +24,8 @@ function card(m = replyWith(suggestion)) {
   const toast = vi.fn();
   const store = new ChatStore({ api: { request: vi.fn(), send: vi.fn() } as never, toast, go: vi.fn(), chats: { upsert: vi.fn(), remove: vi.fn(), refresh: vi.fn(), find: vi.fn() } });
   store.active = { id: "c1", title: "Paper", model: "m1", messages: [{ id: "u1", role: "user", content: "Write a paper", status: "completed" }, m] } as never;
+  store.route = { page: "chat", id: "c1" } as never;
+  store.model = "m1";
   const send = vi.spyOn(store, "send").mockResolvedValue(undefined);
   const { client } = renderWithQueries(
     <ChatStoreProvider store={store}>
@@ -48,7 +50,7 @@ describe("PaperOffer", () => {
     expect(screen.getByText(/A plain article, with the text written for it \(4 lines and its references\)/)).toBeTruthy();
     expect(screen.getByText(/of this chat’s project/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Start paper" }));
-    await waitFor(() => expect(send).toHaveBeenCalledWith("I started the paper “Queue waits”. It is on the project’s Paper tab now."));
+    await waitFor(() => expect(send).toHaveBeenCalledWith("I started the paper “Queue waits”. It is on the project’s Paper tab now.", { attached: [], composer: false }));
     expect(calls.start).toHaveBeenCalledWith("p1", { title: "Queue waits", kind: "paper", template: "article", text: latex, references: "@misc{k}" });
     expect(calls.move).not.toHaveBeenCalled();
     expect(calls.request).not.toHaveBeenCalled();
@@ -62,7 +64,7 @@ describe("PaperOffer", () => {
     expect(screen.getByText(/Marp slides \(Markdown\), as the template has it\./)).toBeTruthy();
     expect(screen.getByText(/of a new project, which this chat moves into/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Start slides" }));
-    await waitFor(() => expect(send).toHaveBeenCalledWith("I started the slides “The talk”. It is on the project’s Paper tab now."));
+    await waitFor(() => expect(send).toHaveBeenCalledWith("I started the slides “The talk”. It is on the project’s Paper tab now.", { attached: [], composer: false }));
     expect(calls.move).toHaveBeenCalledWith(expect.anything(), "c1", expect.objectContaining({ name: "The talk" }));
     expect(calls.start).toHaveBeenCalledWith("p9", { title: "The talk", kind: "slides", template: "marp" });
   });

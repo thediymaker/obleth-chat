@@ -48,3 +48,11 @@ test.each(["thinker", "unknown"])("a model that thinks, or one the gateway says 
   expect(screen.getByText("Deep thought")).toBeTruthy();
   expect(screen.getByRole("button", { name: /^Model: / }).getAttribute("aria-label")).toContain("Thinking effort: High");
 });
+
+test("the slider that takes focus is named and says its value in words", () => {
+  setup("thinker");
+  const thumb = screen.getByRole("slider", { name: "Thinking effort" });
+  expect(thumb).toHaveAttribute("tabindex", "0");
+  expect(thumb).toHaveAttribute("aria-valuetext", "High");
+  expect(thumb.getAttribute("aria-describedby")).toBe("effort-description effort-help");
+});

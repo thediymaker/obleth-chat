@@ -17,7 +17,7 @@ import { createWorkspaceBridge, type WorkspaceBridge } from "@/lib/workspace/bri
 import { createAttachments, type Attachments } from "./attachments";
 import { EFFORTS } from "./composer";
 import { conversationBusy, isPendingMessage, mergeProgress, renderSignature, suggestionsPending } from "./conversation-state";
-import { applyToolsDraft, chatToolsKey, enableAuto, resetToolsDraft } from "./tools-draft";
+import { chatToolsKey, clearHeldTools, enableAuto, holdToolsDraft, resetToolsDraft, saveHeldTools, toolsDraft } from "./tools-draft";
 import { resetSteerDraft } from "@/lib/chat/steer-draft";
 import { forgetShownCode } from "./rendered";
 import { keys, type Capabilities } from "@/lib/queries";
@@ -328,6 +328,7 @@ export class ChatStore {
     // What was set up for a chat not yet started, or typed and not sent, is this
     // person's: the next one to sign in on this page starts clean, with Auto off.
     resetToolsDraft();
+    clearHeldTools();
     chatDraft.reset();
     resetSteerDraft();
     this.views.traceFilters.clear();
@@ -1163,6 +1164,8 @@ export class ChatStore {
       stopSent: false,
     };
     this.operations.set(op.key, op);
+    // The new chat's tool choices as they are now, not as a draft opened meanwhile has them.
+    const toolsChosen = toolsDraft();
     if (selected) this.touchConversation(selected.id);
     if (kind === "send" && composer) {
       this.draft = "";
@@ -1204,6 +1207,7 @@ export class ChatStore {
         this.operations.set(c.id, op);
         this.touchConversation(c.id);
         this.upsert(c);
+        holdToolsDraft(c.id, toolsChosen);
         if (this.route.page === "chat" && !this.route.id && this.draftKey === op.draftKey) {
           this.active = c;
           // The new address; navigate() finds the running operation and keeps it.
@@ -1224,9 +1228,19 @@ export class ChatStore {
           await this.browser.setOn(c.id, true);
           if (!this.operationIsCurrent(op)) return;
         }
-        await applyToolsDraft(c.id, this.options.queries);
       }
       const c = op.conversation!;
+      // The connections switched off for this chat are saved before anything is sent.
+      try {
+        await saveHeldTools(c.id, this.options.queries);
+      } catch {
+        if (!this.operationIsCurrent(op)) return;
+        op.rejected = true;
+        op.error = "The connections switched off for this chat could not be saved, so nothing was sent. Try again.";
+        // Its text and files go back to the composer when the chat settles (finishOperation).
+        if (this.route.id !== c.id) this.toast(op.error);
+        return;
+      }
       c.model = settings.model as string;
       c.reasoningEffort = settings.reasoningEffort as string;
       c.settings = { ...settings };

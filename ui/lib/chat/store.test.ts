@@ -124,6 +124,47 @@ describe("when the session ends", () => {
 });
 
 describe("sending from the home screen", () => {
+  it("sends nothing when the connections switched off for the new chat cannot be saved, and saves them before the retry", async () => {
+    const { api: shared } = await import("@/lib/api");
+    const { clearHeldTools, setToolsDraft, toolsDraft } = await import("./tools-draft");
+    const patches: unknown[] = [];
+    let down = true;
+    const request = vi.spyOn(shared, "request").mockImplementation(async (_path: string, init: any = {}) => {
+      if (init.method === "PATCH") {
+        patches.push(init.body);
+        if (down && init.body.connectionId) throw new HttpError("Service Unavailable", 503);
+      }
+      return {} as never;
+    });
+    try {
+      const { store, calls, toast, stream } = setup({
+        "POST /api/conversations": () => ({ conversation: conversation() }),
+        "POST /api/conversations/c1/messages": () => ({ body: null }),
+        "GET /api/conversations/c1": () => ({ conversation: conversation() }),
+      });
+      setToolsDraft({ auto: true, off: new Set(["conn-1"]) });
+      store.draft = "Hello";
+      await store.send("Hello");
+      await until(() => store.draft === "Hello");
+      expect(calls.some((c) => c.path.endsWith("/messages"))).toBe(false);
+      expect(patches).toEqual([{ connectionId: "conn-1", on: false }]);
+      expect(store.error || toast.mock.calls.join(" ")).toMatch(/could not be saved, so nothing was sent/);
+      // A new draft starts clean; the choices stay with the chat they were made for.
+      expect(toolsDraft()).toEqual({ off: new Set(), auto: false });
+
+      down = false;
+      patches.length = 0;
+      const retry = store.send("Hello");
+      await until(() => calls.some((c) => c.path.endsWith("/messages")));
+      expect(patches).toEqual([{ connectionId: "conn-1", on: false }, { auto: true }]);
+      stream.send("done", { status: "completed" });
+      await retry;
+    } finally {
+      request.mockRestore();
+      clearHeldTools();
+    }
+  });
+
   it("creates the chat, streams the reply and settles on the saved one", async () => {
     const { store, calls, go, chats, stream } = setup({
       "POST /api/conversations": () => ({ conversation: conversation() }),

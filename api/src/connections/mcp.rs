@@ -317,6 +317,9 @@ pub struct Session {
     version: String,
     next_id: u64,
     pub server_name: Option<String>,
+    /// The server answered a request under this session with 404: it has ended the
+    /// session, and by the MCP spec did not process that request.
+    gone: bool,
 }
 
 impl Session {
@@ -334,6 +337,7 @@ impl Session {
             version: PROTOCOL_VERSION.into(),
             next_id: 1,
             server_name: None,
+            gone: false,
         };
         let result = session
             .request(
@@ -391,6 +395,12 @@ impl Session {
             }
         }
         Ok(tools)
+    }
+
+    /// Whether the server ended this session, so a request it answered 404 was not
+    /// run and may be sent on a new session.
+    pub fn gone(&self) -> bool {
+        self.gone
     }
 
     pub async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value, String> {
@@ -458,6 +468,9 @@ impl Session {
         let request = self.post(&body, timeout);
         self.next_id += 1;
         let response = request.send().await.map_err(|e| describe(&e, &self.url))?;
+        if response.status() == StatusCode::NOT_FOUND && self.session.is_some() {
+            self.gone = true;
+        }
         check_status(&response)?;
         if method == "initialize" {
             self.session = response

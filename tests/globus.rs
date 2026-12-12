@@ -74,11 +74,13 @@ struct Globus {
     revoked: Vec<String>,
     /// Answers the next this many searches with 429.
     throttle: usize,
-    /// Loses the answer to the first transfer submitted.
-    lose_first_submit: bool,
+    /// Loses the answers to this many transfer submissions, taking each.
+    lose_submits: usize,
     /// Globus Auth answers everything with 503.
     auth_down: bool,
     submitted: HashMap<String, String>,
+    /// Submission ids handed out.
+    ids: usize,
     tasks: HashMap<String, Value>,
     looks: HashMap<String, usize>,
 }
@@ -106,6 +108,7 @@ fn grant(stand: &mut Globus, code: &str) -> Option<Value> {
         "code-alice-short" => ("alice", true, "alice-transfer-short", 0),
         "code-alice-consent" => ("alice", true, "alice-transfer-consent", 3600),
         "code-bob" => ("bob", true, "bob-transfer-1", 3600),
+        "code-alice-slow" => ("alice", true, "alice-transfer-slow", 3600),
         _ => return None,
     };
     stand.live.insert(transfer.into(), who.into());
@@ -149,6 +152,12 @@ async fn globus(
         parts.method.as_str().to_owned(),
         parts.uri.path().to_owned(),
     );
+    // A slow trade of a sign-in code, for what happens meanwhile.
+    if path == "/v2/oauth2/token"
+        && form(&body).get("code").map(String::as_str) == Some("code-alice-slow")
+    {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
     let mut stand = stand.lock().unwrap();
     stand.requests.push(json!({"method":method,"path":path,"query":query,"authorization":header("authorization"),"body":String::from_utf8_lossy(&body)}));
     let fail = |status: u16, body: Value| {
@@ -253,22 +262,32 @@ async fn globus(
                 {"name":"notes.txt","type":"file","size":812,"last_modified":"2026-12-03 09:30:00+00:00"}
             ]})).into_response(),
         },
-        ("GET", ["submission_id"]) => Json(json!({"value":SUBMISSION})).into_response(),
+        ("GET", ["submission_id"]) => {
+            stand.ids += 1;
+            let id = match stand.ids {
+                1 => SUBMISSION.to_owned(),
+                n => format!("5b5b5b5b-0000-4000-8000-{n:012}"),
+            };
+            Json(json!({"value":id})).into_response()
+        }
         ("POST", ["transfer"]) => {
             let document: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let submission = document["submission_id"].as_str().unwrap_or("").to_owned();
-            if let Some(task) = stand.submitted.get(&submission).cloned() {
-                return Json(json!({"DATA_TYPE":"transfer_result","code":"Duplicate","task_id":task,"submission_id":submission,"message":"A transfer with this submission id was already submitted"})).into_response();
+            let known = stand.submitted.get(&submission).cloned();
+            if known.is_none() {
+                stand.submitted.insert(submission.clone(), TASK.into());
+                let mut task = task_doc(TASK, "ACTIVE", "Queued");
+                task["owner"] = json!(who);
+                stand.tasks.insert(TASK.into(), task);
             }
-            stand.submitted.insert(submission.clone(), TASK.into());
-            let mut task = task_doc(TASK, "ACTIVE", "Queued");
-            task["owner"] = json!(who);
-            stand.tasks.insert(TASK.into(), task);
-            if stand.lose_first_submit {
-                stand.lose_first_submit = false;
+            if stand.lose_submits > 0 {
+                stand.lose_submits -= 1;
                 drop(stand);
                 // The transfer was taken, and its answer is lost on the way back.
                 panic!("stand-in: the answer to this submission is lost in transit");
+            }
+            if let Some(task) = known {
+                return Json(json!({"DATA_TYPE":"transfer_result","code":"Duplicate","task_id":task,"submission_id":submission,"message":"A transfer with this submission id was already submitted"})).into_response();
             }
             (StatusCode::ACCEPTED, Json(json!({"DATA_TYPE":"transfer_result","code":"Accepted","task_id":TASK,"submission_id":submission,"message":"The transfer has been accepted and a task has been created and queued for execution"}))).into_response()
         }
@@ -1021,6 +1040,58 @@ async fn a_person_connects_their_globus_account_and_disconnects_it(pool: PgPool)
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_disconnect_while_a_sign_in_comes_back_leaves_the_account_disconnected(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    let ada = person(&f, &admin, "ada").await;
+    let asked = start(&f, &ada, json!({})).await;
+    let query = format!("code=code-alice-slow&state={}", asked["state"]);
+    let coming = {
+        let (app, ada) = (f.app.clone(), ada.clone());
+        tokio::spawn(async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/globus/callback?{query}"))
+                        .header("cookie", &ada.0)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            response.headers()["location"].to_str().unwrap().to_owned()
+        })
+    };
+    // Disconnect while Globus is still trading the code.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (status, gone) = call(&f.app, "DELETE", "/api/globus/account", Value::Null, &ada).await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    let to = coming.await.unwrap();
+    assert!(to.ends_with("globus=failed"), "{to}");
+    let saved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM connection_credentials")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(saved, 0, "the sign-in saved tokens after the disconnect");
+    let (_, seen) = call(&f.app, "GET", "/api/globus", Value::Null, &ada).await;
+    assert_eq!(seen["account"]["state"], "none", "{seen}");
+    // The tokens Globus handed out for the abandoned sign-in are revoked.
+    for _ in 0..50 {
+        if f.stand
+            .lock()
+            .unwrap()
+            .revoked
+            .iter()
+            .any(|t| t.starts_with("alice-transfer-slow"))
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the abandoned sign-in's tokens were not revoked");
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn an_expired_token_is_refreshed_and_a_refused_refresh_asks_to_connect_again(pool: PgPool) {
     let f = fixture(pool.clone()).await;
     let admin = set_up(&f).await;
@@ -1203,7 +1274,7 @@ async fn a_transfer_waits_for_allow_and_a_lost_answer_is_sent_again_with_the_sam
         json!({"source_collection":SOURCE,"destination_collection":DESTINATION,"label":"Run 7 to archive","sync_level":"mtime",
             "items":[{"source_path":long_path,"destination_path":"/~/archive/run-7/","recursive":true},{"source_path":"/data/notes.txt","destination_path":"/~/archive/notes.txt"}]}),
     )]);
-    f.stand.lock().unwrap().lose_first_submit = true;
+    f.stand.lock().unwrap().lose_submits = 1;
     let (chat, stream) = send(&f, &ada, "Copy run 7 to the archive").await;
     assert_eq!(pending(&pool).await, "call_move");
     assert!(requests(&f, "POST", "/v0.10/transfer").is_empty());
@@ -1350,6 +1421,79 @@ async fn a_transfer_waits_for_allow_and_a_lost_answer_is_sent_again_with_the_sam
     assert!(text.contains("Task not found"), "{text}");
     let bobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM globus_transfers WHERE owner_id <> (SELECT owner_id FROM conversations WHERE id=$1)").bind(Uuid::parse_str(&chat).unwrap()).fetch_one(&pool).await.unwrap();
     assert_eq!(bobs, 0);
+}
+
+/// Asks for a transfer in a new chat, allows it, and returns the reply's stream.
+async fn transfer_allowed(f: &Fixture, session: &(String, String), pool: &PgPool) -> String {
+    sqlx::query("DELETE FROM tool_approvals")
+        .execute(pool)
+        .await
+        .unwrap();
+    *f.script.lock().unwrap() = tool_script(&[(
+        "call_move",
+        "globus__transfer",
+        json!({"source_collection":SOURCE,"destination_collection":DESTINATION,"label":"Run 7 to archive",
+            "items":[{"source_path":"/data/run-7/","destination_path":"/~/archive/run-7/","recursive":true}]}),
+    )]);
+    let (chat, stream) = send(f, session, "Copy run 7 to the archive").await;
+    assert_eq!(pending(pool).await, "call_move");
+    let (status, _) = call(
+        &f.app,
+        "POST",
+        &format!("/api/conversations/{chat}/approvals"),
+        json!({"callId":"call_move","decision":"allow"}),
+        session,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    tokio::time::timeout(Duration::from_secs(60), stream)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_transfer_whose_answer_never_came_is_looked_up_not_started_again(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    let ada = person(&f, &admin, "ada").await;
+    connect(&f, &ada, "code-alice").await;
+    // Globus takes the transfer, and every answer to it is lost.
+    f.stand.lock().unwrap().lose_submits = 4;
+    let text = transfer_allowed(&f, &ada, &pool).await;
+    assert!(!text.contains("Started transfer"), "{text}");
+    let (pending, task): (Uuid, Option<Uuid>) =
+        sqlx::query_as("SELECT submission_id, task_id FROM globus_submissions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pending.to_string(), SUBMISSION);
+    assert_eq!(task, None, "the transfer was saved before it was sent");
+
+    // Asked again, the same transfer goes under the saved submission id, and Globus
+    // answers with the task it already has.
+    let text = transfer_allowed(&f, &ada, &pool).await;
+    assert!(text.contains(&format!("Started transfer {TASK}")), "{text}");
+    assert_eq!(requests(&f, "GET", "/v0.10/submission_id").len(), 1);
+    let submits = requests(&f, "POST", "/v0.10/transfer");
+    assert_eq!(submits.len(), 5);
+    assert!(submits.iter().all(|r| r["body"] == submits[0]["body"]));
+    let task: Option<Uuid> = sqlx::query_scalar("SELECT task_id FROM globus_submissions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(task.map(|t| t.to_string()).as_deref(), Some(TASK));
+    let recorded: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM globus_transfers")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(recorded, 1);
+    assert_eq!(f.stand.lock().unwrap().submitted.len(), 1);
+
+    // Once recorded, asking for the same transfer again starts a new one.
+    let text = transfer_allowed(&f, &ada, &pool).await;
+    assert!(text.contains("Started transfer"), "{text}");
+    assert_eq!(requests(&f, "GET", "/v0.10/submission_id").len(), 2);
 }
 
 #[sqlx::test(migrations = "./migrations")]

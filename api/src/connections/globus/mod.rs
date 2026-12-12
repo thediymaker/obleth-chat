@@ -89,6 +89,9 @@ const LONGEST_WAIT: Duration = Duration::from_secs(30);
 /// submitted with the same submission id each time, so Globus starts it once.
 const RESENT: usize = 3;
 
+/// Why a transfer was not sent: Chat could not save it first.
+const UNRECORDED: &str = "Chat could not record the transfer before starting it. Nothing was started; try again shortly.";
+
 /// The entries of one folder the model gets; the rest are counted.
 const LISTED: usize = 200;
 /// The entries Chat asks Globus for at once.
@@ -1316,23 +1319,81 @@ impl Client {
 
     async fn transfer(&mut self, args: &Value, place: &Place) -> Result<String, Failure> {
         let plan = plan(args).map_err(Failure::Refused)?;
-        let submission = self.api(Method::GET, "submission_id", &[], None).await?;
-        let submission = submission["value"]
-            .as_str()
-            .and_then(|v| Uuid::parse_str(v).ok())
-            .ok_or_else(|| Failure::Unavailable("Globus did not give a submission id".into()))?;
-        let document = plan.document(&submission.to_string());
+        let pool = self.connections.pool.clone();
+        // The same transfer asked for again after Globus's answer was lost goes under
+        // the earlier submission id: Globus then answers with the task it has, if it
+        // took it, rather than starting a second one.
+        let earlier: Option<(Uuid, Value)> = sqlx::query_as(
+            "SELECT submission_id, document FROM globus_submissions s \
+             WHERE owner_id=$1 AND connection_id=$2 AND created_at > NOW() - INTERVAL '1 day' \
+               AND document - 'submission_id' = $3::jsonb - 'submission_id' \
+               AND NOT EXISTS (SELECT 1 FROM globus_transfers t WHERE t.owner_id=s.owner_id AND t.submission_id=s.submission_id) \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(self.user)
+        .bind(self.app.connection)
+        .bind(plan.document(""))
+        .fetch_optional(&pool)
+        .await
+        .map_err(|_| Failure::Unavailable(UNRECORDED.into()))?;
+        let (submission, document) = match earlier {
+            Some(earlier) => earlier,
+            None => {
+                let submission = self.api(Method::GET, "submission_id", &[], None).await?;
+                let submission = submission["value"]
+                    .as_str()
+                    .and_then(|v| Uuid::parse_str(v).ok())
+                    .ok_or_else(|| {
+                        Failure::Unavailable("Globus did not give a submission id".into())
+                    })?;
+                let document = plan.document(&submission.to_string());
+                // Saved before it is sent, so a transfer Globus takes is never one
+                // Chat has no record of.
+                sqlx::query("INSERT INTO globus_submissions(submission_id,owner_id,connection_id,document) VALUES($1,$2,$3,$4)")
+                    .bind(submission)
+                    .bind(self.user)
+                    .bind(self.app.connection)
+                    .bind(&document)
+                    .execute(&pool)
+                    .await
+                    .map_err(|_| Failure::Unavailable(UNRECORDED.into()))?;
+                (submission, document)
+            }
+        };
         // Sent again with the same submission id when it fails in transit, so a
         // transfer Globus took once is not started twice.
-        let started = self
+        let started = match self
             .api(Method::POST, "transfer", &[], Some(&document))
-            .await?;
+            .await
+        {
+            Ok(started) => started,
+            // Whether Globus took it is not known: the saved submission stays for a
+            // later try to look up.
+            Err(failure @ Failure::Unavailable(_)) => return Err(failure),
+            Err(failure) => {
+                // Globus turned it down, so nothing was started under this id.
+                let _ = sqlx::query("DELETE FROM globus_submissions WHERE submission_id=$1")
+                    .bind(submission)
+                    .execute(&pool)
+                    .await;
+                return Err(failure);
+            }
+        };
         let task = started["task_id"]
             .as_str()
             .and_then(|t| Uuid::parse_str(t).ok())
             .ok_or_else(|| {
                 Failure::Unavailable("Globus did not give the transfer's task id".into())
             })?;
+        if let Err(error) =
+            sqlx::query("UPDATE globus_submissions SET task_id=$2 WHERE submission_id=$1")
+                .bind(submission)
+                .bind(task)
+                .execute(&pool)
+                .await
+        {
+            tracing::warn!(task = %task, "could not record a Globus transfer's task: {error}");
+        }
         let source = self.collection_name(&plan.source).await;
         let destination = self.collection_name(&plan.destination).await;
         let options = json!({"sync": plan.sync, "verify": plan.verify, "notes": plan.notes()});

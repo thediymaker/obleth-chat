@@ -81,6 +81,16 @@ async fn mcp(
             .into_response()
         }
         "tools/call" => {
+            let job = message["params"]["arguments"]["job"].as_str().unwrap_or("");
+            // A server that answers a tool with an error naming an HTTP status.
+            if job == "says-404" {
+                return Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"The archive answered HTTP 404 after the job was moved"}})).into_response();
+            }
+            // A server that forgot the session: the first call under it is not run.
+            let forgotten = seen.lock().unwrap().iter().filter(|m| m["params"]["arguments"]["job"] == "forgotten").count();
+            if job == "forgotten" && forgotten == 1 {
+                return StatusCode::NOT_FOUND.into_response();
+            }
             let name = message["params"]["name"].as_str().unwrap_or("").to_owned();
             let text = format!("{name} ran with {}", message["params"]["arguments"]);
             // Answer as an SSE stream with a notification first.
@@ -860,6 +870,37 @@ async fn read_only_tools_run_and_actions_wait_for_allow(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_forgotten_session_is_reopened_but_a_tool_error_is_never_sent_again(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = login(&f.app, "test-admin").await;
+    *f.script.lock().unwrap() = tool_script(&[
+        (
+            "call_forgotten",
+            "fixture__lookup",
+            json!({"job":"forgotten"}),
+        ),
+        ("call_says", "fixture__lookup", json!({"job":"says-404"})),
+    ]);
+    let (_, stream) = start_turn(&f, &admin).await;
+    let text = tokio::time::timeout(Duration::from_secs(20), stream)
+        .await
+        .unwrap()
+        .unwrap();
+    let jobs: Vec<String> = f
+        .mcp_seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| m["method"] == "tools/call")
+        .map(|m| m["params"]["arguments"]["job"].as_str().unwrap().to_owned())
+        .collect();
+    // The 404 for a forgotten session means the call never ran: it goes again on a new
+    // session. The server's own error, whatever its words, is the call's answer.
+    assert_eq!(jobs, ["forgotten", "forgotten", "says-404"], "{text}");
+    assert!(text.contains("HTTP 404 after the job was moved"), "{text}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn auto_mode_runs_actions_without_asking(pool: PgPool) {
     let f = fixture(pool.clone()).await;
     let admin = login(&f.app, "test-admin").await;
@@ -1450,6 +1491,110 @@ async fn a_shared_mcp_server_can_take_each_persons_own_token(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_new_address_drops_tokens_and_allows_given_for_the_old_one(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = login(&f.app, "test-admin").await;
+    let (status, shared) = call(
+        &f.app,
+        "POST",
+        "/api/connections",
+        json!({"name":"Fixture","url":f.mcp_url,"token":TOKEN,"shared":true,"options":{"personalTokens":true}}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shared}");
+    let id: Uuid = shared["id"].as_str().unwrap().parse().unwrap();
+    let path = format!("/api/connections/{id}");
+    let (status, _) = call(
+        &f.app,
+        "PUT",
+        &format!("{path}/credential"),
+        json!({"token":PERSONAL_TOKEN}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let owner: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE username='test-admin'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let conversation = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO conversations(id,owner_id,title,model) VALUES($1,$2,'Jobs','fixture-model')",
+    )
+    .bind(conversation)
+    .bind(owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO tool_grants(conversation_id,connection_id,tool_name) VALUES($1,$2,'submit_job')")
+        .bind(conversation)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let routine = Uuid::new_v4();
+    sqlx::query("INSERT INTO routines(id,owner_id,name,prompt,model,schedule,at_time,time_zone,ends_at) VALUES($1,$2,'Nightly','Check jobs','fixture-model','daily','09:00','UTC',NOW()+INTERVAL '1 day')")
+        .bind(routine)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO routine_grants(routine_id,connection_id,tool_name) VALUES($1,$2,'submit_job')",
+    )
+    .bind(routine)
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let kept = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT (SELECT COUNT(*) FROM connection_credentials WHERE connection_id=$1) + (SELECT COUNT(*) FROM tool_grants WHERE connection_id=$1) + (SELECT COUNT(*) FROM routine_grants WHERE connection_id=$1)")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+
+    // A new name and path on the same server keep everything.
+    let (status, edited) = call(
+        &f.app,
+        "PATCH",
+        &path,
+        json!({"name":"Jobs","url":format!("{}?v=2", f.mcp_url)}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["needsCredential"], false);
+    assert_eq!(kept(pool.clone()).await, 3);
+
+    // A new host is a new server: the saved token is not sent there unasked.
+    let moved = f.mcp_url.replace("127.0.0.1", "localhost");
+    let (status, refused) = call(&f.app, "PATCH", &path, json!({"url":moved}), &admin).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(kept(pool.clone()).await, 3);
+
+    // Entered again, the address changes and everyone's tokens and allows for the
+    // old server go: each person sees they need to connect again.
+    let (status, edited) = call(
+        &f.app,
+        "PATCH",
+        &path,
+        json!({"url":moved,"token":TOKEN}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["url"], moved);
+    assert_eq!(
+        (edited["needsCredential"].clone(), edited["active"].clone()),
+        (json!(true), json!(false))
+    );
+    assert_eq!(kept(pool.clone()).await, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn clusters_can_be_turned_off_for_the_installation(pool: PgPool) {
     let f = fixture_with(pool.clone(), false).await;
     let admin = login(&f.app, "test-admin").await;
@@ -1896,6 +2041,52 @@ async fn a_slurm_cluster_brings_job_output_back(pool: PgPool) {
     assert!(text.contains("Chat has no output for job 9"), "{text}");
     assert_eq!(f.objects.lock().unwrap().len(), 1);
 
+    // A later job given the same number, as after the cluster's state was reset, gets
+    // its own output rather than the earlier job's.
+    *f.script.lock().unwrap() = tool_script(&[(
+        "call_again",
+        "slurm__submit",
+        json!({"script":"echo again","name":"hello"}),
+    )]);
+    let (again, stream) = send(&f, &admin, "Submit hello again").await;
+    assert_eq!(pending(&pool).await, "call_again");
+    let (status, _) = call(
+        &f.app,
+        "POST",
+        &format!("/api/conversations/{again}/approvals"),
+        json!({"callId":"call_again","decision":"allow"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let text = tokio::time::timeout(Duration::from_secs(20), stream)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        text.contains("read what it printed with Job output"),
+        "{text}"
+    );
+    let text = read().await;
+    assert!(text.contains("Job 8 has not ended yet"), "{text}");
+    let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM slurm_job_outputs WHERE job_id = 8")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 2, "the earlier job's output is kept");
+    // Removing the outputs leaves their objects until the upload links have expired.
+    sqlx::query("DELETE FROM slurm_job_outputs")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let trashed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM object_trash WHERE object_key LIKE 'job-output/%' AND pending AND created_at > NOW() + INTERVAL '6 days'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(trashed, 2);
+
     // An output file name Chat can't follow runs the job as asked, and says its
     // output won't come back instead of promising it.
     *f.script.lock().unwrap() = tool_script(&[(
@@ -1923,7 +2114,7 @@ async fn a_slurm_cluster_brings_job_output_back(pool: PgPool) {
         "{text}"
     );
     let submitted = cluster_requests(&f, "POST", "/slurm/v0.0.45/job/submit");
-    let body: Value = serde_json::from_str(submitted[1]["body"].as_str().unwrap()).unwrap();
+    let body: Value = serde_json::from_str(submitted[2]["body"].as_str().unwrap()).unwrap();
     assert_eq!(body["script"], "#!/bin/bash\necho hi");
     assert_eq!(body["job"]["standard_output"], "out-%4j.txt");
 }

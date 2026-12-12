@@ -510,21 +510,17 @@ async fn upload(
         &digest,
     )
     .await?;
-    let saved = async {
+    let written = async {
         let mut tx = s.store.pool.begin().await?;
         require_owner(&mut tx, user.id, Require::Enabled).await?;
         insert_in(&mut tx, &limits, user.id, &file, &placed, &digest).await?;
         if file.searched() {
             crate::knowledge::attached::stage_in(&mut tx, user.id, &file.meta).await?;
         }
-        tx.commit().await?;
-        Ok::<_, ApiError>(())
+        Ok::<_, ApiError>((tx, ()))
     }
     .await;
-    if let Err(error) = saved {
-        files.discard(&placed).await;
-        return Err(error);
-    }
+    files.settle(&placed, written).await?;
     if file.searched() {
         if let Some(k) = &s.knowledge {
             k.queued().await;

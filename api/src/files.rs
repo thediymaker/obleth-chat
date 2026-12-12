@@ -108,6 +108,27 @@ impl Files {
         }
     }
 
+    /// Commits the transaction that wrote the row naming `placed`, or removes the object
+    /// when writing failed, which rolled the row back. A commit that fails may still
+    /// have taken effect, its answer lost on the way, and the row would then name the
+    /// object: it is left pending, for the sweep to delete only if no row claimed it.
+    pub async fn settle<T>(
+        &self,
+        placed: &Placed,
+        written: Result<(sqlx::Transaction<'_, sqlx::Postgres>, T), ApiError>,
+    ) -> Result<T, ApiError> {
+        match written {
+            Ok((tx, value)) => {
+                tx.commit().await?;
+                Ok(value)
+            }
+            Err(error) => {
+                self.discard(placed).await;
+                Err(error)
+            }
+        }
+    }
+
     /// A row's bytes, from its `data` column or from the bucket.
     pub async fn read(
         &self,
@@ -422,6 +443,73 @@ mod tests {
             .await
             .unwrap();
         assert!(left.is_empty(), "{left:?}");
+        db.close().await;
+    }
+
+    /// An object whose row failed to be written is removed at once. One whose commit
+    /// failed is left pending: the commit may have taken effect with its answer lost, so
+    /// only the sweep, which sees whether a row claimed it, may delete it.
+    #[tokio::test]
+    async fn an_object_is_removed_only_when_its_row_surely_rolled_back() {
+        let Some(db) = Database::new().await else {
+            return;
+        };
+        let (store, seen) = stub::bucket().await;
+        let files = Files::new(db.pool.clone(), Some(store.clone()));
+        let owner = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, username, display_name, role, password_hash) VALUES ($1, 'ana', 'Ana', 'user', 'x')")
+            .bind(owner).execute(&db.pool).await.unwrap();
+        let collection = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO knowledge_collections (id, owner_id, name) VALUES ($1, $2, 'Papers')",
+        )
+        .bind(collection)
+        .bind(owner)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let deleted = || -> Vec<String> {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| *m == Method::DELETE)
+                .map(|(_, k)| k.clone())
+                .collect()
+        };
+
+        let rolled_back = format!("knowledge/{owner}/rolled-back");
+        let placed = files
+            .place(rolled_back.clone(), b"hello".to_vec(), "text/plain")
+            .await
+            .unwrap();
+        let written: Result<(sqlx::Transaction<'_, sqlx::Postgres>, ()), _> =
+            Err(crate::error::ApiError::internal());
+        assert!(files.settle(&placed, written).await.is_err());
+        assert_eq!(deleted(), vec![rolled_back.clone()]);
+
+        // A commit that fails: a check deferred to the commit refuses the row.
+        sqlx::query("CREATE FUNCTION refuse_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused at commit'; END $$")
+            .execute(&db.pool).await.unwrap();
+        sqlx::query("CREATE CONSTRAINT TRIGGER refuse_at_commit AFTER INSERT ON knowledge_documents DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_at_commit()")
+            .execute(&db.pool).await.unwrap();
+        let uncertain = format!("knowledge/{owner}/uncertain");
+        let placed = files
+            .place(uncertain.clone(), b"hello".to_vec(), "text/plain")
+            .await
+            .unwrap();
+        let mut tx = db.pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO knowledge_documents (id, collection_id, owner_id, name, mime_type, size, object_key) VALUES ($1, $2, $3, 'u.txt', 'text/plain', 5, $4)")
+            .bind(Uuid::new_v4()).bind(collection).bind(owner).bind(&uncertain).execute(&mut *tx).await.unwrap();
+        assert!(files.settle(&placed, Ok((tx, ()))).await.is_err());
+        assert_eq!(deleted(), vec![rolled_back]);
+        let pending: Vec<String> = sqlx::query_scalar(
+            "SELECT object_key FROM object_trash WHERE pending AND object_key = $1",
+        )
+        .bind(&uncertain)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(pending, vec![uncertain]);
         db.close().await;
     }
 

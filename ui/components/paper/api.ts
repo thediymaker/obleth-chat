@@ -89,6 +89,8 @@ export interface PaperState {
   main: { sha: string; commits: number } | null;
   drafts: DraftInfo[];
   others: OtherDraft[];
+  /** Everyone else with unsaved text in the paper. */
+  othersPeople?: Person[];
   build: Build | null;
   mainPdf: MainPdf | null;
   canBuild: { ok: boolean; reason: string | null };
@@ -265,7 +267,10 @@ export const startPaper = (projectId: string, body: { title: string; kind?: "pap
   api.request<{ paper: Paper }>(papersPath(projectId), { method: "POST", body });
 export const renamePaper = (projectId: string, paperId: string, title: string) =>
   api.request<{ paper: Paper }>(paperPath(projectId, paperId), { method: "PATCH", body: { title } });
-export const removePaper = (projectId: string, paperId: string) => api.request(paperPath(projectId, paperId), { method: "DELETE" });
+/** `others` is how many other people the person was told have unsaved drafts in it; the server refuses (OTHERS_DRAFTS) when that changed. */
+export const removePaper = (projectId: string, paperId: string, others: number) => api.request(`${paperPath(projectId, paperId)}?others=${others}`, { method: "DELETE" });
+/** The error code of a removal refused because others' unsaved drafts changed since. */
+export const OTHERS_DRAFTS = "others_drafts";
 /** `revision` is the stored draft the text was typed over (its `updatedAt`), or null for
  *  none; the server refuses the write (DRAFT_CHANGED) when a newer one is stored. */
 export const putDraft = (projectId: string, paperId: string, body: { path: string; base: string; content: string; revision: string | null }) =>

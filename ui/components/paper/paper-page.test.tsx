@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { mockApi, renderPage } from "@/components/manage/test-utils";
 import { fakeStore } from "@/components/workspace/test-store";
 import { chatDraft } from "@/lib/chat/chat-draft";
-import type { RequestOptions } from "@/lib/api";
+import { ApiError, type RequestOptions } from "@/lib/api";
 import type { Comment, FileDetail, NumberItem, Numbers, Paper, PaperDetail } from "./api";
 import { ProjectPaper } from "./paper-page";
 
@@ -125,12 +125,14 @@ interface Setup {
   save?: unknown;
   numbers?: Numbers;
   features?: Record<string, boolean>;
+  remove?: (path: string) => unknown;
 }
-function setup({ papers = [paper], detail = state(), files = {}, comments = [], save, numbers = { available: false }, features = {} }: Setup = {}) {
+function setup({ papers = [paper], detail = state(), files = {}, comments = [], save, numbers = { available: false }, features = {}, remove }: Setup = {}) {
   const all: Record<string, FileDetail> = { "paper/main.tex": file("paper/main.tex", MAIN), "paper/refs.bib": file("paper/refs.bib", "@book{x,}\n"), ...files };
   return mockApi((path: string, options: RequestOptions) => {
     if (path === "/api/projects/p1/papers" && options.method === "POST") return { paper };
     if (path === "/api/projects/p1/papers") return { papers, limit: 10, templates: [], decks: [] };
+    if (remove && options.method === "DELETE" && path.startsWith("/api/projects/p1/papers/pa1?")) return remove(path);
     if (path === "/api/projects/p1/papers/pa1" || path === "/api/projects/p1/papers/pa1/state") return detail;
     if (path.startsWith("/api/projects/p1/papers/pa1/file?path=")) return all[decodeURIComponent(path.split("path=")[1]!)] ?? file("x", "");
     if (path === "/api/projects/p1/papers/pa1/comments") return { comments };
@@ -304,6 +306,31 @@ describe("the Paper tab", () => {
     expect(await within(again).findByText("Cat's text")).toBeInTheDocument();
     expect(within(again).getByRole("button", { name: "Save with these choices" })).toBeDisabled();
     expect(calls.filter((c) => c.path.endsWith("/save")).at(-1)?.body).toEqual({ choices: { "paper/main.tex": "mine" }, main: SHA, revisions: { "paper/main.tex": "r1" } });
+  });
+
+  it("names who loses unsaved changes when the paper is removed, and asks again when that changed", async () => {
+    const detail = state({ othersPeople: [{ id: "u2", name: "Ben" }] });
+    const removes: string[] = [];
+    setup({
+      detail,
+      remove: (path) => {
+        removes.push(path);
+        if (removes.length > 1) return {};
+        detail.othersPeople = [{ id: "u2", name: "Ben" }, { id: "u3", name: "Cat" }];
+        return new ApiError("Ben and Cat have unsaved changes in it, which removing it deletes. Remove it again to delete them too", 409, "others_drafts");
+      },
+    });
+    renderPage(<ProjectPaper projectId="p1" />);
+    await screen.findByLabelText("Text of paper/main.tex");
+    await userEvent.click(screen.getByRole("button", { name: "More for this paper" }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: /Remove from the list/ }));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog).toHaveTextContent("Ben has unsaved changes in it, not in the code, which go too.");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+    expect(await within(dialog).findByText(/Ben and Cat have unsaved changes/)).toBeInTheDocument();
+    expect(removes).toEqual(["/api/projects/p1/papers/pa1?others=1"]);
+    await userEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(removes).toEqual(["/api/projects/p1/papers/pa1?others=1", "/api/projects/p1/papers/pa1?others=2"]));
   });
 
   it("tells a person without a workspace why Build is not offered", async () => {

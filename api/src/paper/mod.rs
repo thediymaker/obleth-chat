@@ -731,6 +731,16 @@ pub async fn paper_state(s: &AppState, user: &Identity, paper: &Paper) -> Result
     .bind(user.id)
     .fetch_all(pool)
     .await?;
+    // Everyone else with unsaved text in the paper, which removing it would delete.
+    let people: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT u.id, COALESCE(NULLIF(u.display_name, ''), u.username) FROM users u
+         WHERE u.id IN (SELECT owner_id FROM paper_drafts WHERE paper_id = $1 AND owner_id <> $2)
+         ORDER BY 2",
+    )
+    .bind(paper.id)
+    .bind(user.id)
+    .fetch_all(pool)
+    .await?;
     let mut build = build::state_json(s, user, paper).await?;
     if paper.is_marp() {
         build["build"] = Value::Null;
@@ -741,6 +751,7 @@ pub async fn paper_state(s: &AppState, user: &Identity, paper: &Paper) -> Result
         "main": main.map(|(sha, commits)| json!({"sha": sha, "commits": commits})),
         "drafts": drafts.iter().map(|(path, base, at, bytes)| json!({"path": path, "base": base, "updatedAt": at, "bytes": bytes})).collect::<Vec<_>>(),
         "others": others.iter().map(|(path, id, name, at)| json!({"path": path, "person": {"id": id, "name": name}, "updatedAt": at})).collect::<Vec<_>>(),
+        "othersPeople": people.iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>(),
         "build": build["build"],
         "mainPdf": build["mainPdf"],
         "canBuild": build["canBuild"],
@@ -802,20 +813,69 @@ async fn rename(
     Ok(Json(json!({"paper": paper.json()})))
 }
 
+#[derive(Deserialize)]
+struct RemoveQuery {
+    /// How many other people the person was told have unsaved drafts in the paper.
+    others: Option<i64>,
+}
+
+/// The error code of a removal refused because others' unsaved drafts changed since
+/// the person was asked.
+pub const OTHERS_DRAFTS: &str = "others_drafts";
+
+/// "Ana", "Ana and Ben", "Ana, Ben and Cat".
+fn names_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// Takes the paper off the project's list. Its files stay in the code; its drafts,
-/// builds and comments go with it.
+/// builds and comments go with it. Others' drafts are not in the code, so the person
+/// is told whose go, and the removal holds only for the number they were told.
 async fn remove(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path((project, id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<RemoveQuery>,
 ) -> Result<StatusCode, ApiError> {
     let user = s.auth.require(&headers, true).await?;
     let pool = &s.store.pool;
     paper_of(pool, user.id, project, id).await?;
+    let mut tx = pool.begin().await?;
+    // A draft written meanwhile waits for this, so the count holds until the paper goes.
+    sqlx::query("SELECT id FROM project_papers WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT COALESCE(NULLIF(u.display_name, ''), u.username) FROM users u
+         WHERE u.id IN (SELECT owner_id FROM paper_drafts WHERE paper_id = $1 AND owner_id <> $2)
+         ORDER BY 1",
+    )
+    .bind(id)
+    .bind(user.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if q.others != Some(names.len() as i64) {
+        let message = if names.is_empty() {
+            "No one else has unsaved changes in it now. Remove it again to confirm".to_owned()
+        } else {
+            format!(
+                "{} {} unsaved changes in it, which removing it deletes. Remove it again to delete them too",
+                names_list(&names),
+                if names.len() == 1 { "has" } else { "have" }
+            )
+        };
+        return Err(ApiError::conflict(message).with_code(OTHERS_DRAFTS));
+    }
     sqlx::query("DELETE FROM project_papers WHERE id = $1")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

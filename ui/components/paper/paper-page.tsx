@@ -40,6 +40,7 @@ import {
   LIMITS,
   type NumberFix,
   type NumberItem,
+  OTHERS_DRAFTS,
   type Paper,
   paperKeys,
   pdfUrl,
@@ -218,6 +219,8 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
     setOpen(next);
   }, []);
   const figureInput = useRef<HTMLInputElement>(null);
+  /** Others with unsaved drafts as a refused removal named them, for the next try. */
+  const removeCount = useRef<number | null>(null);
 
   // The open file, read again when main moves. Each kept draft is written into the
   // cached copy, so coming back to a file shows the text last kept.
@@ -856,18 +859,28 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
                   <Plus /> Start another paper or slides
                 </DropdownMenuItem>
                 <DropdownMenuItem
-                  onSelect={() =>
+                  onSelect={() => {
+                    const people = st?.othersPeople || [];
                     ask({
                       title: paper.kind === "slides" ? "Remove these slides from the list?" : "Remove this paper from the list?",
-                      text: "Its files stay in the project's code. Its comments, drafts and builds go.",
+                      text: `Its files stay in the project's code. Its comments, drafts and builds go.${
+                        people.length ? ` ${namesList(people.map((p) => p.name))} ${people.length === 1 ? "has" : "have"} unsaved changes in it, not in the code, which go too.` : ""
+                      }`,
                       label: "Remove",
                       action: async () => {
-                        await removePaper(projectId, paper.id);
+                        // Asked again with the names now, when they changed since.
+                        try {
+                          await removePaper(projectId, paper.id, removeCount.current ?? people.length);
+                        } catch (e) {
+                          if (e instanceof ApiError && e.code === OTHERS_DRAFTS) removeCount.current = (await state.refetch()).data?.othersPeople?.length ?? 0;
+                          throw e;
+                        }
                         client.invalidateQueries({ queryKey: paperKeys.list(projectId) });
                         toast(`Removed “${paper.title}” from the list`);
                       },
-                    })
-                  }
+                    });
+                    removeCount.current = null;
+                  }}
                 >
                   <Trash2 /> Remove from the list
                 </DropdownMenuItem>
@@ -1055,6 +1068,11 @@ export function BuildLogs({ mine, main }: { mine: string | null; main: string | 
       )}
     </div>
   );
+}
+
+/** "Ana", "Ana and Ben", "Ana, Ben and Cat". */
+function namesList(names: string[]) {
+  return names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names.join("");
 }
 
 function problemSummary(problems: Problem[]) {

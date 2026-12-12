@@ -2023,7 +2023,7 @@ async fn the_paper_routes_list_rename_and_remove(pool: PgPool) {
         &app,
         &ana,
         "DELETE",
-        &format!("/api/projects/{p}/papers/{id}"),
+        &format!("/api/projects/{p}/papers/{id}?others=0"),
         json!(null),
     )
     .await;
@@ -2041,6 +2041,72 @@ async fn the_paper_routes_list_rename_and_remove(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Removing a paper deletes everyone's unsaved drafts in it, so it holds only for the
+/// number of other people the remover was shown, and is refused with the names when
+/// that changed.
+#[sqlx::test(migrations = "./migrations")]
+async fn removing_a_paper_names_whose_unsaved_drafts_go(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let ben = person(&pool, "Ben").await;
+    let cat = person(&pool, "Cat").await;
+    let p = project(&pool, &ana, &[&ben, &cat]).await;
+    let paper = start(&pool, &ana, p, "article").await;
+    let base = main_of(&pool, p).await;
+    let app = app(&pool).await;
+    let path = format!("/api/projects/{p}/papers/{}", paper.id);
+    draft(&pool, &paper, &ana, "paper/main.tex", &base, "mine\n").await;
+    draft(&pool, &paper, &ben, "paper/main.tex", &base, "ben's\n").await;
+    draft(&pool, &paper, &ben, "paper/refs.bib", &base, "ben's\n").await;
+    let (_, state) = call(&app, &ana, "GET", &format!("{path}/state"), json!(null)).await;
+    assert_eq!(state["othersPeople"].as_array().unwrap().len(), 1);
+    assert_eq!(state["othersPeople"][0]["name"], "Ben");
+    let drafts = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM paper_drafts")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+
+    // Without the number, or with one that is out of date, nothing goes.
+    for query in ["", "?others=0"] {
+        let (status, body) =
+            call(&app, &ana, "DELETE", &format!("{path}{query}"), json!(null)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{query}");
+        assert_eq!(body["error"]["code"], paper::OTHERS_DRAFTS);
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Ben has unsaved changes"));
+    }
+    // Cat starts typing after Ana was shown one name.
+    draft(&pool, &paper, &cat, "paper/main.tex", &base, "cat's\n").await;
+    let (status, body) = call(
+        &app,
+        &ana,
+        "DELETE",
+        &format!("{path}?others=1"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("Ben and Cat have unsaved changes"));
+    assert_eq!(drafts().await, 4);
+
+    let (status, _) = call(
+        &app,
+        &ana,
+        "DELETE",
+        &format!("{path}?others=2"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(drafts().await, 0);
 }
 
 /// The build script itself, run on this machine as a workspace pod would run it, with

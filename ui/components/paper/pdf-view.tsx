@@ -27,6 +27,10 @@ function pdfjs(): Promise<PdfJs> {
 }
 
 const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
+// The most pixels one page's canvas holds (about 32 MiB); a larger zoom is drawn softer.
+const MAX_PAGE_PIXELS = 8_000_000;
+// How far outside the pane a page is drawn ahead of the reader.
+const NEAR = "1000px 0px";
 
 /** Where the reader is: the page at the top of the pane and how far down it. */
 interface Place {
@@ -55,22 +59,26 @@ export function PdfView({ url, version, label, className }: { url: string | null
     return () => observer.disconnect();
   }, []);
 
-  // The document, again for each build.
+  // The document, again for each build. One no longer shown is not read or parsed further.
   useEffect(() => {
     if (!url) return;
     let gone = false;
     let opened: { destroy: () => Promise<void> } | null = null;
+    let handed = false;
+    const abort = new AbortController();
     place.current = where();
     (async () => {
       try {
-        const response = await fetch(url, { credentials: "same-origin" });
+        const response = await fetch(url, { credentials: "same-origin", signal: abort.signal });
         if (!response.ok) throw new Error(response.status === 404 ? "There is no PDF yet" : `The PDF could not be read (${response.status})`);
         const data = new Uint8Array(await response.arrayBuffer());
         const lib = await pdfjs();
+        if (gone) return;
         const task = lib.getDocument({ data, useWasm: false, useSystemFonts: false, enableXfa: false });
         opened = task;
         const loaded = await task.promise;
         if (gone) return;
+        handed = true;
         setError("");
         setDoc(loaded);
         setPages(loaded.numPages);
@@ -80,7 +88,9 @@ export function PdfView({ url, version, label, className }: { url: string | null
     })();
     return () => {
       gone = true;
-      void opened;
+      abort.abort();
+      // A document already shown is closed when the next one replaces it.
+      if (!handed) void opened?.destroy();
     };
   }, [url, version]);
 
@@ -99,36 +109,70 @@ export function PdfView({ url, version, label, className }: { url: string | null
     return null;
   }
 
-  // Each page on a canvas at the pane's width; then back to where the reader was.
+  // Each page holds its place at the pane's width, and only pages in or near view are
+  // drawn; one that moves well away gives its canvas back. Then back to where the reader was.
   useEffect(() => {
     if (!doc || !width || !pagesRef.current) return;
     let stop = false;
     const list = pagesRef.current;
     const keep = place.current ?? where();
+    const ratio = window.devicePixelRatio || 1;
+    const wanted = new Set<number>();
+    const drawing = new Map<number, { cancel: () => void }>();
+    const drawn = new Set<number>();
+    const canvases: HTMLCanvasElement[] = [];
+    let observer: IntersectionObserver | null = null;
+    const failed = (e: unknown) => {
+      if (stop || (e as Error)?.name === "RenderingCancelledException") return;
+      setError(e instanceof Error ? e.message : String(e));
+    };
+    async function draw(n: number) {
+      if (drawn.has(n) || drawing.has(n)) return;
+      const page = await doc!.getPage(n);
+      if (stop || !wanted.has(n) || drawing.has(n) || drawn.has(n)) return;
+      const base = page.getViewport({ scale: 1 });
+      const scale = ((width - 24) / base.width) * zoom;
+      // A sharp page at a large zoom would need tens of MiB; past the budget it is drawn softer.
+      const sharp = Math.min(ratio, Math.sqrt(MAX_PAGE_PIXELS / (base.width * scale * base.height * scale)));
+      const viewport = page.getViewport({ scale: scale * sharp });
+      const canvas = canvases[n - 1]!;
+      canvas.width = Math.floor(viewport.width);
+      canvas.height = Math.floor(viewport.height);
+      const task = page.render({ canvas, viewport });
+      drawing.set(n, task);
+      try {
+        await task.promise;
+        if (drawing.get(n) === task) drawn.add(n);
+      } finally {
+        if (drawing.get(n) === task) drawing.delete(n);
+      }
+    }
+    function release(n: number) {
+      drawing.get(n)?.cancel();
+      drawing.delete(n);
+      drawn.delete(n);
+      const canvas = canvases[n - 1];
+      if (canvas) canvas.width = canvas.height = 0;
+    }
     (async () => {
-      const ratio = window.devicePixelRatio || 1;
       const shells: HTMLDivElement[] = [];
-      const sizes: { w: number; h: number }[] = [];
       for (let n = 1; n <= doc.numPages; n++) {
         const page = await doc.getPage(n);
         if (stop) return;
         const base = page.getViewport({ scale: 1 });
         const scale = ((width - 24) / base.width) * zoom;
-        const viewport = page.getViewport({ scale: scale * ratio });
         const canvas = document.createElement("canvas");
-        canvas.width = Math.floor(viewport.width);
-        canvas.height = Math.floor(viewport.height);
-        canvas.style.width = `${Math.floor(viewport.width / ratio)}px`;
-        canvas.style.height = `${Math.floor(viewport.height / ratio)}px`;
+        canvas.width = canvas.height = 0;
+        canvas.style.width = `${Math.floor(base.width * scale)}px`;
+        canvas.style.height = `${Math.floor(base.height * scale)}px`;
         canvas.className = "block bg-white shadow-sm";
         canvas.setAttribute("aria-label", `Page ${n}`);
         const shell = document.createElement("div");
         shell.className = "mx-auto mb-3 w-fit";
+        shell.dataset.page = String(n);
         shell.appendChild(canvas);
         shells.push(shell);
-        sizes.push({ w: viewport.width / ratio, h: viewport.height / ratio });
-        await page.render({ canvas, viewport }).promise;
-        if (stop) return;
+        canvases.push(canvas);
       }
       list.replaceChildren(...shells);
       place.current = null;
@@ -137,9 +181,35 @@ export function PdfView({ url, version, label, className }: { url: string | null
         const target = shells[keep.page]!;
         el.scrollTop = target.offsetTop + keep.within * target.offsetHeight;
       }
-    })().catch((e) => !stop && setError(e instanceof Error ? e.message : String(e)));
+      if (typeof IntersectionObserver === "undefined") {
+        for (let n = 1; n <= shells.length && !stop; n++) {
+          wanted.add(n);
+          await draw(n);
+        }
+        return;
+      }
+      observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            const n = Number((entry.target as HTMLElement).dataset.page);
+            if (entry.isIntersecting) {
+              wanted.add(n);
+              draw(n).catch(failed);
+            } else {
+              wanted.delete(n);
+              release(n);
+            }
+          }
+        },
+        { root: el, rootMargin: NEAR },
+      );
+      shells.forEach((shell) => observer!.observe(shell));
+    })().catch(failed);
     return () => {
       stop = true;
+      observer?.disconnect();
+      drawing.forEach((task) => task.cancel());
+      drawing.clear();
     };
   }, [doc, width, zoom]);
 

@@ -510,12 +510,23 @@ pub(crate) async fn check(ctx: &Context, id: Uuid, run: Uuid) -> Result<Done, St
     )
     .await
     .map_err(failed)?;
+    let done = |outcome: Outcome, mut result: Value, model: Option<String>| {
+        // Files that could not be read were not checked; the result says so apart.
+        if !sources.unread.is_empty() {
+            result["unread"] = json!(sources.unread);
+        }
+        Done {
+            outcome,
+            result,
+            model,
+        }
+    };
     if sources.is_empty() {
-        return Ok(Done {
-            outcome: Outcome::NoSources,
-            result: json!({"findings": [], "searched": []}),
-            model: None,
-        });
+        return Ok(done(
+            Outcome::NoSources,
+            json!({"findings": [], "searched": []}),
+            None,
+        ));
     }
     let searched = sources.names(pool).await;
     // What code can establish, with no model.
@@ -528,22 +539,22 @@ pub(crate) async fn check(ctx: &Context, id: Uuid, run: Uuid) -> Result<Done, St
         quoted.push((quotation, found));
     }
     if let Some((outcome, findings)) = statement::settled(&words, &quoted, sources.runs.as_ref()) {
-        return Ok(Done {
+        return Ok(done(
             outcome,
-            result: json!({"findings": findings, "searched": searched}),
-            model: None,
-        });
+            json!({"findings": findings, "searched": searched}),
+            None,
+        ));
     }
     // The passages most like the statement, and a model's reading of them.
     let passages = sources
         .passages(ctx.knowledge.as_ref(), ctx.gateway.as_ref(), &owner, &words)
         .await?;
     if passages.is_empty() {
-        return Ok(Done {
-            outcome: Outcome::NotFound,
-            result: json!({"findings": [], "searched": searched, "passages": 0}),
-            model: None,
-        });
+        return Ok(done(
+            Outcome::NotFound,
+            json!({"findings": [], "searched": searched, "passages": 0}),
+            None,
+        ));
     }
     let gateway = ctx
         .gateway
@@ -576,11 +587,7 @@ pub(crate) async fn check(ctx: &Context, id: Uuid, run: Uuid) -> Result<Done, St
     let (outcome, mut result) = statement::read(answer, &passages)?;
     result["searched"] = json!(searched);
     result["passages"] = json!(passages.len());
-    Ok(Done {
-        outcome,
-        result,
-        model: Some(resolved.model),
-    })
+    Ok(done(outcome, result, Some(resolved.model)))
 }
 
 /// The model that reads passages: the one an administrator named, else the chat's own,

@@ -36,6 +36,9 @@ pub struct ChatSources {
     pub documents: Option<Vec<Uuid>>,
     /// Collections of documents attached in the chat that are too long to read whole.
     pub attached: Vec<Uuid>,
+    /// Files attached in the chat that could not be read, by name: not checked, which
+    /// is not the same as not containing the words.
+    pub unread: Vec<String>,
     pub runs: Option<Runs>,
 }
 
@@ -143,6 +146,7 @@ pub async fn gather(
                 Ok(bytes) => vec![(None, None, String::from_utf8_lossy(&bytes).into_owned())],
                 Err(_) => {
                     tracing::warn!(file = %id, "a source check could not read an attached file");
+                    sources.unread.push(name);
                     continue;
                 }
             },

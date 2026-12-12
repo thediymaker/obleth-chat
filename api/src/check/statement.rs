@@ -54,6 +54,9 @@ impl Kind {
 pub struct Source {
     pub kind: Kind,
     pub text: quotes::Source,
+    /// The text normalised for matching, made the first time a quotation is looked
+    /// up and kept for the rest of the check.
+    index: std::sync::OnceLock<quotes::Index>,
 }
 
 impl Source {
@@ -70,7 +73,13 @@ impl Source {
                 name: name.to_owned(),
                 passages,
             },
+            index: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The source's index, made once.
+    fn index(&self) -> &quotes::Index {
+        self.index.get_or_init(|| quotes::Index::new(&self.text))
     }
 }
 
@@ -182,7 +191,7 @@ pub fn quotations(statement: &str) -> Vec<String> {
 /// the passage shown is shortened.
 pub fn find(source: &Source, quotation: &str) -> Option<Value> {
     let quotation = quotation.trim();
-    let (page, section) = quotes::Index::new(&source.text).find(quotation)?;
+    let (page, section) = source.index().find(quotation)?;
     let passage = passage(&source.text.passages, quotation);
     Some(json!({
         "quote": quotation,
@@ -609,6 +618,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(found["passage"]["before"], format!("…{} ", "b".repeat(10)));
+    }
+
+    #[test]
+    fn a_source_is_indexed_once_however_many_quotations_are_looked_up() {
+        let s = source(
+            "Notes.pdf",
+            &[(1, "The knee is at 320 concurrent sequences.")],
+        );
+        assert!(find(&s, "the knee is at 320 concurrent").is_some());
+        let first: *const quotes::Index = s.index();
+        assert!(find(&s, "nothing like this is in the notes").is_none());
+        assert!(find(&s, "320 concurrent sequences").is_some());
+        assert!(std::ptr::eq(first, s.index()));
     }
 
     fn runs() -> Runs {

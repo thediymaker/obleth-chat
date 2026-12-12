@@ -961,6 +961,46 @@ async fn readers_of_a_shared_chat_see_only_checks_and_files_of_the_version_shown
 }
 
 #[tokio::test]
+async fn a_file_that_could_not_be_read_is_named_apart_from_words_not_found() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let ana = person(pool, "ana").await;
+    let (chat, question, reply) = chat_of(pool, ana).await;
+    attach(
+        pool,
+        ana,
+        question,
+        "notes.txt",
+        "Notes on something else entirely.",
+    )
+    .await;
+    // A file whose stored bytes cannot be fetched.
+    let gone = attach(pool, ana, reply, "gone.txt", "x").await;
+    sqlx::query(
+        "UPDATE attachments SET data = NULL, object_key = 'attachments/missing' WHERE id = $1",
+    )
+    .bind(gone)
+    .execute(pool)
+    .await
+    .unwrap();
+    let (ctx, _) = context(pool).await;
+    let check = checked(
+        &ctx,
+        &identity(ana, "ana"),
+        chat,
+        reply,
+        "The notes say \"the knee sits at 320 sequences\".",
+    )
+    .await;
+    assert_eq!(check["outcome"], "quote_missing");
+    assert_eq!(check["result"]["searched"], json!(["notes.txt"]));
+    assert_eq!(check["result"]["unread"], json!(["gone.txt"]));
+    db.close().await;
+}
+
+#[tokio::test]
 async fn a_chat_with_more_checks_than_are_listed_shows_the_newest_in_time_order() {
     let Some(db) = Database::new().await else {
         return;

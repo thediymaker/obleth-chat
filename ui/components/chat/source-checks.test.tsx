@@ -233,3 +233,16 @@ test("a reader of a shared chat sees results but cannot check, repeat or remove"
   expect(screen.queryByRole("button", { name: "Check this" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Ask about this" })).toBeNull();
 });
+
+test("a file that could not be read is named apart from words that were not found", async () => {
+  const missing: Check = {
+    ...found,
+    outcome: "quote_missing",
+    result: { findings: [{ kind: "quote", found: false, quote: "the knee is at 320" }], searched: ["notes.txt"], unread: ["gone.txt"] },
+  };
+  view([missing]);
+  const list = await screen.findByRole("region", { name: "Source checks" });
+  fireEvent.click(within(list).getAllByRole("button")[0]!);
+  expect(screen.getByText("Could not be read, so not checked: gone.txt")).toBeTruthy();
+  expect(screen.getByText(/Checked against notes.txt/)).toBeTruthy();
+});

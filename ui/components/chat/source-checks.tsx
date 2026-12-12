@@ -135,6 +135,7 @@ export function CheckResult({ check, chatId, mine, bare = false }: { check: Chec
   const tone = toneOf(check);
   const findings = check.result?.findings || [];
   const searched = check.result?.searched || [];
+  const unread = check.result?.unread || [];
   const reading = (check.outcome === "found" || check.outcome === "contradicted") && check.result?.reading;
   const nothing = check.status === "done" && (check.outcome === "no_sources" || check.outcome === "not_found" || check.outcome === "quote_missing");
   const act = async (work: () => Promise<void>) => {
@@ -182,6 +183,11 @@ export function CheckResult({ check, chatId, mine, bare = false }: { check: Chec
       {searched.length > 0 && check.outcome !== "no_sources" && (
         <p className="truncate text-xs text-faint" title={searched.join(", ")}>
           Checked against {searched.join(", ")}
+        </p>
+      )}
+      {unread.length > 0 && (
+        <p className="text-xs text-text-2 [overflow-wrap:anywhere]" data-unread>
+          Could not be read, so not checked: {unread.join(", ")}
         </p>
       )}
       {mine && check.status !== "running" && (

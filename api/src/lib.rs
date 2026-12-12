@@ -2647,10 +2647,15 @@ async fn run_generation(
                         }
                         _ => false,
                     };
+                    // Nobody watches a routine's run: there a change that may destroy or
+                    // replace waits for a person, whatever Auto or a chat grant allow.
+                    let unattended = routine.is_some() && replaces;
                     if set.needs_approval(index)
-                        && !auto
-                        && !routine_granted
-                        && !connections::granted(&s.store.pool, id, set.grant(index)).await
+                        && (unattended
+                            || (!auto
+                                && !routine_granted
+                                && !connections::granted(&s.store.pool, id, set.grant(index))
+                                    .await))
                     {
                         // What the card shows comes from the code that will carry the
                         // call out; a call it would refuse is refused without asking.

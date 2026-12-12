@@ -1216,3 +1216,80 @@ async fn a_run_with_workspace_off_never_starts_one_for_its_workers(pool: PgPool)
         .get("repo")
         .is_none());
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn in_a_run_a_change_that_may_destroy_waits_whatever_the_chat_allows(pool: PgPool) {
+    let f = fixture(pool).await;
+    let admin = login(&f.app).await;
+    turn_on(&f, &admin).await;
+    let (status, created) = call(
+        &f.app,
+        "POST",
+        "/api/connections",
+        json!({"name":"Fixture","url":f.mcp_url,"token":TOKEN}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let connection: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+    let id = make(
+        &f,
+        &admin,
+        routine("Nightly", "Resubmit what failed", false),
+    )
+    .await;
+    *f.script.lock().unwrap() = calls(&[
+        ("call_a", "fixture__submit_job", json!({"script":"a.sh"})),
+        ("call_b", "fixture__submit_job", json!({"script":"b.sh"})),
+    ]);
+    let run = run_now(&f, &admin, &id).await;
+    let (call_id, _) = pending(&f.pool).await;
+    assert_eq!(call_id, "call_a");
+    let chat: Uuid = sqlx::query_scalar("SELECT conversation_id FROM routine_runs WHERE id = $1")
+        .bind(run)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    // The person turns Auto on in the run's chat and allows the tool for the chat.
+    sqlx::query("UPDATE conversations SET auto_approve = TRUE WHERE id = $1")
+        .bind(chat)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, _) = call(
+        &f.app,
+        "POST",
+        &format!("/api/conversations/{chat}/approvals"),
+        json!({"callId":"call_a","decision":"allow","remember":true}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // The next change that may destroy still waits for a person.
+    let (call_id, _) = pending(&f.pool).await;
+    assert_eq!(call_id, "call_b");
+    assert_eq!(tool_calls(&f.mcp_seen), ["submit_job"]);
+    call(
+        &f.app,
+        "POST",
+        &format!("/api/conversations/{chat}/approvals"),
+        json!({"callId":"call_b","decision":"deny"}),
+        &admin,
+    )
+    .await;
+    ended(&f.pool, run).await;
+    assert_eq!(tool_calls(&f.mcp_seen), ["submit_job"]);
+    // A connection whose owner turned confirmation off runs without asking, in a
+    // routine's run as anywhere.
+    sqlx::query("UPDATE connections SET confirm_actions = FALSE WHERE id = $1")
+        .bind(connection)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let run = run_now(&f, &admin, &id).await;
+    assert_eq!(ended(&f.pool, run).await.0, "reported");
+    assert_eq!(
+        tool_calls(&f.mcp_seen),
+        ["submit_job", "submit_job", "submit_job"]
+    );
+}

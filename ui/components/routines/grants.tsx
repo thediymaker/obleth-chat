@@ -40,7 +40,7 @@ export function GrantList({ routineId, grants, onChanged }: { routineId: string;
   );
 }
 
-export const GRANTS_TEXT = "Tools its runs use without stopping for your say. A change that deletes or replaces something always asks.";
+export const GRANTS_TEXT = "Tools its runs use without stopping for your say. A change that deletes or replaces something waits for you, even with Auto mode or a tool allowed for the run's chat, unless its connection is set not to ask before tools that may change things. Paper edits do not ask: each is saved as a version you can go back to.";
 
 export function GrantsSection({ detail }: { detail: RoutineDetail }) {
   return (

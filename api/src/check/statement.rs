@@ -239,9 +239,11 @@ fn passage(passages: &[(Option<i32>, Option<String>, String)], quotation: &str) 
         0
     } else {
         // Starts at a word.
+        // Past the whole space, which may be more than one byte.
         before[before_from..]
-            .find(char::is_whitespace)
-            .map_or(before_from, |s| before_from + s + 1)
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(before_from, |(s, c)| before_from + s + c.len_utf8())
     };
     let after = &text[raw_end..];
     let after_to = after
@@ -592,6 +594,21 @@ mod tests {
             shown.ends_with('…') && shown.chars().count() == MAX_MATCH + 1,
             "{shown}"
         );
+    }
+
+    #[test]
+    fn a_space_of_more_than_one_byte_before_the_words_is_cut_whole() {
+        let text = format!(
+            "{}\u{00A0}{} the knee is at 320 concurrent sequences.",
+            "a".repeat(300),
+            "b".repeat(10)
+        );
+        let found = find(
+            &source("Nbsp.pdf", &[(1, &text)]),
+            "the knee is at 320 concurrent sequences",
+        )
+        .unwrap();
+        assert_eq!(found["passage"]["before"], format!("…{} ", "b".repeat(10)));
     }
 
     fn runs() -> Runs {

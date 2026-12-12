@@ -7,7 +7,7 @@ vi.mock("@/lib/session", () => ({ useSession: () => ({ phase: "ready", isAdmin: 
 vi.mock("@/lib/branding-context", () => ({ useBranding: () => ({ assistantName: "Sparky" }) }));
 const calls = vi.hoisted(() => ({ start: vi.fn(), app: vi.fn() }));
 vi.mock("@/components/projects/api", () => ({ conversationProjectId: async () => "p1", moveChatToNewProject: vi.fn(), moveChatToResearchProject: vi.fn() }));
-vi.mock("@/components/paper/api", () => ({ paperKeys: { list: (id: string) => ["papers", id] }, startPaper: calls.start }));
+vi.mock("@/components/paper/api", async (original) => ({ ...(await original<typeof import("@/components/paper/api")>()), startPaper: calls.start }));
 vi.mock("@/components/devices/devices-page", () => ({
   AddDeviceDialog: ({ picked, onAdded }: { picked: unknown; onAdded: (item: { name: string }) => void }) =>
     picked ? (

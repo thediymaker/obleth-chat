@@ -1810,7 +1810,9 @@ async fn the_paper_routes_list_rename_and_remove(pool: PgPool) {
 /// The build script itself, run on this machine as a workspace pod would run it, with
 /// a real Tectonic: set OBLETH_CHAT_TEST_TECTONIC to the folder that holds the binary.
 /// The pod's paths become a temporary folder's, and OBLETH_CHAT_TEST_TECTONIC_CACHE
-/// may name a package cache to keep between runs.
+/// may name a package cache to keep between runs. Where this machine's kernel has
+/// Landlock the build runs confined as in a pod, also reading the folder TeX is in;
+/// where it has none, it runs unconfined (see `landlock`).
 struct LocalPod {
     root: tempfile::TempDir,
     bin: String,
@@ -1831,7 +1833,16 @@ impl Shell for LocalPod {
         // OBLETH_CHAT_TEST_TECTONIC_CACHE keeps the packages between runs.
         let cache = std::env::var("OBLETH_CHAT_TEST_TECTONIC_CACHE")
             .unwrap_or_else(|_| format!("{root}/.cache/tectonic"));
+        let confine = format!("'{}'", build::CONFINE);
         let script = script
+            .replace(
+                &confine,
+                &if landlock() {
+                    format!("{confine} ro:{}/../..", self.bin)
+                } else {
+                    format!("'{PASS}'")
+                },
+            )
             .replace("PATH=/usr/local/bin:", &format!("PATH={}:", self.bin))
             .replace(build::CACHE, &cache)
             .replace("/workspace/", &format!("{root}/"));
@@ -1865,6 +1876,17 @@ impl Shell for LocalPod {
             code: out.status.code(),
         })
     }
+}
+
+/// Runs the command after `--` as it is, in place of the confinement.
+const PASS: &str = "import os, sys; a = sys.argv[sys.argv.index(\"--\") + 1:]; os.execvp(a[0], a)";
+
+/// Whether this machine's kernel has Landlock, so a build here runs confined.
+fn landlock() -> bool {
+    std::process::Command::new("python3")
+        .args(["-I", "-S", "-c", build::CONFINE, "/", "--", "true"])
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -2004,7 +2026,7 @@ async fn the_build_script_builds_each_skeleton_with_latexmk(pool: PgPool) {
         assert!(outcome.pdf.as_ref().unwrap().starts_with(b"%PDF-"));
         // A new paper starts without a warning.
         assert_eq!(problems(&outcome), [], "{template}");
-        // Built again, it is the same paper from the files latexmk kept.
+        // Built again, from a fresh folder, it is the same paper.
         let again = build::execute(&pool, &paper, ana.who.id, PaperBuild::Latexmk, &pod).await;
         assert!(
             again.ok && again.pages == Some(1),
@@ -2136,7 +2158,8 @@ async fn a_latexmk_build_writes_only_in_its_folders_and_runs_nothing(pool: PgPoo
     let root = pod.root.path().display().to_string();
     // A file of the person's elsewhere in the workspace.
     std::fs::write(format!("{root}/notes.tex"), "\\typeout{NOTES-WERE-READ}\n").unwrap();
-    // The build runs in .obleth-papers/<paper>/src, three folders below the workspace.
+    // The build runs in .obleth-papers/<paper>/build.*/src, four folders below the
+    // workspace.
     let marks = |name: &str| std::path::Path::new(&format!("{root}/{name}")).exists();
     for (engine, first) in [
         ("pdflatex", ""),
@@ -2150,7 +2173,7 @@ async fn a_latexmk_build_writes_only_in_its_folders_and_runs_nothing(pool: PgPoo
         // Writing by an absolute path, or above the sources, stops the build.
         for (name, target) in [
             ("abs", format!("{root}/written-{engine}.tex")),
-            ("up", format!("../../../written-up-{engine}.tex")),
+            ("up", format!("../../../../written-up-{engine}.tex")),
             ("home", "../home/written.tex".to_owned()),
         ] {
             let outcome = build_drafts(
@@ -2215,19 +2238,29 @@ async fn a_latexmk_build_writes_only_in_its_folders_and_runs_nothing(pool: PgPoo
         for mark in ["ran-write18", "ran-lua", "ran-popen", "ran-pipe"] {
             assert!(!marks(mark), "{engine}: {mark}");
         }
-        // TeX Live 2026 made openin_any a no-op: a paper reads what the pod's user can.
-        let outcome = build_drafts(
-            &pool,
-            &ana,
-            &paper,
-            &pod,
-            &[("main.tex", &doc("\\input{../../../notes.tex}"))],
-        )
-        .await;
-        assert!(
-            outcome.ok && outcome.log_tail.contains("NOTES-WERE-READ"),
-            "{engine}"
-        );
+        // TeX Live 2026 made openin_any a no-op; Landlock keeps the person's other
+        // files from a paper, by a path above its folder or from the root.
+        if landlock() {
+            for path in [
+                "../../../../notes.tex".to_owned(),
+                format!("{root}/notes.tex"),
+            ] {
+                let outcome = build_drafts(
+                    &pool,
+                    &ana,
+                    &paper,
+                    &pod,
+                    &[("main.tex", &doc(&format!("\\input{{{path}}}")))],
+                )
+                .await;
+                assert!(
+                    !outcome.ok && !outcome.log_tail.contains("NOTES-WERE-READ"),
+                    "{engine} {path}"
+                );
+            }
+        } else {
+            eprintln!("No Landlock on this machine: reading is not confined here");
+        }
     }
 
     // latexmk reads no rc file, so one in the paper's folder runs nothing.

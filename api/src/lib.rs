@@ -487,12 +487,15 @@ async fn detail(
     let u = s.auth.require(&headers, false).await?;
     let body = serde_json::to_vec(&json!({"conversation":s.store.get(u.id,id).await?}))
         .map_err(|_| ApiError::internal())?;
-    // Opened: a routine's run in this chat is no longer new, and its chat is kept.
-    let _ = routines::mark_opened(&s.store.pool, u.id, id).await;
     let tag = format!("\"{:x}\"", Sha256::digest(&body));
     let response = if shares::unchanged(&headers, &tag) {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
+        // Opened: a routine's run in this chat is no longer new, and its chat is
+        // kept. A run changes its chat, so a copy that is still current was sent
+        // after the run began, and that read marked it; a poll of an unchanged
+        // chat writes nothing.
+        let _ = routines::mark_opened(&s.store.pool, u.id, id).await;
         ([(header::CONTENT_TYPE, "application/json")], body).into_response()
     };
     shares::tagged(response, &tag)
@@ -1681,6 +1684,9 @@ async fn run_generation(
             let asked = Instant::now();
             let (mut wrote_first, mut wrote_last): (Option<Instant>, Option<Instant>) =
                 (None, None);
+            // The turn's usage before this request: a step that reports its usage on
+            // more than one chunk replaces its own count rather than adding it again.
+            let before_step = usage.clone();
             let response = loop {
                 match tokio::time::timeout(
                     s.stall,
@@ -1808,7 +1814,7 @@ async fn run_generation(
                     }
                     if let Some(u) = gateway::usage_of(&v) {
                         // Agent steps are separate requests; the turn reports their sum.
-                        let mut clean = match usage.take() {
+                        let mut clean = match before_step.clone() {
                             Some(previous) if steps > 1 => previous,
                             _ => json!({}),
                         };

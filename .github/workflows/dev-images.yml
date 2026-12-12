@@ -1,13 +1,12 @@
 name: dev-images
 
-# Every push to dev publishes amd64 images of Chat and the web interface tagged
-# dev-<short sha> (and :dev), for the development deployment. Releases still come
-# only from version tags (release.yml). The workspace and browser images are built
-# by sidecar-images.yml, only when their sources change.
+# Every push to dev that passes ci.yml publishes amd64 images of Chat and the web
+# interface tagged dev-<short sha> (and :dev), for the development deployment:
+# ci.yml calls this once its tests are green. Releases still come only from
+# version tags (release.yml). The workspace and browser images are built by
+# sidecar-images.yml, only when their sources change.
 on:
-  push:
-    branches: [dev]
-    paths: ["api/**", "migrations/**", "ui/**", "branding/**", "Cargo.toml", "Cargo.lock", "deploy/Dockerfile.api", "deploy/Dockerfile.ui", ".github/workflows/dev-images.yml"]
+  workflow_call:
   workflow_dispatch:
 
 permissions:

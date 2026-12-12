@@ -1673,9 +1673,11 @@ async fn update_user(
     let next_enabled = input.enabled.unwrap_or(enabled);
     let next_role = requested_role.unwrap_or(role);
     if enabled && role == Role::Admin && (!next_enabled || next_role != Role::Admin) {
-        // A password counts only while passwords are on.
-        let another_ready_admin: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u WHERE u.id<>$1 AND u.enabled AND u.role='admin' AND (($2 AND u.password_hash IS NOT NULL) OR EXISTS(SELECT 1 FROM oidc_identities o WHERE o.user_id=u.id)))")
-            .bind(id).bind(auth.config.password_sign_in).fetch_one(&mut *tx).await?;
+        // A password counts only while passwords are on, and a provider identity
+        // only at the provider Chat signs in with now.
+        let issuer = auth.config.oidc.as_ref().map(|o| o.issuer.as_str());
+        let another_ready_admin: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u WHERE u.id<>$1 AND u.enabled AND u.role='admin' AND (($2 AND u.password_hash IS NOT NULL) OR EXISTS(SELECT 1 FROM oidc_identities o WHERE o.user_id=u.id AND o.issuer=$3)))")
+            .bind(id).bind(auth.config.password_sign_in).bind(issuer).fetch_one(&mut *tx).await?;
         if !another_ready_admin {
             return Err(ApiError::bad(
                 "At least one enabled administrator is required",

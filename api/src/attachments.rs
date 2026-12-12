@@ -948,56 +948,107 @@ pub async fn load_for_archive(
     messages: &[Uuid],
     max_bytes: usize,
 ) -> Result<ForArchive, ApiError> {
-    if messages.len() > crate::store::MAX_HISTORY {
+    let mut chats = load_for_archives(tx, owner, &[messages.to_vec()], max_bytes).await?;
+    Ok(chats.remove(0))
+}
+
+/// [`load_for_archive`] for several chats. `chats` holds each exported chat's messages. They share one budget, spent in
+/// order: what one chat's files take is no longer there for the next. All of
+/// them are read in the same few statements, however many chats there are.
+pub async fn load_for_archives(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    chats: &[Vec<Uuid>],
+    max_bytes: usize,
+) -> Result<Vec<ForArchive>, ApiError> {
+    if chats.iter().any(|m| m.len() > crate::store::MAX_HISTORY) {
         return Err(ApiError::bad("Too many messages"));
     }
-    let rows: Vec<(Uuid, String, i64)> = sqlx::query_as(
-        "SELECT a.id,a.kind,((a.size::BIGINT+2)/3)*4+OCTET_LENGTH(a.name)+OCTET_LENGTH(a.mime_type)+128 FROM message_attachments ma JOIN attachments a ON a.id=ma.attachment_id JOIN messages m ON m.id=ma.message_id JOIN conversations c ON c.id=m.conversation_id WHERE a.owner_id=$1 AND c.owner_id=$1 AND ma.message_id=ANY($2) ORDER BY m.created_at,m.id,ma.position",
-    ).bind(owner).bind(messages).fetch_all(&mut **tx).await?;
-    let budget = max_bytes.min(20 * 1024 * 1024) as i64;
-    let needed: i64 = rows
-        .iter()
-        .filter(|(_, kind, _)| kind != "file")
-        .map(|(_, _, bytes)| bytes)
-        .sum();
-    if needed > budget {
-        return Err(ApiError::bad("These attachments exceed the archive size limit. Export a smaller conversation branch."));
-    }
-    // Files in the order they were sent, each with every message it is in, while
-    // they fit.
-    let mut room = budget - needed;
-    let mut cost: Vec<(Uuid, i64)> = vec![];
-    for (id, _, bytes) in rows.iter().filter(|(_, kind, _)| kind == "file") {
-        match cost.iter_mut().find(|(seen, _)| seen == id) {
-            Some((_, total)) => *total += bytes,
-            None => cost.push((*id, *bytes)),
-        }
-    }
+    let messages = chats.concat();
+    let rows: Vec<(Uuid, Uuid, String, i64, i64)> = sqlx::query_as(
+        "SELECT ma.message_id,a.id,a.kind,((a.size::BIGINT+2)/3)*4+OCTET_LENGTH(a.name)+OCTET_LENGTH(a.mime_type)+128,((a.size::BIGINT+2)/3)*4 FROM message_attachments ma JOIN attachments a ON a.id=ma.attachment_id JOIN messages m ON m.id=ma.message_id JOIN conversations c ON c.id=m.conversation_id WHERE a.owner_id=$1 AND c.owner_id=$1 AND ma.message_id=ANY($2) ORDER BY m.created_at,m.id,ma.position",
+    ).bind(owner).bind(&messages).fetch_all(&mut **tx).await?;
+    let mut remaining = max_bytes;
     let mut skipped = vec![];
-    for (id, bytes) in cost {
-        if bytes <= room {
-            room -= bytes;
-        } else {
-            skipped.push(id);
+    for chat in chats {
+        let rows: Vec<_> = rows.iter().filter(|r| chat.contains(&r.0)).collect();
+        let budget = remaining.min(20 * 1024 * 1024) as i64;
+        let needed: i64 = rows
+            .iter()
+            .filter(|(_, _, kind, _, _)| kind != "file")
+            .map(|(_, _, _, bytes, _)| bytes)
+            .sum();
+        if needed > budget {
+            return Err(ApiError::bad("These attachments exceed the archive size limit. Export a smaller conversation branch."));
         }
-    }
-    let loaded = load_message_data(tx, owner, messages, true, &skipped).await?;
-    let mut left_out: HashMap<Uuid, Vec<AttachmentMeta>> = HashMap::new();
-    if !skipped.is_empty() {
-        for (message, metas) in metadata_for_messages(tx, owner, messages).await? {
-            let metas: Vec<_> = metas
-                .into_iter()
-                .filter(|m| skipped.contains(&m.id))
-                .collect();
-            if !metas.is_empty() {
-                left_out.insert(message, metas);
+        // Files in the order they were sent, each with every message it is in, while
+        // they fit.
+        let mut room = budget - needed;
+        let mut cost: Vec<(Uuid, i64)> = vec![];
+        for (_, id, _, bytes, _) in rows.iter().filter(|(_, _, kind, _, _)| kind == "file") {
+            match cost.iter_mut().find(|(seen, _)| seen == id) {
+                Some((_, total)) => *total += bytes,
+                None => cost.push((*id, *bytes)),
             }
         }
+        let mut left: Vec<Uuid> = vec![];
+        for (id, bytes) in cost {
+            if bytes <= room {
+                room -= bytes;
+            } else {
+                left.push(id);
+            }
+        }
+        // What the files that go in take, encoded, is spent from the budget.
+        let spent: i64 = rows
+            .iter()
+            .filter(|(_, id, _, _, _)| !left.contains(id))
+            .map(|(_, _, _, _, encoded)| encoded)
+            .sum();
+        remaining = remaining.saturating_sub(spent as usize);
+        skipped.push(left);
     }
-    Ok(ForArchive {
-        files: loaded,
-        left_out,
-    })
+    // Bytes are not read for a file that no chat takes.
+    let taken = |id: &Uuid| {
+        chats.iter().zip(&skipped).any(|(chat, left)| {
+            !left.contains(id) && rows.iter().any(|r| r.1 == *id && chat.contains(&r.0))
+        })
+    };
+    let mut never: Vec<Uuid> = skipped.iter().flatten().copied().collect();
+    never.retain(|id| !taken(id));
+    let mut loaded = load_message_data(tx, owner, &messages, true, &never).await?;
+    let mut metadata = if skipped.iter().any(|left| !left.is_empty()) {
+        metadata_rows(tx, owner, &messages).await?
+    } else {
+        HashMap::new()
+    };
+    let mut result = vec![];
+    for (chat, left) in chats.iter().zip(&skipped) {
+        let mut files = HashMap::new();
+        let mut left_out: HashMap<Uuid, Vec<AttachmentMeta>> = HashMap::new();
+        for message in chat {
+            if let Some(unread) = loaded.remove(message) {
+                files.insert(
+                    *message,
+                    unread
+                        .into_iter()
+                        .filter(|u| !left.contains(&u.meta().id))
+                        .collect(),
+                );
+            }
+            let metas: Vec<_> = metadata
+                .remove(message)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| left.contains(&m.id))
+                .collect();
+            if !metas.is_empty() {
+                left_out.insert(*message, metas);
+            }
+        }
+        result.push(ForArchive { files, left_out });
+    }
+    Ok(result)
 }
 
 /// `originals`: read documents' and files' own bytes too, which only an archive
@@ -1058,6 +1109,15 @@ pub async fn metadata_for_messages(
     if messages.len() > crate::store::MAX_HISTORY {
         return Err(ApiError::bad("Too many messages"));
     }
+    metadata_rows(tx, owner, messages).await
+}
+
+/// [`metadata_for_messages`] without its bound, for callers that bound each chat.
+async fn metadata_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    messages: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<AttachmentMeta>>, ApiError> {
     let rows: Vec<MessageMetaRow> = sqlx::query_as(
         "SELECT ma.message_id,a.id,a.name,a.mime_type,a.size,a.kind,a.parts,a.searched FROM message_attachments ma JOIN attachments a ON a.id=ma.attachment_id JOIN messages m ON m.id=ma.message_id JOIN conversations c ON c.id=m.conversation_id WHERE a.owner_id=$1 AND c.owner_id=$1 AND ma.message_id=ANY($2) ORDER BY ma.message_id,ma.position",
     ).bind(owner).bind(messages).fetch_all(&mut **tx).await?;

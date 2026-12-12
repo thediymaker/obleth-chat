@@ -792,7 +792,17 @@ pub(crate) fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<Str
             let end = starts[i + wanted.len() - 1] + lines[i + wanted.len() - 1].len();
             (starts[i], end)
         })
-        .collect();
+        // Matches that overlap an earlier one are not matches of their own, as with
+        // an exact replace: they are taken left to right.
+        .fold(
+            Vec::new(),
+            |mut taken: Vec<(usize, usize)>, (start, end)| {
+                if taken.last().is_none_or(|&(_, last)| start > last) {
+                    taken.push((start, end));
+                }
+                taken
+            },
+        );
     unique(spans.len()).map_err(|error| if error.is_empty() { not_found() } else { error })?;
     let new = new.trim_matches('\n');
     let chosen = if all { spans.len() } else { 1 };
@@ -1748,6 +1758,25 @@ mod tests {
             .output()
             .unwrap();
         assert!(!out.status.success() && folder.is_dir());
+    }
+
+    #[test]
+    fn replace_all_line_by_line_takes_matches_that_do_not_overlap() {
+        // Indented, so only the line-by-line match finds it; the second "a a" overlaps
+        // the first and is not replaced on its own.
+        assert_eq!(
+            replace("a\na\na\n", "  a\n  a", "b", true).unwrap(),
+            "b\na\n"
+        );
+        assert_eq!(
+            replace("a\na\na\na\n", "  a\n  a", "b", true).unwrap(),
+            "b\nb\n"
+        );
+        // One match among overlapping ones is unique, as an exact replace counts it.
+        assert_eq!(
+            replace("x\na\na\na\n", "  a\n  a", "b", false).unwrap(),
+            "x\nb\na\n"
+        );
     }
 
     #[test]

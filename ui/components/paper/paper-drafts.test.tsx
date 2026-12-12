@@ -7,7 +7,7 @@ import { fakeStore } from "@/components/workspace/test-store";
 import { chatDraft } from "@/lib/chat/chat-draft";
 import { ApiError, type RequestOptions } from "@/lib/api";
 import type { FileDetail, Paper, PaperDetail } from "./api";
-import { ProjectPaper } from "./paper-page";
+import { ProjectPaper, unkept } from "./paper-page";
 
 vi.mock("@/lib/session", () => import("@/components/manage/test-utils"));
 vi.mock("@/components/chat/chat-provider", () => import("@/components/workspace/test-store"));
@@ -73,6 +73,7 @@ const editor = (path: string) => screen.findByLabelText(`Text of ${path}`) as Pr
 beforeEach(() => {
   fakeStore();
   chatDraft.reset();
+  unkept.clear();
 });
 
 describe("the person's unsaved text", () => {
@@ -109,5 +110,63 @@ describe("the person's unsaved text", () => {
     release();
     await waitFor(() => expect(drafts["paper/main.tex"]?.content).toBe(MAIN + "one\ntwo\n"));
     expect(puts(calls).map((c) => (c.body as any).revision)).toEqual([null, "2026-12-12T10:00:00.000001Z"]);
+  }, 20000);
+});
+
+describe("a write the server does not take", () => {
+  it("keeps the text on screen, with a way to try again, and lets nothing switch, save or build over it", async () => {
+    let down = true;
+    const { calls, drafts } = server({ fail: () => down });
+    renderPage(<ProjectPaper projectId="p1" />);
+    fireEvent.change(await editor("paper/main.tex"), { target: { value: MAIN + "UNKEPT\n" } });
+    await waitFor(() => expect(puts(calls)).toHaveLength(1), { timeout: 3000 });
+    expect(await screen.findByRole("alert")).toHaveTextContent(/changes to main.tex are not kept yet/);
+    fireEvent.click(within(nav()).getByText("refs.bib"));
+    await waitFor(() => expect(puts(calls)).toHaveLength(2));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(screen.queryByLabelText("Text of paper/refs.bib")).toBeNull();
+    expect(await editor("paper/main.tex")).toHaveValue(MAIN + "UNKEPT\n");
+    fireEvent.click(screen.getByRole("button", { name: /Build/ }));
+    await waitFor(() => expect(puts(calls)).toHaveLength(3));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(calls.some((c) => c.path.endsWith("/build") || c.path.endsWith("/save"))).toBe(false);
+
+    down = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(drafts["paper/main.tex"]?.content).toBe(MAIN + "UNKEPT\n"));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    fireEvent.click(within(nav()).getByText("refs.bib"));
+    expect(await editor("paper/refs.bib")).toHaveValue(BIB);
+    fireEvent.click(within(nav()).getByText("main.tex"));
+    expect(await editor("paper/main.tex")).toHaveValue(MAIN + "UNKEPT\n");
+  }, 20000);
+
+  it("holds text left unkept when the paper closes, and keeps it when the paper opens again", async () => {
+    let down = true;
+    const { calls, drafts } = server({ fail: () => down });
+    const first = renderPage(<ProjectPaper projectId="p1" />);
+    fireEvent.change(await editor("paper/main.tex"), { target: { value: MAIN + "HELD\n" } });
+    await waitFor(() => expect(puts(calls)).toHaveLength(1), { timeout: 3000 });
+    first.unmount();
+    renderPage(<ProjectPaper projectId="p1" />);
+    expect(await editor("paper/main.tex")).toHaveValue(MAIN + "HELD\n");
+    expect(drafts["paper/main.tex"]).toBeUndefined();
+    down = false;
+    fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(drafts["paper/main.tex"]?.content).toBe(MAIN + "HELD\n"));
+  }, 20000);
+
+  it("after a newer draft from another tab, keeps this text only when the person says so", async () => {
+    const { calls, drafts } = server();
+    renderPage(<ProjectPaper projectId="p1" />);
+    const ed = await editor("paper/main.tex");
+    drafts["paper/main.tex"] = { content: MAIN + "OTHER TAB\n", rev: "2026-12-12T09:00:00.000000Z" };
+    fireEvent.change(ed, { target: { value: MAIN + "THIS TAB\n" } });
+    await waitFor(() => expect(puts(calls)).toHaveLength(1), { timeout: 3000 });
+    expect(await screen.findByRole("alert")).toHaveTextContent(/changed in another tab or window/);
+    expect(drafts["paper/main.tex"]?.content).toBe(MAIN + "OTHER TAB\n");
+    fireEvent.click(screen.getByRole("button", { name: "Keep this text" }));
+    await waitFor(() => expect(drafts["paper/main.tex"]?.content).toBe(MAIN + "THIS TAB\n"));
+    expect(puts(calls).at(-1)?.body).toMatchObject({ revision: "2026-12-12T09:00:00.000000Z" });
   }, 20000);
 });

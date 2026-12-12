@@ -975,7 +975,10 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
           afterSave(await savePaper(projectId, paper.id, message ? { message } : {}));
         }}
         conflicts={conflicts?.list ?? null}
-        onChoose={async (choices) => afterSave(await savePaper(projectId, paper.id, { choices }))}
+        at={conflicts?.main}
+        onChoose={async (choices) =>
+          afterSave(await savePaper(projectId, paper.id, { choices, main: conflicts!.main, revisions: Object.fromEntries(conflicts!.list.map((c) => [c.path, c.revision])) }))
+        }
         onEdit={async (c) => {
           await putDraft(projectId, paper.id, { path: c.path, base: conflicts!.main, content: c.merged!, revision: c.revision });
           setConflicts(null);

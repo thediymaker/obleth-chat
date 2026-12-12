@@ -213,17 +213,45 @@ async fn save(
         .iter()
         .map(|(p, c)| (p.to_string(), c.to_string()))
         .collect();
+    // Choices made on main and the drafts as they are now.
+    let (main, revisions) = if choices.is_empty() {
+        (None, BTreeMap::new())
+    } else {
+        (
+            Some(main_of(pool, paper.project_id).await),
+            revisions(pool, paper, who).await,
+        )
+    };
     paper::save_drafts(
         pool,
         &who.who,
         paper,
         SaveInput {
             choices,
+            main,
+            revisions,
             ..Default::default()
         },
     )
     .await
     .unwrap()
+}
+
+async fn revisions(
+    pool: &PgPool,
+    paper: &paper::Paper,
+    who: &Person,
+) -> BTreeMap<String, chrono::DateTime<chrono::Utc>> {
+    sqlx::query_as(
+        "SELECT path, updated_at FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2",
+    )
+    .bind(paper.id)
+    .bind(who.who.id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .collect()
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -946,6 +974,94 @@ async fn a_clash_is_not_saved_until_the_person_chooses(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(left, 0);
+}
+
+/// "Keep mine" and "Take theirs" hold only for what the person was shown: when main
+/// moved again, or their draft changed, since the clash was shown, it is shown again.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_choice_on_a_clash_holds_only_for_what_was_shown(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let ben = person(&pool, "Ben").await;
+    let cat = person(&pool, "Cat").await;
+    let p = project(&pool, &ana, &[&ben, &cat]).await;
+    let paper = start(&pool, &ana, p, "article").await;
+    let base = main_of(&pool, p).await;
+    let original = git(&pool, p, &["show", "main:paper/main.tex"]).await;
+    let title =
+        |t: &str| original.replace("\\title{Title of the paper}", &format!("\\title{{{t}}}"));
+    draft(&pool, &paper, &ana, "paper/main.tex", &base, &title("Ana")).await;
+    draft(&pool, &paper, &ben, "paper/main.tex", &base, &title("Ben")).await;
+    save(&pool, &ana, &paper, &[]).await;
+    let shown = save(&pool, &ben, &paper, &[]).await;
+    assert_eq!(shown["state"], "conflict");
+    let shown_main = shown["main"].as_str().unwrap().to_owned();
+    let shown_rev: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(shown["conflicts"][0]["revision"].clone()).unwrap();
+    let choose = |choice: &str, main: &str, rev| SaveInput {
+        choices: BTreeMap::from([("paper/main.tex".to_string(), choice.to_string())]),
+        main: Some(main.to_string()),
+        revisions: BTreeMap::from([("paper/main.tex".to_string(), rev)]),
+        ..Default::default()
+    };
+
+    // Cat saves the same file while Ben's dialog is open.
+    let now = main_of(&pool, p).await;
+    draft(&pool, &paper, &cat, "paper/main.tex", &now, &title("Cat")).await;
+    save(&pool, &cat, &paper, &[]).await;
+    let after_cat = main_of(&pool, p).await;
+    for choice in ["mine", "theirs"] {
+        let out = paper::save_drafts(
+            &pool,
+            &ben.who,
+            &paper,
+            choose(choice, &shown_main, shown_rev),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["state"], "conflict", "{choice}: {out}");
+        assert_eq!(out["main"], after_cat.as_str());
+        assert!(out["conflicts"][0]["theirs"]
+            .as_str()
+            .unwrap()
+            .contains("{Cat}"));
+        assert_eq!(main_of(&pool, p).await, after_cat, "Cat's save stands");
+        assert_eq!(
+            revisions(&pool, &paper, &ben).await.len(),
+            1,
+            "Ben's draft stays"
+        );
+    }
+
+    // Ben types again: a choice on the main now, but on his older text, is asked again.
+    draft(
+        &pool,
+        &paper,
+        &ben,
+        "paper/main.tex",
+        &base,
+        &title("Ben, later"),
+    )
+    .await;
+    let out = paper::save_drafts(
+        &pool,
+        &ben.who,
+        &paper,
+        choose("mine", &after_cat, shown_rev),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["state"], "conflict", "{out}");
+    assert_eq!(main_of(&pool, p).await, after_cat);
+
+    // On what is shown now, the choice is made.
+    let rev = revisions(&pool, &paper, &ben).await["paper/main.tex"];
+    let out = paper::save_drafts(&pool, &ben.who, &paper, choose("mine", &after_cat, rev))
+        .await
+        .unwrap();
+    assert_eq!(out["state"], "saved", "{out}");
+    assert!(git(&pool, p, &["show", "main:paper/main.tex"])
+        .await
+        .contains("{Ben, later}"));
 }
 
 /// A stand-in for the person's pod: it records each build and answers as the

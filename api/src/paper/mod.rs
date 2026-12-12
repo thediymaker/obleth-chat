@@ -1103,6 +1103,11 @@ pub struct SaveInput {
     /// "theirs" drops it for what was saved.
     #[serde(default)]
     pub choices: BTreeMap<String, String>,
+    /// With choices: main as the clash showed it, and each chosen file's draft
+    /// revision then. A choice made on what has moved since is asked again.
+    pub main: Option<String>,
+    #[serde(default)]
+    pub revisions: BTreeMap<String, DateTime<Utc>>,
 }
 
 /// One draft as Save reads it.
@@ -1205,7 +1210,12 @@ pub async fn save_drafts(
         let mut settled = Vec::new();
         let (mut added, mut changed) = (Vec::new(), Vec::new());
         for draft in &drafts {
-            let choice = input.choices.get(&draft.path).map(String::as_str);
+            let chosen = input.choices.get(&draft.path).map(String::as_str);
+            // A choice holds only for the main and the text the person was shown.
+            let shown = input.main.as_deref() == Some(main.as_str())
+                && input.revisions.get(&draft.path) == Some(&draft.updated_at);
+            let choice = chosen.filter(|_| shown);
+            let ask_again = chosen.is_some() && !shown;
             if choice == Some("theirs") {
                 settled.push(draft);
                 continue;
@@ -1263,6 +1273,18 @@ pub async fn save_drafts(
                     }
                 }
             };
+            if ask_again {
+                let their_text = theirs.clone().and_then(as_text);
+                conflicts.push(json!({
+                    "path": draft.path, "mine": draft.content,
+                    "merged": if their_text.as_deref() == Some(text.as_str()) { Value::Null } else { json!(text) },
+                    "removed": theirs.is_none() && server.read_file(&draft.base, &draft.path).await?.is_some(),
+                    "theirs": their_text,
+                    "by": changed_by(&server, &draft.base, &draft.path).await?,
+                    "revision": draft.updated_at,
+                }));
+                continue;
+            }
             settled.push(draft);
             if theirs.as_deref() != Some(text.as_bytes()) {
                 if theirs.is_some() {

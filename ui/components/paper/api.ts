@@ -274,7 +274,12 @@ export const discardDraft = (projectId: string, paperId: string, path: string, r
   api.request(`${paperPath(projectId, paperId)}/draft?path=${enc(path)}${revision ? `&revision=${enc(revision)}` : ""}`, { method: "DELETE" });
 /** The error code of a draft write refused because the stored draft changed since. */
 export const DRAFT_CHANGED = "draft_changed";
-export const savePaper = (projectId: string, paperId: string, body: { message?: string; paths?: string[]; choices?: Record<string, "mine" | "theirs"> }) =>
+/** Choices on a clash carry the main and the draft revisions it showed; when either moved since, the clash comes back. */
+export const savePaper = (
+  projectId: string,
+  paperId: string,
+  body: { message?: string; paths?: string[]; choices?: Record<string, "mine" | "theirs">; main?: string; revisions?: Record<string, string> },
+) =>
   api.request<SaveResult>(`${paperPath(projectId, paperId)}/save`, { method: "POST", body });
 export const buildPaper = (projectId: string, paperId: string) => api.request<PaperState>(`${paperPath(projectId, paperId)}/build`, { method: "POST" });
 export const uploadFigure = (projectId: string, paperId: string, path: string, file: Blob) =>

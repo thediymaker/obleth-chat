@@ -134,6 +134,7 @@ export function SaveDialog({
   placeholder,
   onSave,
   conflicts,
+  at,
   onChoose,
   onEdit,
 }: {
@@ -143,6 +144,8 @@ export function SaveDialog({
   placeholder: string;
   onSave: (message: string) => Promise<unknown>;
   conflicts: Conflict[] | null;
+  /** Main as the clash was found; the choices start again when it or a draft moves. */
+  at?: string;
   onChoose: (choices: Record<string, Choice>) => Promise<unknown>;
   onEdit: (conflict: Conflict) => Promise<unknown>;
 }) {
@@ -159,7 +162,7 @@ export function SaveDialog({
       }
       wide={!!conflicts}
     >
-      {conflicts ? <ConflictView key={list.map((c) => c.path).join("|")} conflicts={list} onChoose={onChoose} onEdit={onEdit} close={() => onOpenChange(false)} /> : <SaveForm paths={paths} placeholder={placeholder} onSave={onSave} />}
+      {conflicts ? <ConflictView key={`${at ?? ""}|${list.map((c) => `${c.path}@${c.revision}`).join("|")}`} conflicts={list} onChoose={onChoose} onEdit={onEdit} close={() => onOpenChange(false)} /> : <SaveForm paths={paths} placeholder={placeholder} onSave={onSave} />}
     </FormDialog>
   );
 }

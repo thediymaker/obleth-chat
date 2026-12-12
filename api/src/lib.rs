@@ -3132,10 +3132,9 @@ async fn run_generation(
                 }
                 // A token is revoked to stop what it can do, so that holds in
                 // Auto mode too.
-                Started::Token(token) if due => Some((
-                    s.auth.token_live(*token).await,
-                    TurnEnd::from("The API token that started this was revoked"),
-                )),
+                Started::Token(token) if due => {
+                    Some((s.auth.token_live(*token).await, TurnEnd::Revoked))
+                }
                 _ => None,
             };
             match live {

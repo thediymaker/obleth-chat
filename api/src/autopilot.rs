@@ -45,9 +45,13 @@ impl Nudge {
     }
 }
 
-/// How a reply ends that Auto mode leaves alone until the person writes again.
+/// How a reply ends that Auto mode leaves alone until the person writes again: the
+/// person's Stop, and a revoked token, which is meant to stop what it began.
 fn final_ends() -> Vec<String> {
-    vec![TurnEnd::Stopped.message().into_owned()]
+    [TurnEnd::Stopped, TurnEnd::Revoked]
+        .iter()
+        .map(|end| end.message().into_owned())
+        .collect()
 }
 
 /// Decides whether a chat's last reply needs a nudge. A reply the person stopped
@@ -243,6 +247,12 @@ mod tests {
             nudge_for(stopped.status(), Some(&stopped.message()), "", true),
             None,
             "the person pressed Stop"
+        );
+        let revoked = TurnEnd::Revoked;
+        assert_eq!(
+            nudge_for(revoked.status(), Some(&revoked.message()), "", true),
+            None,
+            "the token that started it was revoked"
         );
         assert_eq!(
             nudge_for(

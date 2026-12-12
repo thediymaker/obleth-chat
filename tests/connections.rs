@@ -1018,6 +1018,11 @@ async fn auto_mode_nudges_a_turn_that_stopped_until_the_person_stops_it(pool: Pg
     obleth_chat::autopilot::tick(&f.state).await.unwrap();
     assert_eq!(messages().await.len(), 4);
 
+    // So does one whose API token was revoked.
+    stop("The API token that started this was revoked").await;
+    obleth_chat::autopilot::tick(&f.state).await.unwrap();
+    assert_eq!(messages().await.len(), 4);
+
     // Nor is a chat nudged once Auto mode is off.
     stop("Service shutting down").await;
     call(&f.app, "PATCH", &path, json!({"auto":false}), &admin).await;

@@ -82,11 +82,13 @@ impl Outputs {
             self.user,
             Uuid::new_v4().simple()
         );
-        // Recorded as pending first, so an object no row claims is cleaned up.
+        // Recorded as pending first, so an object no row claims is cleaned up, once
+        // its upload link has expired and the job can no longer send it.
         sqlx::query(
-            "INSERT INTO object_trash (object_key, pending) VALUES ($1, TRUE) ON CONFLICT DO NOTHING",
+            "INSERT INTO object_trash (object_key, pending, created_at) VALUES ($1, TRUE, NOW() + make_interval(secs => $2)) ON CONFLICT DO NOTHING",
         )
         .bind(&key)
+        .bind(UPLOAD_SECONDS as f64)
         .execute(&self.pool)
         .await
         .map_err(|_| "Chat could not prepare the job's output; try again".to_string())?;
@@ -121,7 +123,8 @@ impl Outputs {
     ) -> Result<(bool, String), String> {
         let id = slurm::job_id(args)?;
         let key: Option<String> = sqlx::query_scalar(
-            "SELECT object_key FROM slurm_job_outputs WHERE connection_id = $1 AND user_id = $2 AND job_id = $3",
+            // A job number can come round again: the newest submission is this job.
+            "SELECT object_key FROM slurm_job_outputs WHERE connection_id = $1 AND user_id = $2 AND job_id = $3 ORDER BY created_at DESC LIMIT 1",
         )
         .bind(connection)
         .bind(self.user)

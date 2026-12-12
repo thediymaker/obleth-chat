@@ -1950,6 +1950,52 @@ async fn a_slurm_cluster_brings_job_output_back(pool: PgPool) {
     assert!(text.contains("Chat has no output for job 9"), "{text}");
     assert_eq!(f.objects.lock().unwrap().len(), 1);
 
+    // A later job given the same number, as after the cluster's state was reset, gets
+    // its own output rather than the earlier job's.
+    *f.script.lock().unwrap() = tool_script(&[(
+        "call_again",
+        "slurm__submit",
+        json!({"script":"echo again","name":"hello"}),
+    )]);
+    let (again, stream) = send(&f, &admin, "Submit hello again").await;
+    assert_eq!(pending(&pool).await, "call_again");
+    let (status, _) = call(
+        &f.app,
+        "POST",
+        &format!("/api/conversations/{again}/approvals"),
+        json!({"callId":"call_again","decision":"allow"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let text = tokio::time::timeout(Duration::from_secs(20), stream)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        text.contains("read what it printed with Job output"),
+        "{text}"
+    );
+    let text = read().await;
+    assert!(text.contains("Job 8 has not ended yet"), "{text}");
+    let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM slurm_job_outputs WHERE job_id = 8")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 2, "the earlier job's output is kept");
+    // Removing the outputs leaves their objects until the upload links have expired.
+    sqlx::query("DELETE FROM slurm_job_outputs")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let trashed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM object_trash WHERE object_key LIKE 'job-output/%' AND pending AND created_at > NOW() + INTERVAL '6 days'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(trashed, 2);
+
     // An output file name Chat can't follow runs the job as asked, and says its
     // output won't come back instead of promising it.
     *f.script.lock().unwrap() = tool_script(&[(
@@ -1977,7 +2023,7 @@ async fn a_slurm_cluster_brings_job_output_back(pool: PgPool) {
         "{text}"
     );
     let submitted = cluster_requests(&f, "POST", "/slurm/v0.0.45/job/submit");
-    let body: Value = serde_json::from_str(submitted[1]["body"].as_str().unwrap()).unwrap();
+    let body: Value = serde_json::from_str(submitted[2]["body"].as_str().unwrap()).unwrap();
     assert_eq!(body["script"], "#!/bin/bash\necho hi");
     assert_eq!(body["job"]["standard_output"], "out-%4j.txt");
 }

@@ -1703,6 +1703,122 @@ async fn saved_items_are_kept_found_and_private(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn library_edits_keep_the_address_and_a_search_filters_before_it_pages(pool: PgPool) {
+    let f = fixture(pool).await;
+    let admin = login(&f.app, "test-admin").await;
+    let (status, made) = call(
+        &f.app,
+        "POST",
+        "/api/saved",
+        json!({"kind":"link","title":"Guide","url":"https://example.com/old"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let path = format!("/api/saved/{}", made["item"]["id"].as_str().unwrap());
+    // An edited address is saved; a bad one is refused.
+    let (status, edited) = call(
+        &f.app,
+        "PATCH",
+        &path,
+        json!({"kind":"link","title":"Guide","url":"https://example.com/new"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["item"]["url"], "https://example.com/new");
+    let (status, _) = call(
+        &f.app,
+        "PATCH",
+        &path,
+        json!({"url":"javascript:alert(1)"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Made a note, it keeps no address.
+    let (_, note) = call(
+        &f.app,
+        "PATCH",
+        &path,
+        json!({"kind":"note","title":"Guide"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(note["item"]["url"], Value::Null);
+
+    // Many notes and one code item on throughput: the code item is found when the
+    // search asks for code, however many notes rank above it.
+    for n in 0..8 {
+        let (status, _) = call(&f.app, "POST", "/api/saved", json!({"kind":"note","title":format!("Throughput note {n}"),"body":"throughput throughput throughput"}), &admin).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    let (status, _) = call(
+        &f.app,
+        "POST",
+        "/api/saved",
+        json!({"kind":"code","title":"tps","body":"def throughput(): pass","language":"python"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, code) = call(
+        &f.app,
+        "GET",
+        "/api/saved?q=throughput&kind=code&limit=1",
+        Value::Null,
+        &admin,
+    )
+    .await;
+    assert_eq!(code["items"].as_array().map(Vec::len), Some(1), "{code}");
+    assert_eq!(code["items"][0]["kind"], "code");
+    assert_eq!(code["more"], false);
+    // The list takes a page size, as Show more asks for.
+    let (_, listed) = call(&f.app, "GET", "/api/saved?limit=2", Value::Null, &admin).await;
+    assert_eq!(
+        listed["items"].as_array().map(Vec::len),
+        Some(2),
+        "{listed}"
+    );
+    assert_eq!(listed["more"], true);
+    // A search pages like the list.
+    let (_, first) = call(
+        &f.app,
+        "GET",
+        "/api/saved?q=throughput&kind=note&limit=3",
+        Value::Null,
+        &admin,
+    )
+    .await;
+    assert_eq!(
+        (
+            first["items"].as_array().unwrap().len(),
+            first["more"].clone()
+        ),
+        (3, json!(true)),
+        "{first}"
+    );
+    let (_, next) = call(
+        &f.app,
+        "GET",
+        "/api/saved?q=throughput&kind=note&limit=3&offset=3",
+        Value::Null,
+        &admin,
+    )
+    .await;
+    let titles = |page: &Value| -> Vec<String> {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["title"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(next["items"].as_array().unwrap().len(), 3);
+    assert!(titles(&next).iter().all(|t| !titles(&first).contains(t)));
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn projects_give_their_chats_instructions_collections_and_saved_items(pool: PgPool) {
     let f = fixture(pool).await;
     let admin = login(&f.app, "test-admin").await;

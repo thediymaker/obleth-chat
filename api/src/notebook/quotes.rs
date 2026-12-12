@@ -184,6 +184,17 @@ pub struct Checked {
     pub unverified: Vec<Value>,
 }
 
+/// The most of a quotation shown in a citation.
+const MAX_SHOWN: usize = 600;
+
+/// A quotation as shown: at most MAX_SHOWN characters, with "…" where it was cut.
+fn shown(quotation: &str) -> String {
+    match quotation.char_indices().nth(MAX_SHOWN) {
+        Some((at, _)) => format!("{}…", &quotation[..at]),
+        None => quotation.to_owned(),
+    }
+}
+
 /// Checks every quotation in `text` against the sources' text.
 pub fn check(text: &str, sources: &[Source]) -> Checked {
     let indexes: Vec<Index> = sources.iter().map(Index::new).collect();
@@ -195,10 +206,11 @@ pub fn check(text: &str, sources: &[Source]) -> Checked {
         // A space before a citation that follows the sentence directly is kept as written.
         body.push_str(&text[last..mark.whole.start]);
         last = mark.whole.end;
-        let quotation: String = mark.quotation.chars().take(600).collect();
+        // The whole quotation must be found; only what is shown of it is shortened.
         let found = mark
             .source
-            .and_then(|i| Some((i, indexes.get(i)?.find(&quotation)?)));
+            .and_then(|i| Some((i, indexes.get(i)?.find(mark.quotation)?)));
+        let quotation = shown(mark.quotation);
         match found {
             Some((i, (page, section))) => {
                 let source = &sources[i];
@@ -324,6 +336,27 @@ mod tests {
         assert_eq!(
             (twice.body.as_str(), twice.citations.len()),
             ("A [1] B [1]", 1)
+        );
+    }
+
+    #[test]
+    fn a_long_quotation_counts_only_when_all_of_it_is_in_the_source() {
+        let lead = "The measured throughput stayed within two percent of the baseline. ".repeat(14);
+        let s = source(&[(10, &format!("{lead}Sales rose in June."))]);
+        let wrong = check(
+            &format!("A [[S1 \"{lead}Sales fell in June.\"]]"),
+            &[source(&[(10, &format!("{lead}Sales rose in June."))])],
+        );
+        assert!(wrong.citations.is_empty());
+        assert_eq!(wrong.unverified.len(), 1);
+        assert!(wrong.body.starts_with("A [unverified]"));
+        let right = check(&format!("A [[S1 \"{lead}Sales rose in June.\"]]"), &[s]);
+        assert_eq!(right.body, "A [1]");
+        // What is shown of a long quotation is shortened, and says so.
+        let quote = right.citations[0]["quote"].as_str().unwrap();
+        assert!(
+            quote.ends_with('…') && quote.chars().count() == MAX_SHOWN + 1,
+            "{quote}"
         );
     }
 

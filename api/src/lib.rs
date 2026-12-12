@@ -1166,13 +1166,15 @@ async fn run_generation(
     );
     let knowledge_search = async {
         let k = s.knowledge.as_ref()?;
-        // A notebook chat searches only the documents its owner ticked.
-        let notebook = notebook::restriction(&s.store.pool, user.id, id)
-            .await
-            .unwrap_or_else(|error| {
+        // A notebook chat searches only the documents its owner ticked. When that
+        // cannot be read, nothing is searched: the chat's wider sources are not a stand-in.
+        let notebook = match notebook::restriction(&s.store.pool, user.id, id).await {
+            Ok(notebook) => notebook,
+            Err(error) => {
                 tracing::warn!("could not read a notebook chat's sources: {error}");
-                None
-            });
+                return Some(knowledge::chat::Turn::unread());
+            }
+        };
         let attached = match notebook {
             Some(_) => vec![],
             None => attached_documents(&s, k, &user, id, &turn).await,
@@ -1314,6 +1316,14 @@ async fn run_generation(
         };
         json!({"role":m.role,"content":content})
     }));
+    // What the person wrote, as the action judge reads it: an attached file's text is
+    // not their instruction, however it is worded.
+    let mut said: Vec<Value> = turn
+        .messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| json!({"role":"user","content":m.content}))
+        .collect();
     let workspace = workspace.zip(s.sandboxes.clone());
     // The chat's files go into a running workspace now, so the model sees them listed;
     // one that sleeps gets them when its first tool wakes it.
@@ -1672,6 +1682,7 @@ async fn run_generation(
                 // Notes the person sent while the model worked, read at the step boundary.
                 for (note, text) in steer::take(&s.store.pool, generation_id).await {
                     payload["messages"].as_array_mut().unwrap().push(json!({"role":"user","content":format!("[A note from the person while you work: {text}]")}));
+                    said.push(json!({"role":"user","content":text}));
                     let entry = json!({"id":format!("note-{note}"),"kind":"note","summary":text,"status":"completed","startedAt":chrono::Utc::now()});
                     record(&mut activity, &entry, true);
                     emit(&mut tx, "tool", entry);
@@ -2695,7 +2706,7 @@ async fn run_generation(
                                         &settings,
                                         &set.label(index),
                                         &review,
-                                        &connections::gate::person_messages(&payload["messages"]),
+                                        &connections::gate::person_messages(&json!(said)),
                                     )
                                     .await,
                                 ),

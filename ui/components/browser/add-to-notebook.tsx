@@ -11,7 +11,7 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { messageOf } from "@/components/manage/kit";
 import { addTabPage, notebookHref, notebookKey } from "@/components/notebook/api";
-import { useConversationProject } from "@/components/projects/api";
+import { sharing, useConversationProject, type Project } from "@/components/projects/api";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { useFeature, useProjects } from "@/lib/queries";
@@ -40,13 +40,27 @@ export function AddToNotebook({ conversationId, url }: { conversationId: string;
   }
 
   const label = busy ? "Adding…" : "Add this page to a notebook";
-  if (project.data)
+  // The page is kept as the tab shows it, signed in or not, and everyone who can open
+  // the project's notebook can read it: who that is shows before anything is added.
+  const audience = (p: Pick<Project, "scope" | "groupName">) => `${sharing(p)}: ${p.scope === "group" ? "everyone there can read the page" : "only you can read the page"}`;
+  const here = project.data;
+  if (here)
     return (
-      <Button size="xs" variant="ghost" disabled={busy} onClick={() => add(undefined, project.data!.name)}>
-        <BookPlus /> {label}
-      </Button>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button size="xs" variant="ghost" disabled={busy}>
+            <BookPlus /> {label}
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" aria-label="Notebooks" className="max-w-xs">
+          <DropdownMenuLabel className="font-normal text-muted-foreground">
+            The page goes in as this tab shows it now, including anything you are signed in to see. {audience(here)}.
+          </DropdownMenuLabel>
+          <DropdownMenuItem onSelect={() => void add(undefined, here.name)}>Add to the notebook of {here.name}</DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
     );
-  const list = projects.data?.projects ?? [];
+  const list = (projects.data?.projects ?? []) as Project[];
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -54,11 +68,12 @@ export function AddToNotebook({ conversationId, url }: { conversationId: string;
           <BookPlus /> {label}
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" aria-label="Notebooks">
-        <DropdownMenuLabel>This chat is in no project. Add the page to:</DropdownMenuLabel>
+      <DropdownMenuContent align="end" aria-label="Notebooks" className="max-w-xs">
+        <DropdownMenuLabel>This chat is in no project. Add the page, as this tab shows it now, to:</DropdownMenuLabel>
         {list.map((p) => (
-          <DropdownMenuItem key={p.id} onSelect={() => void add(p.id, p.name)}>
-            {p.name}
+          <DropdownMenuItem key={p.id} onSelect={() => void add(p.id, p.name)} className="flex-col items-start gap-0">
+            <span>{p.name}</span>
+            <span className="text-xs text-muted-foreground">{sharing(p)}</span>
           </DropdownMenuItem>
         ))}
         {!list.length && <DropdownMenuItem disabled>{projects.isPending ? "Loading projects…" : "No projects yet"}</DropdownMenuItem>}

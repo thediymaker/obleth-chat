@@ -221,12 +221,18 @@ pub async fn run(ctx: &Ctx<'_>, name: &str, raw_args: &str) -> Run {
             json!({}),
         )
     };
-    let tab = match ctx.browsers.get_tab(ctx.owner, ctx.conversation).await {
-        Ok(tab) => tab,
-        Err(e) => return fail(e.1),
+    // Asked before the step and again before the page is captured: the person may
+    // take control while the step runs, and what they then type or see is theirs.
+    let taken = || async {
+        match ctx.browsers.get_tab(ctx.owner, ctx.conversation).await {
+            Ok(tab) => tab
+                .is_some_and(|t| t.controller == "user")
+                .then(|| "The person has control of the browser right now. Wait for them to hand it back; do not use the browser until then.".to_owned()),
+            Err(e) => Some(e.1),
+        }
     };
-    if tab.is_some_and(|t| t.controller == "user") {
-        return fail("The person has control of the browser right now. Wait for them to hand it back; do not use the browser until then.".into());
+    if let Some(message) = taken().await {
+        return fail(message);
     }
     let page = match ctx.browsers.open(ctx.owner, ctx.conversation).await {
         Ok(page) => page,
@@ -262,10 +268,17 @@ pub async fn run(ctx: &Ctx<'_>, name: &str, raw_args: &str) -> Run {
             };
             let window = args["window"].as_u64().unwrap_or(1).max(1) as usize;
             let read = if name == "browser_read" { window } else { 1 };
+            if let Some(message) = taken().await {
+                return fail(message);
+            }
             let snapshot = match snapshot(&page, name == "browser_scroll").await {
                 Ok(snapshot) => snapshot,
                 Err(error) => return fail(format!("The page could not be read: {error:#}")),
             };
+            // Taken during the capture: what was captured is left unread.
+            if let Some(message) = taken().await {
+                return fail(message);
+            }
             ctx.browsers
                 .save_location(ctx.conversation, &snapshot.url, &snapshot.title)
                 .await;

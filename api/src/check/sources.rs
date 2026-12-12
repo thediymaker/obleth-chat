@@ -36,6 +36,9 @@ pub struct ChatSources {
     pub documents: Option<Vec<Uuid>>,
     /// Collections of documents attached in the chat that are too long to read whole.
     pub attached: Vec<Uuid>,
+    /// Files attached in the chat that could not be read, by name: not checked, which
+    /// is not the same as not containing the words.
+    pub unread: Vec<String>,
     pub runs: Option<Runs>,
 }
 
@@ -84,13 +87,28 @@ impl ChatSources {
     }
 }
 
-/// What `owner`'s chat has. Collections count only with knowledge search set up.
+/// The reply `reply` and the messages before it in chat `chat` (SQL parameters such as
+/// "$4"), as an SQL subquery of their ids: the files a reply could have read, and none
+/// from versions it did not follow.
+fn before_reply(chat: &str, reply: &str) -> String {
+    format!(
+        "(WITH RECURSIVE path AS (
+           SELECT id, parent_message_id, 0 AS depth FROM messages WHERE id = {reply} AND conversation_id = {chat}
+           UNION ALL SELECT pm.id, pm.parent_message_id, p.depth + 1 FROM messages pm
+             JOIN path p ON pm.id = p.parent_message_id WHERE pm.conversation_id = {chat} AND p.depth < 200
+         ) SELECT id FROM path)"
+    )
+}
+
+/// What `owner`'s chat has for checking `reply`. Collections count only with knowledge
+/// search set up.
 pub async fn gather(
     pool: &PgPool,
     files: &Files,
     knowledge: bool,
     owner: Uuid,
     conversation: Uuid,
+    reply: Uuid,
 ) -> Result<ChatSources, ApiError> {
     let mut sources = ChatSources::default();
     type Row = (
@@ -103,17 +121,20 @@ pub async fn gather(
         bool,
     );
     // A document's original bytes are never read: its text was kept when it was uploaded.
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<Row> = sqlx::query_as(&format!(
         "SELECT DISTINCT ON (a.id) a.id, a.name, a.kind, CASE WHEN a.kind = 'text' THEN a.data END,
                 CASE WHEN a.kind = 'text' THEN a.object_key END, a.extracted_text, a.searched
          FROM message_attachments ma JOIN attachments a ON a.id = ma.attachment_id
          JOIN messages m ON m.id = ma.message_id
          WHERE m.conversation_id = $1 AND a.owner_id = $2 AND a.kind IN ('text', 'document')
+           AND m.id IN {}
          ORDER BY a.id LIMIT $3",
-    )
+        before_reply("$1", "$4")
+    ))
     .bind(conversation)
     .bind(owner)
     .bind(MAX_FILES)
+    .bind(reply)
     .fetch_all(pool)
     .await?;
     for (id, name, kind, data, key, text, searched) in rows {
@@ -125,6 +146,7 @@ pub async fn gather(
                 Ok(bytes) => vec![(None, None, String::from_utf8_lossy(&bytes).into_owned())],
                 Err(_) => {
                     tracing::warn!(file = %id, "a source check could not read an attached file");
+                    sources.unread.push(name);
                     continue;
                 }
             },
@@ -138,11 +160,14 @@ pub async fn gather(
         }
     }
     if knowledge {
-        sources.attached = sqlx::query_scalar(
-            "SELECT id FROM knowledge_collections WHERE owner_id = $1 AND conversation_id = $2 AND attachment_id IS NOT NULL ORDER BY id",
-        )
-        .bind(owner)
+        sources.attached = sqlx::query_scalar(&format!(
+            "SELECT id FROM knowledge_collections WHERE owner_id = $2 AND conversation_id = $1 AND attachment_id IN (
+               SELECT ma.attachment_id FROM message_attachments ma WHERE ma.message_id IN {}) ORDER BY id",
+            before_reply("$1", "$3")
+        ))
         .bind(conversation)
+        .bind(owner)
+        .bind(reply)
         .fetch_all(pool)
         .await?;
         // A notebook chat keeps to the ticked sources, as its replies do.

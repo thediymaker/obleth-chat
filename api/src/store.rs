@@ -470,6 +470,17 @@ impl Store {
         id: Uuid,
     ) -> Result<Conversation, ApiError> {
         let mut tx = self.owner_transaction(viewer).await?;
+        // Asked again now: a fork can wait its turn, and the share may have ended since.
+        let still: Option<Uuid> = sqlx::query_scalar(&format!(
+            "SELECT c.id FROM conversations c WHERE c.id = $2 AND c.owner_id = $3 AND (c.owner_id = $1 OR {}) FOR SHARE OF c",
+            crate::shares::SEES
+        ))
+        .bind(viewer)
+        .bind(id)
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await?;
+        still.ok_or_else(ApiError::not_found)?;
         let original = read_conversation(&mut tx, owner, id).await?;
         require_conversation_capacity(&mut tx, viewer).await?;
         // A reply still being written is left out; the rest of the chat is copied.
@@ -1211,6 +1222,20 @@ async fn delete_in(
         }
         Some(None) => {}
     }
+    // Text pasted into a temporary chat, and attached nowhere else, goes with it.
+    let pasted: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT a.id FROM attachments a
+           JOIN message_attachments ma ON ma.attachment_id = a.id
+           JOIN messages m ON m.id = ma.message_id
+           JOIN conversations c ON c.id = m.conversation_id
+         WHERE c.id = $1 AND c.owner_id = $2 AND c.temporary AND a.owner_id = $2 AND a.pasted
+           AND NOT EXISTS (SELECT 1 FROM message_attachments o JOIN messages om ON om.id = o.message_id
+                           WHERE o.attachment_id = a.id AND om.conversation_id <> $1)",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_all(&mut **tx)
+    .await?;
     let changed = sqlx::query("DELETE FROM conversations WHERE id = $1 AND owner_id = $2")
         .bind(id)
         .bind(owner)
@@ -1218,6 +1243,16 @@ async fn delete_in(
         .await?;
     if changed.rows_affected() == 0 {
         return Err(ApiError::not_found());
+    }
+    if !pasted.is_empty() {
+        sqlx::query(
+            "DELETE FROM attachments a WHERE a.id = ANY($1) AND a.owner_id = $2
+               AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id = a.id)",
+        )
+        .bind(&pasted)
+        .bind(owner)
+        .execute(&mut **tx)
+        .await?;
     }
     Ok(())
 }

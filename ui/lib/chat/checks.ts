@@ -40,7 +40,7 @@ export interface Check {
   position: number;
   status: "running" | "done" | "failed";
   outcome: CheckOutcome | null;
-  result: { findings?: CheckFinding[]; reading?: string; setAside?: number; searched?: string[]; passages?: number };
+  result: { findings?: CheckFinding[]; reading?: string; setAside?: number; searched?: string[]; unread?: string[]; passages?: number };
   error?: string | null;
   model?: string | null;
   createdAt?: string;

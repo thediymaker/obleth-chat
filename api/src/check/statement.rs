@@ -54,6 +54,9 @@ impl Kind {
 pub struct Source {
     pub kind: Kind,
     pub text: quotes::Source,
+    /// The text normalised for matching, made the first time a quotation is looked
+    /// up and kept for the rest of the check.
+    index: std::sync::OnceLock<quotes::Index>,
 }
 
 impl Source {
@@ -70,7 +73,13 @@ impl Source {
                 name: name.to_owned(),
                 passages,
             },
+            index: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The source's index, made once.
+    fn index(&self) -> &quotes::Index {
+        self.index.get_or_init(|| quotes::Index::new(&self.text))
     }
 }
 
@@ -178,11 +187,12 @@ pub fn quotations(statement: &str) -> Vec<String> {
 
 /// Where `quotation` is in `source`, word for word as the Notebook matches its
 /// quotations: the source, its page and section, and the passage around the words with
-/// the words marked. None when it is not there.
+/// the words marked. None when it is not there. The whole quotation is compared: only
+/// the passage shown is shortened.
 pub fn find(source: &Source, quotation: &str) -> Option<Value> {
-    let quotation: String = quotation.trim().chars().take(600).collect();
-    let (page, section) = quotes::Index::new(&source.text).find(&quotation)?;
-    let passage = passage(&source.text.passages, &quotation);
+    let quotation = quotation.trim();
+    let (page, section) = source.index().find(quotation)?;
+    let passage = passage(&source.text.passages, quotation);
     Some(json!({
         "quote": quotation,
         "source": {"kind": source.kind.as_str(), "id": source.text.document, "name": source.text.name,
@@ -238,9 +248,11 @@ fn passage(passages: &[(Option<i32>, Option<String>, String)], quotation: &str) 
         0
     } else {
         // Starts at a word.
+        // Past the whole space, which may be more than one byte.
         before[before_from..]
-            .find(char::is_whitespace)
-            .map_or(before_from, |s| before_from + s + 1)
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(before_from, |(s, c)| before_from + s + c.len_utf8())
     };
     let after = &text[raw_end..];
     let after_to = after
@@ -567,6 +579,58 @@ mod tests {
             after.ends_with("…") && after.chars().count() < 260,
             "{after}"
         );
+    }
+
+    #[test]
+    fn a_long_quotation_is_found_only_when_all_of_it_is_in_the_source() {
+        let lead = "The measured throughput stayed within two percent of the baseline. ".repeat(14);
+        let text = format!("{lead}Sales rose in June.");
+        let s = source("Long.pdf", &[(4, &text)]);
+        // The words differ only after the first 600 characters.
+        let wrong = format!("{lead}Sales fell in June.");
+        assert!(wrong.find("fell").unwrap() > 600);
+        assert!(find(&s, &wrong).is_none());
+        let (outcome, _) = settled("x", &[(wrong.clone(), None)], None).unwrap();
+        assert_eq!(outcome, Outcome::QuoteMissing);
+        // The whole quotation matches: found, and only the shown passage is shortened.
+        let right = format!("{lead}{lead}Sales rose in June.");
+        let text = format!("Before. {right} After.");
+        let s = source("Long.pdf", &[(4, &text)]);
+        let found = find(&s, &right).unwrap();
+        assert_eq!(found["quote"], right.trim());
+        let shown = found["passage"]["match"].as_str().unwrap();
+        assert!(
+            shown.ends_with('…') && shown.chars().count() == MAX_MATCH + 1,
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_space_of_more_than_one_byte_before_the_words_is_cut_whole() {
+        let text = format!(
+            "{}\u{00A0}{} the knee is at 320 concurrent sequences.",
+            "a".repeat(300),
+            "b".repeat(10)
+        );
+        let found = find(
+            &source("Nbsp.pdf", &[(1, &text)]),
+            "the knee is at 320 concurrent sequences",
+        )
+        .unwrap();
+        assert_eq!(found["passage"]["before"], format!("…{} ", "b".repeat(10)));
+    }
+
+    #[test]
+    fn a_source_is_indexed_once_however_many_quotations_are_looked_up() {
+        let s = source(
+            "Notes.pdf",
+            &[(1, "The knee is at 320 concurrent sequences.")],
+        );
+        assert!(find(&s, "the knee is at 320 concurrent").is_some());
+        let first: *const quotes::Index = s.index();
+        assert!(find(&s, "nothing like this is in the notes").is_none());
+        assert!(find(&s, "320 concurrent sequences").is_some());
+        assert!(std::ptr::eq(first, s.index()));
     }
 
     fn runs() -> Runs {

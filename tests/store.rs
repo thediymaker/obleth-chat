@@ -937,3 +937,25 @@ async fn an_owner_lock_says_whether_the_account_is_what_was_asked(pool: PgPool) 
         .await
         .unwrap());
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_fork_of_a_shared_chat_is_refused_once_the_share_has_ended(pool: PgPool) {
+    let alice = user(&pool).await;
+    let bob = user(&pool).await;
+    let store = Store::new(pool.clone());
+    let chat = store.create(alice, "Shared", "test-model").await.unwrap();
+    let share = |scope: &'static str| {
+        sqlx::query("UPDATE conversations SET share_scope = $2 WHERE id = $1")
+            .bind(chat.id)
+            .bind(scope)
+            .execute(&pool)
+    };
+    share("signed_in").await.unwrap();
+    assert!(store.fork_shared(bob, alice, chat.id).await.is_ok());
+    // The viewer was let in, then the owner stopped sharing before the copy was made.
+    share("none").await.unwrap();
+    assert_eq!(
+        store.fork_shared(bob, alice, chat.id).await.unwrap_err().0,
+        StatusCode::NOT_FOUND
+    );
+}

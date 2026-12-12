@@ -753,6 +753,63 @@ async fn drafts_are_each_persons_and_save_merges_what_others_saved(pool: PgPool)
     assert_eq!(state["others"], json!([]));
 }
 
+/// A draft write names the stored draft it was typed over; one typed over an older
+/// draft, from a second tab or an answer that arrived late, is refused and the newer
+/// text stays.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_draft_typed_over_an_older_draft_is_refused(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let p = project(&pool, &ana, &[]).await;
+    let paper = start(&pool, &ana, p, "article").await;
+    let base = main_of(&pool, p).await;
+    let app = app(&pool).await;
+    let path = format!("/api/projects/{p}/papers/{}/draft", paper.id);
+    let put = |content: &str, revision: Value| json!({"path": "paper/main.tex", "base": base, "content": content, "revision": revision});
+    let stored = || async {
+        sqlx::query_scalar::<_, String>("SELECT content FROM paper_drafts WHERE owner_id = $1")
+            .bind(ana.who.id)
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+    };
+
+    let (status, first) = call(&app, &ana, "PUT", &path, put("one\n", json!(null))).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let one = first["draft"]["updatedAt"].clone();
+    // A second tab that began before the draft existed.
+    let (status, body) = call(&app, &ana, "PUT", &path, put("other tab\n", json!(null))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "draft_changed");
+    assert_eq!(stored().await.as_deref(), Some("one\n"));
+
+    let (status, second) = call(&app, &ana, "PUT", &path, put("one two\n", one.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let two = second["draft"]["updatedAt"].clone();
+    assert_ne!(one, two, "each write moves the revision on");
+    // The first text again, as an answer that arrived late would write it.
+    let (status, _) = call(&app, &ana, "PUT", &path, put("one\n", one.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stored().await.as_deref(), Some("one two\n"));
+
+    // Dropping the draft is held to the same rule.
+    let discard = |revision: &Value| {
+        format!(
+            "{path}?path=paper/main.tex&revision={}",
+            revision.as_str().unwrap().replace('+', "%2B")
+        )
+    };
+    let (status, _) = call(&app, &ana, "DELETE", &discard(&one), json!(null)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stored().await.as_deref(), Some("one two\n"));
+    let (status, _) = call(&app, &ana, "DELETE", &discard(&two), json!(null)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(stored().await, None);
+    // With no draft stored, text typed over the one that went is kept again.
+    let (status, _) = call(&app, &ana, "PUT", &path, put("again\n", two)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stored().await.as_deref(), Some("again\n"));
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn a_clash_is_not_saved_until_the_person_chooses(pool: PgPool) {
     let ana = person(&pool, "Ana").await;

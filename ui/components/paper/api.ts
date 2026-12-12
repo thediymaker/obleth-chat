@@ -114,6 +114,8 @@ export interface Conflict {
   merged: string | null;
   removed: boolean;
   by: string[];
+  /** The person's stored draft of the file when the clash was found. */
+  revision: string;
 }
 export type SaveResult =
   | { state: "saved"; main: string; saved: string[]; message: string }
@@ -264,10 +266,14 @@ export const startPaper = (projectId: string, body: { title: string; kind?: "pap
 export const renamePaper = (projectId: string, paperId: string, title: string) =>
   api.request<{ paper: Paper }>(paperPath(projectId, paperId), { method: "PATCH", body: { title } });
 export const removePaper = (projectId: string, paperId: string) => api.request(paperPath(projectId, paperId), { method: "DELETE" });
-export const putDraft = (projectId: string, paperId: string, body: { path: string; base: string; content: string }) =>
+/** `revision` is the stored draft the text was typed over (its `updatedAt`), or null for
+ *  none; the server refuses the write (DRAFT_CHANGED) when a newer one is stored. */
+export const putDraft = (projectId: string, paperId: string, body: { path: string; base: string; content: string; revision: string | null }) =>
   api.request<{ draft: { path: string; base: string; updatedAt: string } }>(`${paperPath(projectId, paperId)}/draft`, { method: "PUT", body });
-export const discardDraft = (projectId: string, paperId: string, path: string) =>
-  api.request(`${paperPath(projectId, paperId)}/draft?path=${enc(path)}`, { method: "DELETE" });
+export const discardDraft = (projectId: string, paperId: string, path: string, revision: string | null) =>
+  api.request(`${paperPath(projectId, paperId)}/draft?path=${enc(path)}${revision ? `&revision=${enc(revision)}` : ""}`, { method: "DELETE" });
+/** The error code of a draft write refused because the stored draft changed since. */
+export const DRAFT_CHANGED = "draft_changed";
 export const savePaper = (projectId: string, paperId: string, body: { message?: string; paths?: string[]; choices?: Record<string, "mine" | "theirs"> }) =>
   api.request<SaveResult>(`${paperPath(projectId, paperId)}/save`, { method: "POST", body });
 export const buildPaper = (projectId: string, paperId: string) => api.request<PaperState>(`${paperPath(projectId, paperId)}/build`, { method: "POST" });

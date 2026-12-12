@@ -193,7 +193,7 @@ describe("the Paper tab", () => {
     const editor = await screen.findByLabelText("Text of paper/main.tex");
     fireEvent.change(editor, { target: { value: MAIN + "More.\n" } });
     expect(await screen.findByRole("button", { name: "Save (1)" })).toBeEnabled();
-    await waitFor(() => expect(calls.find((c) => c.path.endsWith("/draft"))?.body).toEqual({ path: "paper/main.tex", base: SHA, content: MAIN + "More.\n" }), { timeout: 3000 });
+    await waitFor(() => expect(calls.find((c) => c.path.endsWith("/draft"))?.body).toEqual({ path: "paper/main.tex", base: SHA, content: MAIN + "More.\n", revision: null }), { timeout: 3000 });
   });
 
   it("says quietly who else has unsaved changes, and when main moved under a draft", async () => {

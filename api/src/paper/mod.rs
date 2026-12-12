@@ -896,7 +896,13 @@ struct DraftInput {
     /// Main when the person began this text.
     base: String,
     content: String,
+    /// The stored draft this text was typed over (its `updatedAt`), or none.
+    #[serde(default)]
+    revision: Option<DateTime<Utc>>,
 }
+
+/// The error code of a draft write refused because a newer draft is stored.
+pub const DRAFT_CHANGED: &str = "draft_changed";
 
 /// Keeps the person's unsaved text of one file.
 async fn put_draft(
@@ -908,14 +914,15 @@ async fn put_draft(
     let user = s.auth.require(&headers, true).await?;
     let pool = &s.store.pool;
     let paper = paper_of(pool, user.id, project, id).await?;
-    let path = keep_draft(pool, &paper, user.id, &body.path, &body.base, &body.content).await?;
-    let at: DateTime<Utc> = sqlx::query_scalar(
-        "SELECT updated_at FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2 AND path = $3",
+    let (path, at) = keep_draft_after(
+        pool,
+        &paper,
+        user.id,
+        &body.path,
+        &body.base,
+        &body.content,
+        body.revision,
     )
-    .bind(id)
-    .bind(user.id)
-    .bind(&path)
-    .fetch_one(pool)
     .await?;
     Ok(Json(
         json!({"draft": {"path": path, "base": body.base, "updatedAt": at}}),
@@ -931,6 +938,36 @@ pub async fn keep_draft(
     base: &str,
     content: &str,
 ) -> Result<String, ApiError> {
+    Ok(store_draft(pool, paper, owner, path, base, content, None)
+        .await?
+        .0)
+}
+
+/// As `keep_draft`, for text typed over the stored draft of `after` (None when there
+/// was none). A newer draft stored since, from another tab or a write that arrived
+/// late, is never replaced by older text: the write is refused. Returns the path made
+/// plain and the stored draft's new revision.
+pub async fn keep_draft_after(
+    pool: &PgPool,
+    paper: &Paper,
+    owner: Uuid,
+    path: &str,
+    base: &str,
+    content: &str,
+    after: Option<DateTime<Utc>>,
+) -> Result<(String, DateTime<Utc>), ApiError> {
+    store_draft(pool, paper, owner, path, base, content, Some(after)).await
+}
+
+async fn store_draft(
+    pool: &PgPool,
+    paper: &Paper,
+    owner: Uuid,
+    path: &str,
+    base: &str,
+    content: &str,
+    after: Option<Option<DateTime<Utc>>>,
+) -> Result<(String, DateTime<Utc>), ApiError> {
     let path = write::within(&paper.folder, path)?;
     if file_kind(&path) == "figure" {
         return Err(ApiError::bad("Figures are uploaded, not written"));
@@ -973,19 +1010,49 @@ pub async fn keep_draft(
             "You have unsaved changes in 100 files of this paper. Save them first",
         ));
     }
-    sqlx::query(
+    if let Some(after) = after {
+        let stored: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT updated_at FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2 AND path = $3",
+        )
+        .bind(paper.id)
+        .bind(owner)
+        .bind(&path)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if stored.is_some() && stored != after {
+            return Err(stale_draft(&path));
+        }
+    }
+    // Each write moves the revision on, even two in the same instant.
+    let at: DateTime<Utc> = sqlx::query_scalar(
         "INSERT INTO paper_drafts (paper_id, owner_id, path, base, content, updated_at) VALUES ($1,$2,$3,$4,$5,NOW())
-         ON CONFLICT (paper_id, owner_id, path) DO UPDATE SET base = $4, content = $5, updated_at = NOW()",
+         ON CONFLICT (paper_id, owner_id, path) DO UPDATE SET base = $4, content = $5,
+             updated_at = GREATEST(clock_timestamp(), paper_drafts.updated_at + INTERVAL '1 microsecond')
+         RETURNING updated_at",
     )
     .bind(paper.id)
     .bind(owner)
     .bind(&path)
     .bind(base)
     .bind(content)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(path)
+    Ok((path, at))
+}
+
+fn stale_draft(path: &str) -> ApiError {
+    ApiError::conflict(format!(
+        "Your unsaved text of {path} changed in another tab or window since this text began"
+    ))
+    .with_code(DRAFT_CHANGED)
+}
+
+#[derive(Deserialize)]
+struct DiscardQuery {
+    path: String,
+    /// The stored draft the person saw; a newer one is not dropped.
+    revision: Option<DateTime<Utc>>,
 }
 
 /// Drops the person's unsaved text of one file.
@@ -993,18 +1060,36 @@ async fn discard_draft(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path((project, id)): Path<(Uuid, Uuid)>,
-    Query(q): Query<PathQuery>,
+    Query(q): Query<DiscardQuery>,
 ) -> Result<StatusCode, ApiError> {
     let user = s.auth.require(&headers, true).await?;
     let pool = &s.store.pool;
     let paper = paper_of(pool, user.id, project, id).await?;
     let path = write::within(&paper.folder, &q.path)?;
-    sqlx::query("DELETE FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2 AND path = $3")
+    let gone = sqlx::query(
+        "DELETE FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2 AND path = $3
+             AND ($4::timestamptz IS NULL OR updated_at = $4)",
+    )
+    .bind(id)
+    .bind(user.id)
+    .bind(&path)
+    .bind(q.revision)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if gone == 0 && q.revision.is_some() {
+        let stored: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2 AND path = $3)",
+        )
         .bind(id)
         .bind(user.id)
         .bind(&path)
-        .execute(pool)
+        .fetch_one(pool)
         .await?;
+        if stored {
+            return Err(stale_draft(&path));
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1161,6 +1246,7 @@ pub async fn save_drafts(
                                 conflicts.push(json!({
                                     "path": draft.path, "mine": draft.content, "theirs": their,
                                     "merged": merged, "removed": false, "by": by,
+                                    "revision": draft.updated_at,
                                 }));
                                 continue;
                             }
@@ -1170,6 +1256,7 @@ pub async fn save_drafts(
                             conflicts.push(json!({
                                 "path": draft.path, "mine": draft.content, "theirs": their,
                                 "merged": null, "removed": removed, "by": by,
+                                "revision": draft.updated_at,
                             }));
                             continue;
                         }

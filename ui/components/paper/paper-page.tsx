@@ -83,6 +83,8 @@ interface Open {
   key: string;
   /** Kept on the server as a draft. */
   draft: boolean;
+  /** The stored draft this text was typed over (its updatedAt), or null for none. */
+  rev: string | null;
   /** Typed since it was last kept. */
   dirty: boolean;
   /** The file cannot be edited here: a figure, too large, or not text. */
@@ -94,10 +96,19 @@ function fromDetail(f: FileDetail, mainSha: string): Open {
   const locked = f.kind === "figure" ? "Figures are not edited here." : f.main?.tooLarge ? "This file is over 500,000 bytes, too large to edit here." : f.main?.binary ? "This file is not text." : null;
   if (f.draft) {
     const baseText = f.draft.base === f.main?.sha ? mainText : (f.base?.content ?? "");
-    return { path: f.path, base: f.draft.base, baseText, text: f.draft.content, key: `${f.path}@draft@${f.draft.updatedAt}`, draft: true, dirty: false, locked };
+    return { path: f.path, base: f.draft.base, baseText, text: f.draft.content, key: `${f.path}@draft@${f.draft.updatedAt}`, draft: true, rev: f.draft.updatedAt, dirty: false, locked };
   }
   const base = f.main?.sha || mainSha;
-  return { path: f.path, base, baseText: mainText, text: mainText, key: `${f.path}@${base}`, draft: false, dirty: false, locked };
+  return { path: f.path, base, baseText: mainText, text: mainText, key: `${f.path}@${base}`, draft: false, rev: null, dirty: false, locked };
+}
+
+/** Draft writes go out one at a time, so a later text never reaches the server
+ *  before an earlier one is answered. */
+let writing: Promise<unknown> = Promise.resolve();
+function inTurn<T>(job: () => Promise<T>): Promise<T> {
+  const next = writing.then(job, job);
+  writing = next.catch(() => undefined);
+  return next;
 }
 
 export function ProjectPaper({ projectId }: { projectId: string }) {
@@ -191,12 +202,17 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
+  /** Changes the open file now, so a write queued behind this one reads it. */
+  const change = useCallback((next: (o: Open | null) => Open | null) => {
+    openRef.current = next(openRef.current);
+    setOpen(next);
+  }, []);
   const figureInput = useRef<HTMLInputElement>(null);
 
-  // The open file, read again when main moves unless the person has a draft of it.
-  const fileAt = open?.path === path && open.draft ? "draft" : mainSha ?? "";
+  // The open file, read again when main moves. Each kept draft is written into the
+  // cached copy, so coming back to a file shows the text last kept.
   const file = useQuery({
-    queryKey: [...paperKeys.file(projectId, paper.id, path), fileAt],
+    queryKey: [...paperKeys.file(projectId, paper.id, path), mainSha ?? ""],
     queryFn: () => fetchFile(projectId, paper.id, path),
     enabled: !!mainSha,
     staleTime: Infinity,
@@ -238,26 +254,43 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
   const checked = numbers.data?.available ? numbers.data : null;
 
   /** Keeps the open file's text on the server: a draft, or none once it is back to where it began. */
-  const keep = useCallback(async () => {
-    const current = openRef.current;
-    if (!current || !current.dirty) return;
-    setKeeping("busy");
-    try {
-      if (current.text === current.baseText) {
-        if (current.draft) await discardDraft(projectId, paper.id, current.path);
-        setOpen((o) => (o && o.path === current.path && o.text === current.text ? { ...o, draft: false, dirty: false } : o));
-      } else {
-        await putDraft(projectId, paper.id, { path: current.path, base: current.base, content: current.text });
-        setOpen((o) => (o && o.path === current.path && o.text === current.text ? { ...o, draft: true, dirty: false } : o));
-      }
-      setKeeping("idle");
-      setKeptAt(Date.now());
-      client.invalidateQueries({ queryKey: paperKeys.state(projectId, paper.id) });
-    } catch (e) {
-      setKeeping("error");
-      toast(messageOf(e));
-    }
-  }, [client, projectId, paper.id]);
+  const keep = useCallback(
+    () =>
+      inTurn(async () => {
+        const current = openRef.current;
+        if (!current || !current.dirty) return true;
+        setKeeping("busy");
+        try {
+          let rev: string | null = null;
+          if (current.text === current.baseText) {
+            if (current.draft || current.rev) await discardDraft(projectId, paper.id, current.path, current.rev);
+          } else {
+            rev = (await putDraft(projectId, paper.id, { path: current.path, base: current.base, content: current.text, revision: current.rev })).draft.updatedAt;
+          }
+          change((o) => (o && o.path === current.path ? { ...o, rev, draft: rev !== null, dirty: o.text !== current.text } : o));
+          const fileKey = paperKeys.file(projectId, paper.id, current.path);
+          await client.cancelQueries({ queryKey: fileKey });
+          client.setQueriesData<FileDetail>({ queryKey: fileKey }, (f) =>
+            f
+              ? {
+                  ...f,
+                  draft: rev ? { content: current.text, base: current.base, updatedAt: rev } : null,
+                  base: rev && f.main?.sha !== current.base ? { sha: current.base, content: current.baseText } : null,
+                }
+              : f,
+          );
+          setKeeping("idle");
+          setKeptAt(Date.now());
+          client.invalidateQueries({ queryKey: paperKeys.state(projectId, paper.id) });
+          return true;
+        } catch (e) {
+          setKeeping("error");
+          toast(messageOf(e));
+          return false;
+        }
+      }),
+    [change, client, projectId, paper.id],
+  );
 
   const flush = useCallback(async () => {
     if (timer.current) clearTimeout(timer.current);
@@ -269,7 +302,7 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
   useEffect(() => () => void flush(), [flush]);
 
   function onChange(text: string) {
-    setOpen((o) => (o ? { ...o, text, dirty: true } : o));
+    change((o) => (o ? { ...o, text, dirty: true } : o));
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(() => void keep(), KEEP_AFTER);
   }
@@ -858,7 +891,7 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
         conflicts={conflicts?.list ?? null}
         onChoose={async (choices) => afterSave(await savePaper(projectId, paper.id, { choices }))}
         onEdit={async (c) => {
-          await putDraft(projectId, paper.id, { path: c.path, base: conflicts!.main, content: c.merged! });
+          await putDraft(projectId, paper.id, { path: c.path, base: conflicts!.main, content: c.merged!, revision: c.revision });
           setConflicts(null);
           setSaving(false);
           client.removeQueries({ queryKey: paperKeys.file(projectId, paper.id, c.path) });

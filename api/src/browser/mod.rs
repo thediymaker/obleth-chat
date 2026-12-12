@@ -13,8 +13,8 @@ use crate::{
     auth::Identity,
     error::ApiError,
     sandbox::{
-        create_pod, kube::Kube, pod_state, quantity_bytes, release_image, waiting_reason, PodState,
-        SandboxConfig, SLOTS_FULL, START_OVERDUE,
+        create_pod, create_volume, kube::Kube, pod_state, quantity_bytes, refusal, release_image,
+        waiting_reason, PodState, Refusal, SandboxConfig, START_OVERDUE,
     },
     AppState,
 };
@@ -290,11 +290,10 @@ impl Browsers {
             Err(error) => {
                 let message: String = format!("{error:#}").chars().take(500).collect();
                 tracing::warn!(browser=%browser.id, "browser did not start: {message}");
-                let message = if message.contains("exceeded quota") || message.contains(SLOTS_FULL)
-                {
-                    "All browser and workspace slots are in use right now. Try again in a few minutes.".into()
-                } else {
-                    message
+                let message = match refusal(&message) {
+                    Some(Refusal::Storage) => "There is no storage left for a browser profile. This will not clear by waiting: an administrator needs to raise the storage quota or remove volumes nobody needs.".into(),
+                    Some(Refusal::Slots) => "All browser and workspace slots are in use right now. Try again in a few minutes.".into(),
+                    None => message,
                 };
                 let _ =
                     sqlx::query("UPDATE browsers SET status='error',error_message=$2 WHERE id=$1")
@@ -331,11 +330,7 @@ impl Browsers {
             .bind(browser.id)
             .execute(&self.inner.pool)
             .await?;
-        kube.create(
-            "persistentvolumeclaims",
-            &self.volume_manifest(&browser.slug),
-        )
-        .await?;
+        create_volume(kube, &self.volume_manifest(&browser.slug)).await?;
         create_pod(
             &self.inner.pool,
             kube,

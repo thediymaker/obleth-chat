@@ -773,11 +773,10 @@ impl Sandboxes {
             Err(error) => {
                 let message: String = format!("{error:#}").chars().take(500).collect();
                 tracing::warn!(pod=%pod, "workspace did not start: {message}");
-                let message = if message.contains("exceeded quota") || message.contains(SLOTS_FULL)
-                {
-                    "All workspace slots are in use right now. Try again in a few minutes.".into()
-                } else {
-                    message
+                let message = match refusal(&message) {
+                    Some(Refusal::Storage) => "There is no storage left for another workspace volume. This will not clear by waiting: an administrator needs to raise the storage quota or remove volumes nobody needs.".into(),
+                    Some(Refusal::Slots) => "All workspace slots are in use right now. Try again in a few minutes.".into(),
+                    None => message,
                 };
                 let _ = sqlx::query(
                     "UPDATE sandbox_pods SET status='error',error_message=$2 WHERE id=$1",
@@ -834,8 +833,7 @@ impl Sandboxes {
         if starting == 0 {
             bail!("the workspace was removed for being unused. Try again");
         }
-        kube.create("persistentvolumeclaims", &self.volume_manifest(slug))
-            .await?;
+        create_volume(kube, &self.volume_manifest(slug)).await?;
         create_pod(
             &self.inner.pool,
             kube,
@@ -1291,6 +1289,71 @@ pub(crate) fn release_image(name: &str) -> String {
 
 /// Part of the error when every slot is taken; callers turn it into advice to wait.
 pub(crate) const SLOTS_FULL: &str = "every workspace slot is in use";
+/// Part of the error when the storage quota has no room for another volume.
+pub(crate) const STORAGE_FULL: &str = "the storage quota has no room for another volume";
+
+/// Why the cluster refused a start: storage stays full until an administrator acts,
+/// while running pods free their slots as they stop.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Refusal {
+    Storage,
+    Slots,
+}
+
+pub(crate) fn refusal(message: &str) -> Option<Refusal> {
+    let quota = message.contains("exceeded quota");
+    if message.contains(STORAGE_FULL)
+        || (quota
+            && (message.contains("requests.storage")
+                || message.contains("persistentvolumeclaims=")))
+    {
+        Some(Refusal::Storage)
+    } else if quota || message.contains(SLOTS_FULL) {
+        Some(Refusal::Slots)
+    } else {
+        None
+    }
+}
+
+/// Creates the volume `manifest` names unless it exists. Before a new one, a quota Chat
+/// may read that has no room for it refuses here, so the cause is named before anything
+/// is made; the cluster enforces the quota either way, also where Chat may not read it.
+pub(crate) async fn create_volume(kube: &Kube, manifest: &Value) -> Result<()> {
+    let name = manifest
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if kube.get("persistentvolumeclaims", name).await?.is_some() {
+        return Ok(());
+    }
+    let bytes = manifest
+        .pointer("/spec/resources/requests/storage")
+        .and_then(Value::as_str)
+        .and_then(quantity_bytes)
+        .unwrap_or(0);
+    if let Ok(quotas) = kube.list("resourcequotas", "").await {
+        if quotas.iter().any(|quota| !volume_fits(quota, bytes)) {
+            bail!("{STORAGE_FULL}");
+        }
+    }
+    kube.create("persistentvolumeclaims", manifest).await
+}
+
+/// Whether a quota leaves room for one more volume of `bytes`. A limit it does not set,
+/// or reports in a form not read here, leaves room.
+fn volume_fits(quota: &Value, bytes: u64) -> bool {
+    let left = |key: &str| {
+        let read = |side: &str| {
+            quota
+                .pointer(&format!("/status/{side}/{key}"))
+                .and_then(Value::as_str)
+                .and_then(quantity_bytes)
+        };
+        Some(read("hard")?.saturating_sub(read("used").unwrap_or(0)))
+    };
+    left("requests.storage").is_none_or(|left| left >= bytes)
+        && left("persistentvolumeclaims").is_none_or(|left| left >= 1)
+}
 
 /// Creates a workspace or browser pod unless `slots` of Chat's pods already run.
 /// Replicas take turns, so together they never go over.
@@ -1911,6 +1974,39 @@ mod tests {
         let (kind, disposition) = raw_type("site/index.html");
         assert_eq!(kind, "application/octet-stream");
         assert!(disposition.starts_with("attachment;"), "{disposition}");
+    }
+
+    #[test]
+    fn a_full_storage_quota_is_told_apart_from_full_slots() {
+        let storage = "Kubernetes refused to create persistentvolumeclaims: persistentvolumeclaims \"sbx-a\" is forbidden: exceeded quota: workspaces, requested: requests.storage=10Gi, used: requests.storage=200Gi, limited: requests.storage=200Gi";
+        assert_eq!(refusal(storage), Some(Refusal::Storage));
+        let count = "forbidden: exceeded quota: workspaces, requested: persistentvolumeclaims=1, used: persistentvolumeclaims=40, limited: persistentvolumeclaims=40";
+        assert_eq!(refusal(count), Some(Refusal::Storage));
+        assert_eq!(refusal(STORAGE_FULL), Some(Refusal::Storage));
+        let pods = "pods \"sbx-a\" is forbidden: exceeded quota: workspaces, requested: pods=1,requests.ephemeral-storage=1Gi, used: pods=8, limited: pods=8";
+        assert_eq!(refusal(pods), Some(Refusal::Slots));
+        assert_eq!(refusal(SLOTS_FULL), Some(Refusal::Slots));
+        assert_eq!(refusal("the workspace pod exited"), None);
+    }
+
+    #[test]
+    fn a_volume_fits_only_where_the_quota_has_room() {
+        let quota = |used: &str, claims: &str| {
+            serde_json::json!({"status": {
+                "hard": {"requests.storage": "200Gi", "persistentvolumeclaims": "40", "pods": "8"},
+                "used": {"requests.storage": used, "persistentvolumeclaims": claims, "pods": "8"},
+            }})
+        };
+        let ten = 10 << 30;
+        assert!(volume_fits(&quota("190Gi", "19"), ten));
+        assert!(!volume_fits(&quota("195Gi", "19"), ten));
+        assert!(!volume_fits(&quota("10Gi", "40"), ten));
+        // Full pods are no reason to refuse a volume, nor is a quota without storage.
+        assert!(volume_fits(
+            &serde_json::json!({"status": {"hard": {"pods": "8"}, "used": {"pods": "8"}}}),
+            ten
+        ));
+        assert!(volume_fits(&serde_json::json!({}), ten));
     }
 
     #[test]

@@ -5,8 +5,8 @@ import { beforeEach, expect, test, vi } from "vitest";
 const fake = vi.hoisted(() => ({ request: vi.fn(), clearSession: vi.fn(), csrfToken: "", onUnauthorized: (_: unknown) => {} }));
 vi.mock("@/lib/api", async (original) => ({ ...(await original<typeof import("@/lib/api")>()), api: fake }));
 import { ApiError } from "@/lib/api";
-import { AuthScreen } from "@/components/auth/auth-screen";
-import { SessionProvider, useSession } from "./session";
+import { AuthScreen } from "./auth-screen";
+import { SessionProvider, useSession } from "@/lib/session";
 
 function Page() {
   const { phase, signOut } = useSession();

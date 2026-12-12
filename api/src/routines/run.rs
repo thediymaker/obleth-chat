@@ -413,13 +413,15 @@ pub(super) struct Starting {
     pub(super) connections_off: Vec<Uuid>,
     pub(super) workspace: bool,
     pub(super) browser: bool,
+    /// A board pickup's run, whose card may be gone by now.
+    pub(super) board: bool,
 }
 
 async fn load(pool: &PgPool, run: Uuid) -> Result<Option<Starting>, sqlx::Error> {
     let Some(row) = sqlx::query(
         "SELECT x.id AS run, r.id, r.owner_id, r.name, r.prompt, r.model, r.project_id,
                 r.collection_ids, r.connections_off, r.workspace, r.browser, r.quiet, r.time_zone,
-                r.notes, x.by_hand, x.card_id, k.title AS card_title,
+                r.notes, r.kind, x.by_hand, x.card_id, k.title AS card_title,
                 l.status AS last_status,
                 to_char(l.started_at AT TIME ZONE r.time_zone, 'FMDay FMDD FMMonth YYYY \"at\" HH24:MI') AS last_local
          FROM routine_runs x JOIN routines r ON r.id = x.routine_id
@@ -467,6 +469,7 @@ async fn load(pool: &PgPool, run: Uuid) -> Result<Option<Starting>, sqlx::Error>
         connections_off: row.get("connections_off"),
         workspace: row.get("workspace"),
         browser: row.get("browser"),
+        board: row.get::<String, _>("kind") == "board",
     }))
 }
 
@@ -500,6 +503,16 @@ pub async fn execute(s: &AppState, gateway: Gateway, run: Uuid) -> Result<(), sq
     };
     let begun = if starting.run.card.is_some() {
         pickup::begin(s, gateway, &starting).await
+    } else if starting.board {
+        // Its card was deleted after the claim: there is nothing to work.
+        Err(Ending {
+            counts: false,
+            ..Ending::new(
+                Outcome::Skipped,
+                "The card was deleted before the run started",
+            )
+        }
+        .into())
     } else {
         begin(s, gateway, &starting).await
     };

@@ -97,7 +97,8 @@ pub async fn queue_slot(
         "UPDATE project_cards SET queued_for = $1, queued_at = clock_timestamp(), queued_hand = FALSE
          WHERE id IN (SELECT id FROM project_cards
                       WHERE project_id = $2 AND status = 'next' AND worker IS NULL AND queued_for IS NULL
-                        AND next_by = 'person'
+                        AND next_by = 'person' AND NOT EXISTS (SELECT 1 FROM routine_runs x
+                            WHERE x.card_id = project_cards.id AND x.status = 'running')
                       ORDER BY position, created_at, id LIMIT $3 FOR UPDATE SKIP LOCKED)",
     )
     .bind(routine)
@@ -151,6 +152,7 @@ pub async fn claim_cards(
            AND c.status NOT IN ('done', 'dismissed')
            AND NOT COALESCE(v.active_generation IS NOT NULL AND v.generation_expires > clock_timestamp(), FALSE)
            AND NOT EXISTS (SELECT 1 FROM routine_runs x WHERE x.routine_id = r.id AND x.status = 'running')
+           AND NOT EXISTS (SELECT 1 FROM routine_runs x WHERE x.card_id = c.id AND x.status = 'running')
            AND ($3::uuid IS NULL OR r.id = $3)
          ORDER BY c.queued_at, c.position, c.id LIMIT $1
          FOR UPDATE OF c, r SKIP LOCKED",
@@ -169,10 +171,12 @@ pub async fn claim_cards(
         }
         let run = Uuid::new_v4();
         let card: Uuid = row.get("card");
+        // One running run per routine and per card: a card another run holds, from
+        // its claim until it ends, waits in the queue.
         let inserted = sqlx::query(
             "INSERT INTO routine_runs (id, routine_id, owner_id, deadline_at, by_hand, card_id)
              VALUES ($1, $2, $3, NOW() + make_interval(mins => $4), $5, $6)
-             ON CONFLICT (routine_id) WHERE status = 'running' DO NOTHING",
+             ON CONFLICT DO NOTHING",
         )
         .bind(run)
         .bind(routine)

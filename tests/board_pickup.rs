@@ -1324,3 +1324,86 @@ async fn an_answered_card_goes_on_with_the_pickups_settings_as_they_are_now(pool
     .unwrap();
     assert_eq!((browser, collections, off), (false, 0, 1));
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_card_one_pickup_claimed_is_not_taken_by_another_until_its_run_ends(pool: PgPool) {
+    let f = fixture(pool).await;
+    let me = login(&f).await;
+    let (project, routine) = setup(&f, &me).await;
+    let ben = person(&f.pool, "Ben").await;
+    share(&f.pool, project, ben.id).await;
+    let (status, body) = call(
+        &f.app,
+        "PUT",
+        &format!("/api/projects/{project}/pickup"),
+        json!({"model":"fixture-model","schedule":{"kind":"weekdays","time":"08:00"},"timeZone":"Europe/Berlin","prompt":""}),
+        &ben,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let bens = body["routine"]["id"].as_str().unwrap().to_owned();
+    let id = add(&f, &me, project, "Plot the sweep", "next").await;
+    // My pickup has claimed the card and is still getting its chat ready.
+    sqlx::query(
+        "INSERT INTO routine_runs (id, routine_id, owner_id, deadline_at, card_id)
+         VALUES (gen_random_uuid(), $1, $2, NOW() + INTERVAL '10 minutes', $3)",
+    )
+    .bind(Uuid::parse_str(&routine).unwrap())
+    .bind(me.id)
+    .bind(id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let (status, body) = call(
+        &f.app,
+        "POST",
+        &format!("/api/routines/{bens}/run"),
+        json!({}),
+        &ben,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(runs_on(&f.pool, id).await, 1, "one run on the card");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_run_whose_card_was_deleted_ends_as_such(pool: PgPool) {
+    let f = fixture(pool).await;
+    let me = login(&f).await;
+    let (project, routine) = setup(&f, &me).await;
+    let id = add(&f, &me, project, "Plot the sweep", "next").await;
+    let run = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO routine_runs (id, routine_id, owner_id, deadline_at, card_id)
+         VALUES ($1, $2, $3, NOW() + INTERVAL '10 minutes', $4)",
+    )
+    .bind(run)
+    .bind(Uuid::parse_str(&routine).unwrap())
+    .bind(me.id)
+    .bind(id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM project_cards WHERE id = $1")
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    obleth_chat::routines::run::execute(&f.state, f.state.gateway.clone().unwrap(), run)
+        .await
+        .unwrap();
+    let (status, summary, chat) = ended(&f.pool, run).await;
+    assert_eq!(
+        (status.as_str(), summary.as_str(), chat),
+        (
+            "skipped",
+            "The card was deleted before the run started",
+            None
+        )
+    );
+    assert!(
+        f.seen.lock().unwrap().is_empty(),
+        "nothing was sent to the model"
+    );
+}

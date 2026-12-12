@@ -13,8 +13,9 @@ use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 
-/// Guides one pass starts.
-const PER_PASS: i64 = 4;
+/// Guides one pass makes, one after another. Each is claimed only when its turn comes,
+/// so a claim never runs out while it waits behind the others.
+const PER_PASS: usize = 4;
 /// Tries of one guide before it is marked failed.
 const TRIES: i16 = 3;
 /// How long a replica holds a guide it works on; one left running past it is taken
@@ -46,19 +47,23 @@ pub async fn pass(pool: &PgPool, gateway: Option<&Gateway>) -> Result<(), sqlx::
     else {
         return Ok(());
     };
-    for (document, owner, attempts) in claim(pool, since).await? {
+    for _ in 0..PER_PASS {
+        let Some((document, owner, attempts, until)) = claim(pool, since).await? else {
+            break;
+        };
         let done = make(pool, gateway, &model, document, owner).await;
-        settle(pool, document, attempts, done).await?;
+        settle(pool, document, (attempts, until), done).await?;
     }
     Ok(())
 }
 
-/// Takes guides to make: ones whose try ran out of time or waits for a retry, then new
-/// documents. Returns each with its owner and how many tries it is on.
+/// Takes one guide to make: one whose try ran out of time or waits for a retry, else a
+/// new document. Returns it with its owner, how many tries it is on and until when it
+/// is held, which together name this try.
 pub(crate) async fn claim(
     pool: &PgPool,
     since: chrono::DateTime<chrono::Utc>,
-) -> Result<Vec<(Uuid, Uuid, i16)>, sqlx::Error> {
+) -> Result<Option<(Uuid, Uuid, i16, chrono::DateTime<chrono::Utc>)>, sqlx::Error> {
     sqlx::query(&format!(
         "UPDATE notebook_guides SET status = 'failed', claimed_until = NULL, finished_at = NOW(),
              error = COALESCE(error, 'Stopped before it finished')
@@ -66,38 +71,33 @@ pub(crate) async fn claim(
     ))
     .execute(pool)
     .await?;
-    let mut claimed: Vec<(Uuid, Uuid, i16)> = sqlx::query_as(&format!(
+    let claimed = sqlx::query_as(&format!(
         "UPDATE notebook_guides SET claimed_until = NOW() + INTERVAL '{CLAIM}', attempts = attempts + 1
          WHERE document_id IN (SELECT document_id FROM notebook_guides WHERE status = 'running' AND claimed_until < NOW()
-                               ORDER BY claimed_until LIMIT $1 FOR UPDATE SKIP LOCKED)
-         RETURNING document_id, owner_id, attempts"
+                               ORDER BY claimed_until LIMIT 1 FOR UPDATE SKIP LOCKED)
+         RETURNING document_id, owner_id, attempts, claimed_until"
     ))
-    .bind(PER_PASS)
-    .fetch_all(pool)
+    .fetch_optional(pool)
     .await?;
-    let room = PER_PASS - claimed.len() as i64;
-    if room > 0 {
-        // A document another replica takes at the same moment is skipped by the
-        // primary key; documents of disabled accounts wait.
-        claimed.extend(
-            sqlx::query_as::<_, (Uuid, Uuid, i16)>(&format!(
-                "INSERT INTO notebook_guides (document_id, owner_id, status, attempts, claimed_until)
-                 SELECT d.id, d.owner_id, 'running', 1, NOW() + INTERVAL '{CLAIM}' FROM knowledge_documents d
-                 JOIN users u ON u.id = d.owner_id AND u.enabled
-                 WHERE d.status = 'ready' AND d.updated_at >= $1
-                   AND d.collection_id IN (SELECT collection_id FROM project_collections)
-                   AND NOT EXISTS (SELECT 1 FROM notebook_guides g WHERE g.document_id = d.id)
-                 ORDER BY d.updated_at LIMIT $2
-                 ON CONFLICT (document_id) DO NOTHING
-                 RETURNING document_id, owner_id, attempts"
-            ))
-            .bind(since)
-            .bind(room)
-            .fetch_all(pool)
-            .await?,
-        );
+    if claimed.is_some() {
+        return Ok(claimed);
     }
-    Ok(claimed)
+    // A document another replica takes at the same moment is skipped by the primary
+    // key; documents of disabled accounts wait.
+    sqlx::query_as(&format!(
+        "INSERT INTO notebook_guides (document_id, owner_id, status, attempts, claimed_until)
+         SELECT d.id, d.owner_id, 'running', 1, NOW() + INTERVAL '{CLAIM}' FROM knowledge_documents d
+         JOIN users u ON u.id = d.owner_id AND u.enabled
+         WHERE d.status = 'ready' AND d.updated_at >= $1
+           AND d.collection_id IN (SELECT collection_id FROM project_collections)
+           AND NOT EXISTS (SELECT 1 FROM notebook_guides g WHERE g.document_id = d.id)
+         ORDER BY d.updated_at LIMIT 1
+         ON CONFLICT (document_id) DO NOTHING
+         RETURNING document_id, owner_id, attempts, claimed_until"
+    ))
+    .bind(since)
+    .fetch_optional(pool)
+    .await
 }
 
 /// Puts failed guides back in the queue, all of them or one document's, for a fresh
@@ -132,23 +132,28 @@ impl From<sqlx::Error> for Failure {
     }
 }
 
-/// Records how a try ended: the guide, a wait before the next try, or failed.
+/// Records how a try ended: the guide, a wait before the next try, or failed. Only the
+/// try that holds the claim settles it: one whose claim ran out and was taken up again
+/// changes nothing.
 pub(crate) async fn settle(
     pool: &PgPool,
     document: Uuid,
-    attempts: i16,
+    (attempts, until): (i16, chrono::DateTime<chrono::Utc>),
     done: Result<Guide, Failure>,
 ) -> Result<(), sqlx::Error> {
     let (error, last) = match done {
         Ok(guide) => {
             sqlx::query(
                 "UPDATE notebook_guides SET status = 'ready', summary = $2, questions = $3, model = $4, error = NULL,
-                     claimed_until = NULL, finished_at = NOW() WHERE document_id = $1",
+                     claimed_until = NULL, finished_at = NOW()
+                 WHERE document_id = $1 AND status = 'running' AND attempts = $5 AND claimed_until = $6",
             )
             .bind(document)
             .bind(&guide.summary)
             .bind(&guide.questions)
             .bind(&guide.model)
+            .bind(attempts)
+            .bind(until)
             .execute(pool)
             .await?;
             return Ok(());
@@ -161,20 +166,26 @@ pub(crate) async fn settle(
     let error: String = error.chars().take(300).collect();
     if last {
         sqlx::query(
-            "UPDATE notebook_guides SET status = 'failed', error = $2, claimed_until = NULL, finished_at = NOW() WHERE document_id = $1",
+            "UPDATE notebook_guides SET status = 'failed', error = $2, claimed_until = NULL, finished_at = NOW()
+             WHERE document_id = $1 AND status = 'running' AND attempts = $3 AND claimed_until = $4",
         )
         .bind(document)
         .bind(error)
+        .bind(attempts)
+        .bind(until)
         .execute(pool)
         .await?;
     } else {
         // Waits ten minutes per try made before the next.
         sqlx::query(
-            "UPDATE notebook_guides SET error = $2, claimed_until = NOW() + make_interval(mins => 10 * $3) WHERE document_id = $1",
+            "UPDATE notebook_guides SET error = $2, claimed_until = NOW() + make_interval(mins => 10 * $3)
+             WHERE document_id = $1 AND status = 'running' AND attempts = $4 AND claimed_until = $5",
         )
         .bind(document)
         .bind(error)
         .bind(i32::from(attempts))
+        .bind(attempts)
+        .bind(until)
         .execute(pool)
         .await?;
     }

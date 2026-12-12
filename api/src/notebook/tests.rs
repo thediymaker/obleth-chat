@@ -739,6 +739,71 @@ async fn a_guide_that_keeps_failing_stops_and_one_left_running_is_taken_up() {
 }
 
 #[tokio::test]
+async fn guides_are_claimed_one_at_a_time_and_only_the_try_holding_one_settles_it() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let ana = person(pool, "ana").await;
+    let p = project(pool, ana, None).await;
+    let c = collection(pool, ana, None, Some(p)).await;
+    name_model(pool, "notebook-model").await;
+    let since = chrono::Utc::now() - chrono::Duration::hours(1);
+    for name in ["a.pdf", "b.pdf", "c.pdf", "d.pdf"] {
+        document(pool, ana, c, name, &["some text to guide"]).await;
+    }
+    // One claim takes one guide: the others wait unclaimed until there is room.
+    let (doc, _, attempts, until) = guides::claim(pool, since).await.unwrap().unwrap();
+    let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM notebook_guides")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(held, 1);
+
+    // Its claim runs out and another replica takes it up again.
+    sqlx::query("UPDATE notebook_guides SET claimed_until = NOW() - INTERVAL '1 second' WHERE document_id = $1")
+        .bind(doc)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (again, _, attempts_again, until_again) =
+        guides::claim(pool, since).await.unwrap().unwrap();
+    assert_eq!(again, doc);
+    let guide = |summary: &str| guides::Guide {
+        summary: summary.into(),
+        questions: vec!["Why?".into()],
+        model: "notebook-model".into(),
+    };
+    // The first try finishing late changes nothing; the one holding the claim settles it.
+    guides::settle(pool, doc, (attempts, until), Ok(guide("late")))
+        .await
+        .unwrap();
+    let state = || async {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT status, summary FROM notebook_guides WHERE document_id = $1",
+        )
+        .bind(doc)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(state().await, ("running".into(), String::new()));
+    guides::settle(
+        pool,
+        doc,
+        (attempts_again, until_again),
+        Err(guides::Failure::Retry("busy".into())),
+    )
+    .await
+    .unwrap();
+    guides::settle(pool, doc, (attempts, until), Ok(guide("late")))
+        .await
+        .unwrap();
+    assert_eq!(state().await, ("running".into(), String::new()));
+    db.close().await;
+}
+
+#[tokio::test]
 async fn a_thinking_notebook_model_is_asked_to_think_little_and_a_guide_it_cannot_write_says_why() {
     let Some(db) = Database::new().await else {
         return;

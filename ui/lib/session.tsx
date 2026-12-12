@@ -22,7 +22,8 @@ export interface Banner {
   [key: string]: unknown;
 }
 
-export type Phase = "loading" | "login" | "password-required" | "ready" | "error";
+/** "signout-failed": the server did not end the session; the app stays hidden until it does. */
+export type Phase = "loading" | "login" | "password-required" | "ready" | "error" | "signout-failed";
 
 interface SessionResponse {
   authenticated: boolean;
@@ -143,11 +144,19 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       },
       async signOut() {
         await Promise.allSettled([...beforeSignOut].map((hook) => hook()));
+        const mine = ++epoch.current;
         try {
           await api.request("/api/auth/logout", { method: "POST" });
-        } finally {
-          expire("");
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 401) return expire("");
+          // The session cookie only goes away when the server ends it, so a failed request
+          // leaves it working: say so, and keep the app hidden rather than show sign-in.
+          if (mine !== epoch.current) return;
+          queries.clear();
+          setState((s) => (s.phase === "login" ? s : { ...s, phase: "signout-failed", error: (error as Error).message }));
+          return;
         }
+        expire("");
       },
       async adopt(csrfToken) {
         if (csrfToken) api.csrfToken = csrfToken;
@@ -155,7 +164,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       },
       setBanner: (banner) => setState((s) => ({ ...s, banner })),
     }),
-    [state, reload, expire],
+    [state, reload, expire, queries],
   );
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }

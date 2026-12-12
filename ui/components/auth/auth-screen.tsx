@@ -52,6 +52,8 @@ export function AuthScreen() {
         <Checking />
       ) : session.phase === "error" ? (
         <Failed />
+      ) : session.phase === "signout-failed" ? (
+        <SignOutFailed />
       ) : session.phase === "password-required" ? (
         <RequiredPassword />
       ) : (
@@ -78,6 +80,30 @@ function Failed() {
       {error && <p className="mb-4 text-sm text-muted-foreground">{error}</p>}
       <Button onClick={() => reload()}>
         <RefreshCw /> Try again
+      </Button>
+    </>
+  );
+}
+
+function SignOutFailed() {
+  const { error, signOut } = useSession();
+  const [busy, setBusy] = useState(false);
+  return (
+    <>
+      <AuthIntro title="You are still signed in" text="Signing out didn’t reach the server, so this device is still signed in. Try again before you leave it." />
+      {error && <p className="mb-4 text-sm text-muted-foreground">{error}</p>}
+      <Button
+        disabled={busy}
+        onClick={async () => {
+          setBusy(true);
+          try {
+            await signOut();
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        <RefreshCw /> Try signing out again
       </Button>
     </>
   );

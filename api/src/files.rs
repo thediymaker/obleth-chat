@@ -19,6 +19,8 @@ use crate::{error::ApiError, knowledge::ObjectStore, worker};
 
 /// How long an uploaded object may wait for the row that names it.
 const PENDING_GRACE: &str = "15 minutes";
+/// How long a trashed object the bucket would not delete waits before the next try.
+const TRASH_RETRY: &str = "10 minutes";
 /// Objects read at once for one request.
 const PARALLEL_READS: usize = 8;
 /// How long the worker waits after a pass that moved nothing, doubling per idle
@@ -339,13 +341,15 @@ pub fn served_type(mime: &str) -> (&'static str, bool) {
 
 /// Deletes up to 20 trashed objects: those whose rows are gone, and pending uploads
 /// no row claimed within the grace period. Rows a running transaction is claiming are
-/// skipped.
+/// skipped. An object the bucket would not delete is tried again after `TRASH_RETRY`,
+/// so it holds up no other.
 pub async fn empty_trash(pool: &PgPool, store: &ObjectStore) {
     let Ok(mut tx) = pool.begin().await else {
         return;
     };
     let keys: Vec<String> = sqlx::query_scalar(&format!(
-        "SELECT object_key FROM object_trash WHERE NOT pending OR created_at < NOW() - INTERVAL '{PENDING_GRACE}'
+        "SELECT object_key FROM object_trash WHERE (NOT pending OR created_at < NOW() - INTERVAL '{PENDING_GRACE}')
+         AND (retry_at IS NULL OR retry_at <= NOW())
          ORDER BY created_at LIMIT 20 FOR UPDATE SKIP LOCKED"
     ))
     .fetch_all(&mut *tx)
@@ -354,7 +358,13 @@ pub async fn empty_trash(pool: &PgPool, store: &ObjectStore) {
     for key in keys {
         if let Err(error) = store.delete(&key).await {
             tracing::warn!("could not delete a stored file: {error:#}");
-            break;
+            let _ = sqlx::query(&format!(
+                "UPDATE object_trash SET retry_at = NOW() + INTERVAL '{TRASH_RETRY}' WHERE object_key = $1"
+            ))
+            .bind(&key)
+            .execute(&mut *tx)
+            .await;
+            continue;
         }
         let _ = sqlx::query("DELETE FROM object_trash WHERE object_key = $1")
             .bind(&key)
@@ -510,6 +520,47 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(pending, vec![uncertain]);
+        db.close().await;
+    }
+
+    /// An object the bucket will not delete waits for its own retry; the objects
+    /// trashed after it are deleted meanwhile.
+    #[tokio::test]
+    async fn one_failing_delete_holds_up_no_other() {
+        let Some(db) = Database::new().await else {
+            return;
+        };
+        let (store, seen) = stub::bucket().await;
+        sqlx::query("INSERT INTO object_trash (object_key, created_at) VALUES ('a/undeletable', NOW() - INTERVAL '1 day')")
+            .execute(&db.pool).await.unwrap();
+        for n in 0..3 {
+            sqlx::query("INSERT INTO object_trash (object_key) VALUES ($1)")
+                .bind(format!("a/gone-{n}"))
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        empty_trash(&db.pool, &store).await;
+        let left: Vec<String> =
+            sqlx::query_scalar("SELECT object_key FROM object_trash ORDER BY object_key")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(left, vec!["a/undeletable".to_owned()]);
+        // The next pass leaves it until its retry is due.
+        seen.lock().unwrap().clear();
+        empty_trash(&db.pool, &store).await;
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+        sqlx::query("UPDATE object_trash SET retry_at = NOW() - INTERVAL '1 second'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        empty_trash(&db.pool, &store).await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
         db.close().await;
     }
 

@@ -440,6 +440,10 @@ pub(crate) mod stub {
                 any(
                     |State(seen): State<Seen>, method: Method, Path(key): Path<String>| async move {
                         seen.lock().unwrap().push((method.clone(), key.clone()));
+                        // A key that names itself so cannot be deleted.
+                        if method == Method::DELETE && key.contains("undeletable") {
+                            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                        }
                         if method == Method::GET {
                             let size: usize = key
                                 .rsplit('-')

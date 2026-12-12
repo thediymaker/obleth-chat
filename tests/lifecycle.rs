@@ -480,3 +480,51 @@ async fn a_turn_getting_ready_keeps_its_lease_until_it_is_let_go(pool: PgPool) {
     assert!(left().await < 3.0);
     assert!(keeper.is_finished());
 }
+
+/// A reply the person stopped stays stopped when its worker dies before it ends:
+/// recovery records the Stop, so Auto mode leaves it alone.
+#[sqlx::test(migrations = "./migrations")]
+async fn recovery_keeps_a_stop_whose_worker_died(pool: PgPool) {
+    let owner = owner(&pool).await;
+    let store = Store::new(pool.clone());
+    let stopped = store.create(owner, "Stopped", "fixture").await.unwrap();
+    let lost = store.create(owner, "Lost", "fixture").await.unwrap();
+    for chat in [stopped.id, lost.id] {
+        store
+            .start_turn(owner, chat, "Question", "fixture", "", 0.7, 128)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE conversations SET generation_cancel_requested=(id=$1),generation_expires=NOW()-INTERVAL '1 second' WHERE owner_id=$2")
+        .bind(stopped.id)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    store.recover_expired(owner).await.unwrap();
+    let reply = |chat: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT status,error_message FROM messages WHERE conversation_id=$1 AND role='assistant'",
+            )
+            .bind(chat)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(
+        reply(stopped.id).await,
+        (
+            TurnEnd::Stopped.status().to_owned(),
+            Some(TurnEnd::Stopped.message().into_owned())
+        )
+    );
+    let (status, error) = reply(lost.id).await;
+    assert_eq!(status, "interrupted");
+    assert!(
+        error.unwrap().contains("generation lease expired"),
+        "a reply nobody stopped is shown as interrupted"
+    );
+}

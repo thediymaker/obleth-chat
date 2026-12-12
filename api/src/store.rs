@@ -1124,17 +1124,24 @@ async fn recover_expired_in(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
 ) -> Result<u64, ApiError> {
+    // A reply the person stopped is recorded as stopped, so Auto mode leaves it alone.
     let result = sqlx::query(
-        "WITH expired AS (
-           UPDATE conversations SET active_generation = NULL, generation_expires = NULL,generation_cancel_requested=FALSE,
-                  updated_at = clock_timestamp()
+        "WITH old AS (
+           SELECT id, generation_cancel_requested AS stopped FROM conversations
            WHERE owner_id = $1 AND active_generation IS NOT NULL AND generation_expires <= clock_timestamp()
-           RETURNING id
+           FOR UPDATE
+         ), expired AS (
+           UPDATE conversations c SET active_generation = NULL, generation_expires = NULL,generation_cancel_requested=FALSE,
+                  updated_at = clock_timestamp()
+           FROM old WHERE c.id = old.id
+           RETURNING c.id, old.stopped
          )
-         UPDATE messages SET status = 'interrupted', error_message = 'The response was interrupted when its generation lease expired. You can retry it.' FROM expired
+         UPDATE messages SET status = 'interrupted', error_message = CASE WHEN expired.stopped THEN $2
+             ELSE 'The response was interrupted when its generation lease expired. You can retry it.' END FROM expired
          WHERE messages.conversation_id = expired.id AND messages.status = 'pending'",
     )
     .bind(owner)
+    .bind(crate::lifecycle::TurnEnd::Stopped.message().as_ref())
     .execute(&mut **tx)
     .await?;
     crate::operations::recover_in(tx, owner).await?;

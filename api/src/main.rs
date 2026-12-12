@@ -78,6 +78,7 @@ async fn main() -> Result<()> {
         objects.is_some(),
     );
     state.store = state.store.clone().with_limits(limits);
+    obleth_chat::attachments::set_memory_budget(config.upload_memory_mb);
     match obleth_chat::sandbox::SandboxConfig::from_env(&config.origin)? {
         Ok(sandbox_config) => {
             let sandboxes =

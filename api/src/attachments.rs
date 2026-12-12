@@ -378,17 +378,34 @@ fn limits_json(limits: &Limits) -> Value {
     json!({"maxFiles":limits.max_files,"maxBytes":limits.quota_bytes,"maxFileBytes":limits.max_file_bytes,"maxTextBytes":MAX_TEXT_BYTES,"maxImageBytes":MAX_IMAGE_BYTES,"maxDocumentBytes":limits.max_file_bytes,"maxDocumentTextBytes":MAX_DOCUMENT_TEXT_BYTES,"maxPerMessage":MAX_PER_MESSAGE})
 }
 
-/// File bytes held in memory at once on each server, in MiB: upload bodies while
-/// they are checked and stored, and files on their way into a workspace. One larger
-/// than the whole budget waits for all of it, so it is held alone.
-const MEMORY_BUDGET_MIB: usize = 256;
-static MEMORY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MEMORY_BUDGET_MIB);
+/// File bytes held in memory at once on each server, in MiB, unless
+/// OBLETH_CHAT_UPLOAD_MEMORY_MB sets it to suit the memory Chat's pod may use: upload
+/// bodies while they are checked and stored, and files on their way into a workspace.
+/// One larger than the whole budget waits for all of it, so it is held alone.
+const DEFAULT_MEMORY_BUDGET_MIB: usize = 256;
+static MEMORY_BUDGET_MIB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static MEMORY: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+
+/// Sets the memory budget, once, before the first upload.
+pub fn set_memory_budget(mib: u32) {
+    let _ = MEMORY_BUDGET_MIB.set(mib as usize);
+}
+
+fn memory_budget() -> usize {
+    *MEMORY_BUDGET_MIB.get_or_init(|| DEFAULT_MEMORY_BUDGET_MIB)
+}
+
+/// The MiB of the budget `bytes` take: at least one, and at most all of it.
+fn budget_share(bytes: usize, budget: usize) -> u32 {
+    bytes.div_ceil(MIB).clamp(1, budget) as u32
+}
 
 /// Waits until `bytes` fit in the memory budget, and holds them there.
 pub(crate) async fn hold(bytes: usize) -> Result<tokio::sync::SemaphorePermit<'static>, ApiError> {
-    let mib = bytes.div_ceil(MIB).clamp(1, MEMORY_BUDGET_MIB) as u32;
+    let budget = memory_budget();
     MEMORY
-        .acquire_many(mib)
+        .get_or_init(|| tokio::sync::Semaphore::new(budget))
+        .acquire_many(budget_share(bytes, budget))
         .await
         .map_err(|_| ApiError::internal())
 }
@@ -510,21 +527,17 @@ async fn upload(
         &digest,
     )
     .await?;
-    let saved = async {
+    let written = async {
         let mut tx = s.store.pool.begin().await?;
         require_owner(&mut tx, user.id, Require::Enabled).await?;
         insert_in(&mut tx, &limits, user.id, &file, &placed, &digest).await?;
         if file.searched() {
             crate::knowledge::attached::stage_in(&mut tx, user.id, &file.meta).await?;
         }
-        tx.commit().await?;
-        Ok::<_, ApiError>(())
+        Ok::<_, ApiError>((tx, ()))
     }
     .await;
-    if let Err(error) = saved {
-        files.discard(&placed).await;
-        return Err(error);
-    }
+    files.settle(&placed, written).await?;
     if file.searched() {
         if let Some(k) = &s.knowledge {
             k.queued().await;
@@ -1317,6 +1330,14 @@ fn valid_image_header(mime: &str, data: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::test_support::Database;
+
+    #[test]
+    fn an_upload_takes_its_size_of_the_budget_and_at_most_all_of_it() {
+        assert_eq!(budget_share(0, 256), 1);
+        assert_eq!(budget_share(10 * MIB + 1, 256), 11);
+        assert_eq!(budget_share(2000 * MIB, 256), 256);
+        assert_eq!(budget_share(2000 * MIB, 1024), 1024);
+    }
 
     #[test]
     fn upload_names_are_one_plain_name_on_every_path() {

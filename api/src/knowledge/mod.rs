@@ -1060,7 +1060,7 @@ async fn upload(
     // it, and one whose row is never written is swept after the grace period.
     let files = &s.store.files;
     let placed = files.place(key.clone(), body, &mime).await?;
-    let recorded = async {
+    let written = async {
         let mut tx = k.pool.begin().await?;
         // The person was checked as the request came in.
         store::lock_owner(&mut tx, user.id, Require::Any).await?;
@@ -1082,23 +1082,15 @@ async fn upload(
         .bind(&key)
         .fetch_one(&mut *tx)
         .await?;
-        tx.commit().await?;
-        Ok::<_, ApiError>(row)
+        Ok::<_, ApiError>((tx, row))
     }
     .await;
-    match recorded {
-        Ok(row) => {
-            k.queued().await;
-            Ok((
-                StatusCode::CREATED,
-                Json(json!({"document":document_json(&row)})),
-            ))
-        }
-        Err(error) => {
-            files.discard(&placed).await;
-            Err(error)
-        }
-    }
+    let row = files.settle(&placed, written).await?;
+    k.queued().await;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"document":document_json(&row)})),
+    ))
 }
 
 /// Whether one more document of `size` bytes fits in the person's knowledge
@@ -1187,20 +1179,12 @@ impl Knowledge {
             .bind(source_url)
             .execute(&mut *tx)
             .await?;
-            tx.commit().await?;
-            Ok::<_, ApiError>(())
+            Ok::<_, ApiError>((tx, ()))
         }
         .await;
-        match recorded {
-            Ok(()) => {
-                self.queued().await;
-                Ok(doc)
-            }
-            Err(error) => {
-                files.discard(&placed).await;
-                Err(error)
-            }
-        }
+        files.settle(&placed, recorded).await?;
+        self.queued().await;
+        Ok(doc)
     }
 
     /// Replaces a web page's document with the page as it reads now: the same document,
@@ -1276,20 +1260,12 @@ impl Knowledge {
                     .execute(&mut *tx)
                     .await?;
             }
-            tx.commit().await?;
-            Ok::<_, ApiError>(())
+            Ok::<_, ApiError>((tx, ()))
         }
         .await;
-        match recorded {
-            Ok(()) => {
-                self.queued().await;
-                Ok(())
-            }
-            Err(error) => {
-                files.discard(&placed).await;
-                Err(error)
-            }
-        }
+        files.settle(&placed, recorded).await?;
+        self.queued().await;
+        Ok(())
     }
 }
 

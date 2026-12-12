@@ -11,12 +11,13 @@ function fakeSerial(ports: FakePort[]) {
   } as unknown as Serial;
 }
 
-function bridge(serial: Serial | null, requests: { path: string; body?: any }[] = [], connections: any[] = []): DevicesBridge {
+function bridge(serial: Serial | null, requests: { path: string; body?: any }[] = [], connections: any[] = [], pending: any[] = []): DevicesBridge {
   return createDevicesBridge({
     api: {
       request: async (path: string, options: any = {}) => {
         requests.push({ path, body: options.body });
         if (path === "/api/connections") return { connections };
+        if (path.endsWith("/device-calls")) return { calls: pending };
         return {};
       },
     },
@@ -27,7 +28,7 @@ function bridge(serial: Serial | null, requests: { path: string; body?: any }[] 
   });
 }
 
-const step = (id: string, request: any, connectionId = "dev1") => ({ id, service: "device", status: "running", connectionId, connection: "Board", request });
+const step = (id: string, request: any, connectionId = "dev1", generationId = "g1") => ({ id, generationId, service: "device", status: "running", connectionId, connection: "Board", request });
 
 test("a device step is carried out on the attached port and its result posted", async () => {
   const port = new FakePort({ usbVendorId: 0x303a, usbProductId: 0x1001 });
@@ -36,7 +37,7 @@ test("a device step is carried out on the attached port and its result posted", 
   b.adopt({ id: "dev1", name: "Board" }, asPort(port));
   b.observe({ event: "tool", data: step("call_open", { tool: "open", arguments: { baudRate: 115200 } }) }, "chat1");
   await vi.waitFor(() => expect(requests.find((r) => r.path.endsWith("/call_open"))).toBeTruthy());
-  expect(requests.at(-1)).toEqual({ path: "/api/conversations/chat1/device-calls/call_open", body: { ok: true, output: "Opened at 115200 baud.", detail: undefined } });
+  expect(requests.at(-1)).toEqual({ path: "/api/conversations/chat1/device-calls/call_open", body: { generationId: "g1", ok: true, output: "Opened at 115200 baud.", detail: undefined } });
   port.print("hello\n");
   b.sync("chat1", [step("call_read", { tool: "read", arguments: { waitMs: 50 } })]);
   await vi.waitFor(() => expect(requests.find((r) => r.path.endsWith("/call_read"))).toBeTruthy());
@@ -84,7 +85,7 @@ test("what a device prints reaches the chat once, and each change of state", asy
 test("a step for a device not attached here waits, then runs once the person attaches it", async () => {
   const port = new FakePort({ usbVendorId: 0x1a86, usbProductId: 0x7523 });
   const requests: { path: string; body?: any }[] = [];
-  const b = bridge(fakeSerial([]), requests);
+  const b = bridge(fakeSerial([]), requests, [], [{ generationId: "g1", callId: "call_status" }]);
   b.observe({ event: "tool", data: step("call_status", { tool: "status", arguments: {} }) }, "chat1");
   await vi.waitFor(() => expect(b.waiting("call_status")).toBeTruthy());
   expect(b.waiting("call_status")).toMatchObject({ connectionId: "dev1", connection: "Board" });
@@ -92,6 +93,32 @@ test("a step for a device not attached here waits, then runs once the person att
   await vi.waitFor(() => expect(requests.find((r) => r.path.endsWith("/call_status"))).toBeTruthy());
   expect(b.waiting("call_status")).toBeUndefined();
   expect(requests.at(-1)!.body.output).toContain("Attached in the browser: yes (USB 0x1a86:0x7523). Port closed.");
+});
+
+test("a step still waiting for its device when its reply has ended is dropped, not run", async () => {
+  const port = new FakePort({ usbVendorId: 0x1a86, usbProductId: 0x7523 });
+  const requests: { path: string; body?: any }[] = [];
+  // The server waits only for a newer reply's call of the same id.
+  const b = bridge(fakeSerial([]), requests, [], [{ generationId: "g2", callId: "call_write" }]);
+  b.observe({ event: "tool", data: step("call_write", { tool: "write", arguments: { text: "reboot" } }) }, "chat1");
+  await vi.waitFor(() => expect(b.waiting("call_write")).toBeTruthy());
+  b.adopt({ id: "dev1", name: "Board" }, asPort(port));
+  await vi.waitFor(() => expect(requests.some((r) => r.path === "/api/conversations/chat1/device-calls")).toBe(true));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(b.waiting("call_write")).toBeUndefined();
+  expect(port.sent()).toBe("");
+  expect(requests.some((r) => r.path.endsWith("/call_write"))).toBe(false);
+});
+
+test("a step without the reply it belongs to is not carried out", async () => {
+  const port = new FakePort();
+  const requests: { path: string; body?: any }[] = [];
+  const b = bridge(fakeSerial([port]), requests);
+  b.adopt({ id: "dev1", name: "Board" }, asPort(port));
+  b.observe({ event: "tool", data: { ...step("call_w", { tool: "write", arguments: { text: "AT" } }), generationId: undefined } }, "chat1");
+  await new Promise((r) => setTimeout(r, 20));
+  expect(port.sent()).toBe("");
+  expect(requests).toEqual([]);
 });
 
 test("granted ports are tied back to their devices by USB ids", async () => {

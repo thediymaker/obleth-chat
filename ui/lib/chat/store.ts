@@ -1398,20 +1398,21 @@ export class ChatStore {
     return list.filter((n) => !read.has(n));
   }
   /** Allow, allow for the chat, allow for the routine whose run this is, or deny a
-   *  step waiting for approval. */
-  async decide(callId: string, choice: "allow" | "chat" | "routine" | "deny") {
+   *  step waiting for approval. The answer names the reply the card belongs to, since
+   *  call ids repeat across replies. */
+  async decide(callId: string, choice: "allow" | "chat" | "routine" | "deny", generationId?: string) {
     const id = this.route.id,
       remember = choice === "chat",
       routine = choice === "routine",
       decision = remember || routine ? "allow" : choice;
     try {
-      await this.options.api.request(`${chatPath(id)}/approvals`, { method: "POST", body: { callId, decision, remember, ...(routine ? { routine } : {}) } });
+      await this.options.api.request(`${chatPath(id)}/approvals`, { method: "POST", body: { callId, generationId, decision, remember, ...(routine ? { routine } : {}) } });
     } catch (e) {
       // The answer never arrived, so the step still waits for one: the card stays.
       this.toast((e as Error).message);
       return;
     }
-    const waiting = (this.active?.messages || []).flatMap((m) => m.activity || []).find((s) => s.id === callId && s.status === "awaiting");
+    const waiting = (this.active?.messages || []).flatMap((m) => m.activity || []).find((s) => s.id === callId && s.generationId === generationId && s.status === "awaiting");
     if (waiting) waiting.status = decision === "allow" ? "running" : "declined";
     this.emit();
   }

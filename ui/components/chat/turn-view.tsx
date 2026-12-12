@@ -165,7 +165,7 @@ function Decisions({ s, size = "xs" }: { s: ActivityEntry; size?: "xs" | "sm" })
           title={decisionTitle(decision, s)}
           onClick={async () => {
             setBusy(true);
-            await store.decide(s.id!, decision);
+            await store.decide(s.id!, decision, s.generationId);
             setBusy(false);
           }}
         >

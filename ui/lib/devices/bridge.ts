@@ -38,6 +38,8 @@ export interface Attached {
 export interface Waiting {
   chatId: string;
   callId: string;
+  /** The reply the call belongs to: call ids repeat across replies. */
+  generationId: string;
   connectionId: string;
   connection: string;
   request: DeviceRequest;
@@ -95,6 +97,7 @@ export interface Outcome {
   detail?: string;
 }
 
+const pendingPath = (chatId: string) => `/api/conversations/${encodeURIComponent(chatId)}/device-calls`;
 const resultPath = (chatId: string, callId: string) => `/api/conversations/${encodeURIComponent(chatId)}/device-calls/${encodeURIComponent(callId)}`;
 export const rawPath = (chatId: string, path: string) => `/api/conversations/${encodeURIComponent(chatId)}/workspace/raw?path=${encodeURIComponent(path)}`;
 
@@ -296,20 +299,26 @@ export function createDevicesBridge(ctx: Context): DevicesBridge {
     });
     attached.set(connection.id, a);
     changed();
-    for (const w of [...waiting.values()]) if (w.connectionId === connection.id) void run(w);
+    for (const w of [...waiting.values()]) if (w.connectionId === connection.id) void run(w, true);
     return a;
   }
 
-  async function post(chatId: string, callId: string, outcome: Outcome) {
+  async function post(chatId: string, callId: string, generationId: string, outcome: Outcome) {
     try {
-      await ctx.api.request(resultPath(chatId, callId), { method: "POST", body: { ok: outcome.ok, output: outcome.output, detail: outcome.detail } });
+      await ctx.api.request(resultPath(chatId, callId), { method: "POST", body: { generationId, ok: outcome.ok, output: outcome.output, detail: outcome.detail } });
     } catch {
       // The server stopped waiting (the reply ended, or 10 minutes passed).
     }
   }
 
-  async function run(w: Waiting) {
-    const k = key(w.chatId, w.callId);
+  /** Whether the server still waits for this call: once its reply ended, it does not. */
+  async function stillWaits(w: Waiting) {
+    const r = await ctx.api.request(pendingPath(w.chatId));
+    return ((r?.calls ?? []) as { generationId?: string; callId?: string }[]).some((c) => c.generationId === w.generationId && c.callId === w.callId);
+  }
+
+  async function run(w: Waiting, queued = false) {
+    const k = key(w.chatId, `${w.generationId}/${w.callId}`);
     const a = attached.get(w.connectionId);
     if (!a) {
       if (Date.now() - restoredAt > 5000) await restore().catch(() => {});
@@ -318,9 +327,29 @@ export function createDevicesBridge(ctx: Context): DevicesBridge {
         changed();
         return;
       }
-      return run(w);
+      return run(w, queued);
     }
     waiting.delete(k);
+    if (queued) {
+      // A call that waited for its device may belong to a reply that has ended since:
+      // the device must not act on it any more.
+      progress.set(w.callId, "Checking…");
+      changed();
+      let waits = false;
+      try {
+        waits = await stillWaits(w);
+      } catch {
+        progress.delete(w.callId);
+        changed();
+        await post(w.chatId, w.callId, w.generationId, { ok: false, output: "The browser could not check that this step still waits, so the device did not run it." });
+        return;
+      }
+      if (!waits) {
+        progress.delete(w.callId);
+        changed();
+        return;
+      }
+    }
     progress.set(w.callId, "Working…");
     changed();
     let outcome: Outcome;
@@ -334,21 +363,21 @@ export function createDevicesBridge(ctx: Context): DevicesBridge {
     }
     progress.delete(w.callId);
     changed();
-    await post(w.chatId, w.callId, outcome);
+    await post(w.chatId, w.callId, w.generationId, outcome);
   }
 
-  function consider(chatId: string, step: { id?: string; service?: string; status?: string; connectionId?: string; connection?: string; request?: unknown }) {
-    if (!ctx.enabled() || step.service !== "device" || step.status !== "running" || !step.id || !step.connectionId) return;
+  function consider(chatId: string, step: { id?: string; generationId?: string; service?: string; status?: string; connectionId?: string; connection?: string; request?: unknown }) {
+    if (!ctx.enabled() || step.service !== "device" || step.status !== "running" || !step.id || !step.connectionId || !step.generationId) return;
     const request = step.request as DeviceRequest | undefined;
     if (!request || typeof request !== "object" || typeof request.tool !== "string") return;
-    const k = key(chatId, step.id);
+    const k = key(chatId, `${step.generationId}/${step.id}`);
     if (handled.has(k)) return;
     handled.add(k);
     if (!serial) {
-      void post(chatId, step.id, { ok: false, output: "This browser cannot reach devices: it has no Web Serial support. Chrome and Edge do." });
+      void post(chatId, step.id, step.generationId, { ok: false, output: "This browser cannot reach devices: it has no Web Serial support. Chrome and Edge do." });
       return;
     }
-    void run({ chatId, callId: step.id, connectionId: step.connectionId, connection: step.connection || "the device", request: { tool: request.tool, arguments: request.arguments && typeof request.arguments === "object" ? request.arguments : {} } });
+    void run({ chatId, callId: step.id, generationId: step.generationId, connectionId: step.connectionId, connection: step.connection || "the device", request: { tool: request.tool, arguments: request.arguments && typeof request.arguments === "object" ? request.arguments : {} } });
   }
 
   async function restore(connections?: DeviceConnection[]) {

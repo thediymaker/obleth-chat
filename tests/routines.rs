@@ -822,7 +822,7 @@ async fn a_card_in_a_run_allows_the_tool_for_the_routine_from_now_on(pool: PgPoo
         &f.app,
         "POST",
         &format!("/api/conversations/{chat}/approvals"),
-        json!({"callId":"call_note","decision":"allow","routine":true}),
+        json!({"callId":"call_note","generationId":approval_generation(&f.pool, "call_note").await,"decision":"allow","routine":true}),
         &admin,
     )
     .await;
@@ -875,7 +875,7 @@ async fn a_card_in_a_run_allows_the_tool_for_the_routine_from_now_on(pool: PgPoo
         &f.app,
         "POST",
         &format!("/api/conversations/{plain}/approvals"),
-        json!({"callId":"call_note","decision":"allow","routine":true}),
+        json!({"callId":"call_note","generationId":approval_generation(&f.pool, "call_note").await,"decision":"allow","routine":true}),
         &admin,
     )
     .await;
@@ -884,7 +884,7 @@ async fn a_card_in_a_run_allows_the_tool_for_the_routine_from_now_on(pool: PgPoo
         &f.app,
         "POST",
         &format!("/api/conversations/{plain}/approvals"),
-        json!({"callId":"call_note","decision":"deny"}),
+        json!({"callId":"call_note","generationId":approval_generation(&f.pool, "call_note").await,"decision":"deny"}),
         &admin,
     )
     .await;
@@ -1152,4 +1152,13 @@ async fn renew_never_brings_the_end_date_closer(pool: PgPool) {
             "{body}"
         );
     }
+}
+
+/// The reply a step waiting for approval belongs to, as its card names it.
+async fn approval_generation(pool: &PgPool, call: &str) -> String {
+    sqlx::query_scalar("SELECT COALESCE((SELECT generation_id::text FROM tool_approvals WHERE call_id=$1 ORDER BY created_at DESC LIMIT 1), '00000000-0000-0000-0000-000000000000')")
+        .bind(call)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }

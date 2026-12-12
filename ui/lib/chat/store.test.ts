@@ -501,3 +501,17 @@ it("a project notebook's chat is the chat on screen; the notebook without one is
   expect(routeOf("/projects/p1/notebook")).toEqual({ page: "projects", id: "p1" });
   expect(routeOf("/projects/p1/code/c1")).toEqual({ page: "projects", id: "p1" });
 });
+
+describe("answering a step that waits for approval", () => {
+  it("names the reply the card was shown for, and settles only that reply's step", async () => {
+    const { store, calls } = setup({ "POST /api/conversations/c1/approvals": () => ({}) });
+    store.route = { page: "chat", id: "c1" };
+    const old = { id: "call_1", generationId: "g1", status: "awaiting" };
+    const current = { id: "call_1", generationId: "g2", status: "awaiting" };
+    store.active = conversation({ messages: [{ id: "a1", role: "assistant", content: "", status: "completed", activity: [old] }, { id: "a2", role: "assistant", content: "", status: "streaming", activity: [current] }] });
+    await store.decide("call_1", "chat", "g2");
+    expect(calls.at(-1)).toMatchObject({ path: "/api/conversations/c1/approvals", body: { callId: "call_1", generationId: "g2", decision: "allow", remember: true } });
+    expect(current.status).toBe("running");
+    expect(old.status).toBe("awaiting");
+  });
+});

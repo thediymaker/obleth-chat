@@ -1018,13 +1018,12 @@ async fn finish(s: &AppState, headers: &HeaderMap, input: CallbackInput) -> (Str
         return (settings, "expired");
     };
     let to = back_to(taken.return_to.as_deref());
-    let (to, outcome) = trade(
+    let outcome = trade(
         s,
         &connections,
         &user,
         &state,
         taken,
-        to,
         input.code,
         input.error,
     )
@@ -1044,21 +1043,20 @@ async fn trade(
     user: &Identity,
     state: &str,
     taken: SignIn,
-    to: String,
     code: Option<String>,
     error: Option<String>,
-) -> (String, &'static str) {
+) -> &'static str {
     if error.is_some() {
-        return (to, "cancelled");
+        return "cancelled";
     }
     let Some(code) = code.filter(|c| !c.is_empty() && c.len() <= 4096) else {
-        return (to, "failed");
+        return "failed";
     };
     let Ok(Some(app)) = connections.globus_app().await else {
-        return (to, "failed");
+        return "failed";
     };
     if app.connection != taken.connection_id || !app.enabled {
-        return (to, "failed");
+        return "failed";
     }
     let redirect = redirect_uri(s.auth.origin());
     let answer = connections
@@ -1080,16 +1078,16 @@ async fn trade(
                 error = answer["error"].as_str().unwrap_or(""),
                 "Globus did not trade a sign-in code for tokens"
             );
-            return (to, "failed");
+            return "failed";
         }
         Err(()) => {
             tracing::warn!("Globus could not be reached to trade a sign-in code");
-            return (to, "failed");
+            return "failed";
         }
     };
     let Some(transfer) = granted(&answer, TRANSFER_SERVER) else {
         tracing::warn!("Globus's answer to a sign-in carried no Transfer token");
-        return (to, "failed");
+        return "failed";
     };
     let auth = granted(&answer, AUTH_SERVER);
     let who = match &auth {
@@ -1132,11 +1130,11 @@ async fn trade(
             tokio::spawn(async move {
                 connections.globus_revoke(&app, &tokens).await;
             });
-            return (to, "failed");
+            return "failed";
         }
         Err(error) => {
             tracing::warn!("could not save a Globus sign-in: {error}");
-            return (to, "failed");
+            return "failed";
         }
     }
     // The tokens this trip replaced are of no more use: revoke the ones Globus did not
@@ -1159,7 +1157,7 @@ async fn trade(
             });
         }
     }
-    (to, "connected")
+    "connected"
 }
 
 /// Saves a sign-in's tokens in one transaction with the checks that its sign-in row is

@@ -452,8 +452,14 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
   const slides = marp ? slideOutline(known[paper.mainPath] ?? "") : [];
   const sections = marp ? slides.map((s) => ({ level: 1 as const, title: s.title, path: paper.mainPath, line: s.line, slide: s.index })) : outline(known, paper.mainPath, paper.folder, paper.kind === "slides");
 
-  const allComments = comments.data?.comments || [];
-  const { placed, changed } = open ? threadsOf(allComments, open.path, open.text) : { placed: [] as Thread[], changed: [] as Thread[] };
+  // Read again only when the text or the comments change, not on every render.
+  const commentList = comments.data?.comments;
+  const openPath = open?.path;
+  const openText = open?.text;
+  const { placed, changed } = useMemo(
+    () => (openPath !== undefined && openText !== undefined ? threadsOf(commentList || [], openPath, openText) : { placed: [] as Thread[], changed: [] as Thread[] }),
+    [commentList, openPath, openText],
+  );
   const marks: EditorMark[] = placed.filter((t) => !t.first.resolvedAt || t.first.id === active).map((t) => ({ id: t.first.id, from: t.range![0], to: t.range![1], active: t.first.id === active }));
   const last = st?.build ?? null;
   const problems = last?.problems || [];

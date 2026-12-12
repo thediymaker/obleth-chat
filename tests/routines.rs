@@ -13,7 +13,9 @@ use obleth_chat::{
     auth::{Auth, AuthConfig},
     connections::Connections,
     gateway::Gateway,
-    router, AppState,
+    router,
+    sandbox::{SandboxConfig, Sandboxes},
+    AppState,
 };
 use rsa::{pkcs8::EncodePrivateKey, RsaPrivateKey};
 use serde_json::{json, Value};
@@ -122,6 +124,12 @@ fn calls(list: &[(&str, &str, Value)]) -> Value {
 }
 
 async fn fixture(pool: PgPool) -> Fixture {
+    fixture_with(pool, false).await
+}
+
+/// `workspaces`: whether the person may have workspaces. Their Kubernetes API points
+/// nowhere, so none starts.
+async fn fixture_with(pool: PgPool, workspaces: bool) -> Fixture {
     let mcp_seen: Seen = Arc::default();
     let gateway_seen: Seen = Arc::default();
     let script: Script = Arc::new(Mutex::new(json!([])));
@@ -167,6 +175,34 @@ async fn fixture(pool: PgPool) -> Fixture {
     state.followups_enabled = false;
     // The mock listens on loopback, so private addresses are allowed here.
     state.connections = Some(Connections::new(pool.clone(), pem.as_bytes(), true).unwrap());
+    if workspaces {
+        let ca = std::env::temp_dir().join("obleth-routines-test-ca.pem");
+        std::fs::write(&ca, "").unwrap();
+        let token = std::env::temp_dir().join("obleth-routines-test-token");
+        std::fs::write(&token, "fixture-kube-token").unwrap();
+        std::env::set_var("OBLETH_CHAT_KUBE_API", "https://127.0.0.1:9");
+        std::env::set_var("OBLETH_CHAT_KUBE_CA_FILE", &ca);
+        std::env::set_var("OBLETH_CHAT_KUBE_TOKEN_FILE", &token);
+        let config = SandboxConfig {
+            namespace: "nowhere".into(),
+            image: "example.invalid/none".into(),
+            runtime_class: None,
+            storage_class: None,
+            storage: "1Gi".into(),
+            disk_limit: 1 << 30,
+            cpu_limit: "1".into(),
+            memory_limit: "1Gi".into(),
+            everyone: false,
+            slots: 8,
+            preview_domain: None,
+            preview_suffix: String::new(),
+            preview_scheme: "http".into(),
+            chat_origin: ORIGIN.into(),
+            idle: Duration::from_secs(3600),
+            retention: None,
+        };
+        state.sandboxes = Some(Sandboxes::new(config, pool.clone()).unwrap());
+    }
     Fixture {
         app: router(state, "branding".into()),
         pool,
@@ -1152,4 +1188,31 @@ async fn renew_never_brings_the_end_date_closer(pool: PgPool) {
             "{body}"
         );
     }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_run_with_workspace_off_never_starts_one_for_its_workers(pool: PgPool) {
+    let f = fixture_with(pool, true).await;
+    let admin = login(&f.app).await;
+    turn_on(&f, &admin).await;
+    sqlx::query("INSERT INTO model_profiles (model_id, name, worker) VALUES ('fixture-worker', 'Worker', TRUE)")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let id = make(&f, &admin, routine("Survey", "Survey the queue", false)).await;
+    let run = run_now(&f, &admin, &id).await;
+    assert_eq!(ended(&f.pool, run).await.0, "reported");
+    let request = f.gateway_seen.lock().unwrap()[0].clone();
+    let delegate = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "delegate")
+        .expect("workers are offered")
+        .clone();
+    let about = delegate["function"]["description"].as_str().unwrap();
+    assert!(about.contains("no tools or files"), "{about}");
+    assert!(delegate["function"]["parameters"]["properties"]
+        .get("repo")
+        .is_none());
 }

@@ -815,8 +815,10 @@ pub(crate) async fn launch_turn(
     // A conversation with a workspace gives the model its tools. Catalog metadata
     // often under-reports tool support, so the explicit workspace choice decides; a
     // model that cannot call tools answers without them or reports the error.
+    // A routine's run with Workspace off leaves the chat's workspace alone.
+    let no_workspace = matches!(&starter, Started::Routine(run) if !run.workspace);
     let workspace = match &s.sandboxes {
-        Some(sb) if sb.allowed(&user) => sb.get(user.id, id).await?,
+        Some(sb) if sb.allowed(&user) && !no_workspace => sb.get(user.id, id).await?,
         _ => None,
     };
     // Connection tools go to every chat whose model may call tools.
@@ -1496,7 +1498,9 @@ async fn run_generation(
             tools.push(code::tool_definition());
         }
     }
-    let may_launch = s.sandboxes.as_ref().is_some_and(|sb| sb.allowed(&user));
+    // Nor does such a run start one, for delegated work either.
+    let may_launch = s.sandboxes.as_ref().is_some_and(|sb| sb.allowed(&user))
+        && !routine.as_ref().is_some_and(|run| !run.workspace);
     let worker_files = if workspace.is_some() {
         agents::Files::Workspace
     } else if may_launch {

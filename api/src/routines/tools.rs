@@ -36,6 +36,9 @@ pub struct Run {
     pub zone: String,
     /// For a board pickup's run, the card it works.
     pub card: Option<RunCard>,
+    /// Whether the routine lets its runs use a workspace. With it off, a run neither
+    /// uses the chat's workspace nor starts one, delegation included.
+    pub workspace: bool,
 }
 
 /// The card a board pickup's run works.

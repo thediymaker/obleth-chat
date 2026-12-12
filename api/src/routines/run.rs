@@ -457,6 +457,7 @@ async fn load(pool: &PgPool, run: Uuid) -> Result<Option<Starting>, sqlx::Error>
                     handed: row.get("by_hand"),
                     instructions: row.get("prompt"),
                 }),
+            workspace: row.get("workspace"),
         },
         owner: row.get("owner_id"),
         prompt: row.get("prompt"),

@@ -33,6 +33,8 @@ export interface RequestOptions {
   stream?: boolean;
   /** Asks only for a newer copy than the one this names; see NOT_MODIFIED. */
   validator?: Validator;
+  /** How long to wait, in milliseconds, for a call the server takes longer over. */
+  timeout?: number;
 }
 
 async function responseError(response: Response): Promise<ApiError> {
@@ -72,7 +74,7 @@ export class ApiClient {
   request<T = any>(path: string, options: RequestOptions & { stream: true }): Promise<Response>;
   request<T = any>(path: string, options: RequestOptions & { validator: Validator }): Promise<T | typeof NOT_MODIFIED>;
   request<T = any>(path: string, options?: RequestOptions): Promise<T>;
-  async request<T = any>(path: string, { method = "GET", body, raw, contentType, signal, stream = false, validator }: RequestOptions = {}): Promise<T | Response | typeof NOT_MODIFIED> {
+  async request<T = any>(path: string, { method = "GET", body, raw, contentType, signal, stream = false, validator, timeout }: RequestOptions = {}): Promise<T | Response | typeof NOT_MODIFIED> {
     if (!path.startsWith("/api/")) throw new Error("API requests must use this origin.");
     const headers: Record<string, string> = { Accept: stream ? "text/event-stream" : "application/json" };
     if (raw !== undefined) headers["Content-Type"] = contentType || "application/octet-stream";
@@ -81,7 +83,7 @@ export class ApiClient {
     if (validator?.tag) headers["If-None-Match"] = validator.tag;
     const sessionSignal = this.sessionAbort.signal;
     const signals = [sessionSignal, ...(signal ? [signal] : [])];
-    if (!stream) signals.push(AbortSignal.timeout(raw !== undefined ? 600_000 : 30_000));
+    if (!stream) signals.push(AbortSignal.timeout(timeout ?? (raw !== undefined ? 600_000 : 30_000)));
     let response: Response;
     try {
       response = await this.fetcher(path, {

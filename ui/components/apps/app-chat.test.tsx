@@ -130,6 +130,21 @@ describe("AppChatPage", () => {
     expect(sessionStorage.length).toBe(0);
   });
 
+  it("sends only the newest turns that fit the request, and waits as long as the run may take", async () => {
+    const long = "x".repeat(30_000);
+    const saved = Array.from({ length: 4 }, (_, i) => [{ role: "user", content: `q${i} ${long}` }, { role: "assistant", content: `a${i} ${long}` }]).flat();
+    sessionStorage.setItem("obleth-chat:app-chat:u1:k7f3q2xm", JSON.stringify(saved));
+    replies = [{ runId: "r1", status: "completed", output: "ok", error: null }];
+    renderPage("assay-lab");
+    await userEvent.type(await screen.findByLabelText("Message Assay Lab"), "Next{Enter}");
+    await screen.findByText("ok");
+    const history = sent[0].history as { role: string; content: string }[];
+    expect(history.map((t) => t.content.slice(0, 2))).toEqual(["q3", "a3"]);
+    expect(new TextEncoder().encode(JSON.stringify(sent[0])).length).toBeLessThan(128 * 1024);
+    const options = request.mock.calls.find(([path]) => String(path).endsWith("/chat"))![1];
+    expect(options.timeout).toBeGreaterThan(300_000);
+  });
+
   it("shows a failed run with Retry, and leaves it out of the history", async () => {
     replies = [{ runId: "r1", status: "failed", output: null, error: "The model timed out" }, { runId: "r2", status: "completed", output: "Done", error: null }];
     renderPage("assay-lab");

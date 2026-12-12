@@ -105,7 +105,22 @@ export interface ChatReply {
 }
 export const appPageKey = (id: string) => ["apps", "page", id] as const;
 export const getAppPage = async (id: string) => (await api.request<{ app: AppPage }>(`${appPath(id)}/page`)).app;
-export const chatWithApp = (id: string, message: string, history: ChatTurn[]) => api.request<ChatReply>(`${appPath(id)}/chat`, { method: "POST", body: { message, history } });
+// The server lets a run go on for five minutes and finishes it even if the page stops
+// waiting, so the page waits that long too rather than invite a second run.
+const CHAT_TIMEOUT = 5 * 60_000 + 30_000;
+// The request body limit is 128 KiB and the server keeps at most 96 KiB of earlier turns.
+const MAX_BODY_BYTES = 120 * 1024;
+const MAX_HISTORY_BYTES = 96 * 1024;
+const bytes = (text: string) => new TextEncoder().encode(text).length;
+/** The most recent turns that fit, oldest dropped first, a question with its answer. */
+export function fitHistory(message: string, history: ChatTurn[]): ChatTurn[] {
+  let kept = history;
+  const size = () => kept.reduce((n, t) => n + bytes(t.content), 0);
+  while (kept.length && (size() > MAX_HISTORY_BYTES || bytes(JSON.stringify({ message, history: kept })) > MAX_BODY_BYTES)) kept = kept.slice(kept[0].role === "user" && kept[1]?.role === "assistant" ? 2 : 1);
+  return kept;
+}
+export const chatWithApp = (id: string, message: string, history: ChatTurn[]) =>
+  api.request<ChatReply>(`${appPath(id)}/chat`, { method: "POST", body: { message, history: fitHistory(message, history) }, timeout: CHAT_TIMEOUT });
 /** The chat page's address, from the app's code and its name. */
 export const chatPagePath = (app: { id: string; slug: string }) => `/a/${app.id}/${app.slug}`;
 

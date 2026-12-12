@@ -78,6 +78,18 @@ export function onBeforeSignOut(hook: () => Promise<unknown> | unknown) {
   };
 }
 
+/** Where a published app's page keeps its conversation for the tab, per person. */
+export const appChatStoragePrefix = "obleth-chat:app-chat:";
+// The next person to sign in on this tab must not find the last one's app conversations.
+function forgetAppChats() {
+  try {
+    const keys = Array.from({ length: sessionStorage.length }, (_, i) => sessionStorage.key(i)).filter((k): k is string => !!k?.startsWith(appChatStoragePrefix));
+    keys.forEach((k) => sessionStorage.removeItem(k));
+  } catch {
+    // Storage may be refused; then nothing was kept either.
+  }
+}
+
 const initial: SessionState = { phase: "loading", user: null, oidc: false, passwords: true, banner: null, error: "", notice: "" };
 
 export function SessionProvider({ children }: { children: React.ReactNode }) {
@@ -91,6 +103,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       epoch.current++;
       api.clearSession();
       queries.clear();
+      forgetAppChats();
       // A request left over from a session that has already ended says nothing new:
       // someone who signed out is not then told their session expired.
       setState((s) => (s.phase === "login" ? s : { ...s, phase: "login", user: null, error: "", notice }));

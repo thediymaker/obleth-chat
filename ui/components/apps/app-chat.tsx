@@ -16,7 +16,7 @@ import { ThemeToggle } from "@/components/theme-toggle";
 import { Button } from "@/components/ui/button";
 import { PersonAvatar } from "@/components/manage/kit";
 import { ApiError } from "@/lib/api";
-import { useUser } from "@/lib/session";
+import { appChatStoragePrefix, useUser } from "@/lib/session";
 import { appPageKey, type AppPage, chatPagePath, type ChatTurn, chatWithApp, getAppPage } from "./api";
 
 interface Entry extends ChatTurn {
@@ -37,19 +37,20 @@ export function replyText(output: unknown): string {
   return "```json\n" + JSON.stringify(output, null, 2) + "\n```";
 }
 
-const storageKey = (id: string) => `obleth-chat:app-chat:${id}`;
-function loadEntries(id: string): Entry[] {
+// Kept per person, so someone signing in on the same tab never sees another's conversation.
+const storageKey = (user: string, id: string) => `${appChatStoragePrefix}${user}:${id}`;
+function loadEntries(user: string, id: string): Entry[] {
   try {
-    const saved = JSON.parse(sessionStorage.getItem(storageKey(id)) || "[]");
+    const saved = JSON.parse(sessionStorage.getItem(storageKey(user, id)) || "[]");
     return Array.isArray(saved) ? saved.filter((e) => e && (e.role === "user" || e.role === "assistant") && typeof e.content === "string") : [];
   } catch {
     return [];
   }
 }
-function saveEntries(id: string, entries: Entry[]) {
+function saveEntries(user: string, id: string, entries: Entry[]) {
   try {
-    if (entries.length) sessionStorage.setItem(storageKey(id), JSON.stringify(entries));
-    else sessionStorage.removeItem(storageKey(id));
+    if (entries.length) sessionStorage.setItem(storageKey(user, id), JSON.stringify(entries));
+    else sessionStorage.removeItem(storageKey(user, id));
   } catch {
     // Private windows may refuse storage; the conversation still works until a reload.
   }
@@ -90,7 +91,7 @@ export function AppChatPage({ id, slug }: { id: string; slug?: string }) {
           text={(page.error as ApiError).status === 404 ? "It may not be published, or the address may be wrong. Ask the person who shared it." : (page.error as Error).message}
         />
       ) : (
-        <Conversation key={app!.id} app={app!} />
+        <Conversation app={app!} />
       )}
     </main>
   );
@@ -107,6 +108,19 @@ function Notice({ title, text }: { title: string; text?: string }) {
 
 function Conversation({ app }: { app: AppPage }) {
   const user = useUser();
+  return <Turns key={`${user.id}:${app.id}`} app={app} />;
+}
+
+function Turns({ app }: { app: AppPage }) {
+  const user = useUser();
+  // A reply that arrives after this person left the page (or signed out) is dropped.
+  const live = useRef(true);
+  useEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
   const [entries, setEntries] = useState<Entry[]>([]);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
@@ -115,7 +129,7 @@ function Conversation({ app }: { app: AppPage }) {
   const box = useRef<HTMLTextAreaElement>(null);
   const blocked = !app.message ? "This app has no text input, so it can’t take a chat message." : app.missing.length ? `This app also needs ${app.missing.join(", ")}, which a chat can’t give it. Call it through its API instead.` : "";
 
-  useEffect(() => setEntries(loadEntries(app.id)), [app.id]);
+  useEffect(() => setEntries(loadEntries(user.id, app.id)), [user.id, app.id]);
   useEffect(() => {
     end.current?.scrollIntoView?.({ block: "end" });
   }, [entries, busy]);
@@ -128,8 +142,9 @@ function Conversation({ app }: { app: AppPage }) {
   }, [busy]);
 
   function update(next: Entry[]) {
+    if (!live.current) return;
     setEntries(next);
-    saveEntries(app.id, next);
+    saveEntries(user.id, app.id, next);
   }
 
   async function send(message: string, before: Entry[]) {

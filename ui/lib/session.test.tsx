@@ -60,12 +60,16 @@ test("a sign-out the server did not take says so, hides the app and offers to tr
   expect(screen.queryByRole("heading", { name: "You are still signed in" })).toBeNull();
 });
 
-test("a sign-out the server answers shows the sign-in page", async () => {
+test("a sign-out the server answers shows the sign-in page and forgets the tab's app conversations", async () => {
   logout = () => Promise.resolve({});
+  sessionStorage.setItem("obleth-chat:app-chat:u1:k7f3q2xm", "[]");
+  sessionStorage.setItem("something-else", "kept");
   show();
   await userEvent.click(await screen.findByRole("button", { name: "Sign out" }));
   await waitFor(() => expect(fake.clearSession).toHaveBeenCalled());
   await act(async () => {});
   expect(screen.queryByText("Private chats")).toBeNull();
   expect(screen.queryByRole("heading", { name: "You are still signed in" })).toBeNull();
+  expect(sessionStorage.getItem("obleth-chat:app-chat:u1:k7f3q2xm")).toBeNull();
+  expect(sessionStorage.getItem("something-else")).toBe("kept");
 });

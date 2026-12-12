@@ -1311,6 +1311,42 @@ async fn managed_user(
     body
 }
 
+/// Another administrator whose only way in is an identity at a provider Chat no
+/// longer signs in with cannot stand in for the last one who can sign in.
+#[tokio::test]
+async fn the_last_admin_check_ignores_identities_at_a_provider_not_in_use() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let auth = Auth::new(db.pool.clone(), config()).await.unwrap();
+    let app = auth.router();
+    let (ac, at, admin) = sign_in(&app, "admin", PASSWORD).await;
+    let other = managed_user(&app, &ac, &at, "provider-admin", "admin", false).await;
+    let other = Uuid::parse_str(other["id"].as_str().unwrap()).unwrap();
+    sqlx::query("UPDATE users SET password_hash = NULL WHERE id = $1")
+        .bind(other)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO oidc_identities (issuer, subject, user_id) VALUES ('https://old-provider.example', 'gone', $1)")
+        .bind(other)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let path = format!("/api/admin/users/{}", admin["id"].as_str().unwrap());
+    let (status, _, body) = call(
+        &app,
+        "PATCH",
+        &path,
+        Some(ORIGIN),
+        Some(&ac),
+        Some(&at),
+        json!({"role":"user"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
 #[tokio::test]
 async fn account_role_changes_revoke_sessions_and_protect_the_last_admin() {
     let Some(db) = Database::new().await else {

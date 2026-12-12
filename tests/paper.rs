@@ -447,6 +447,31 @@ async fn a_paper_starts_with_text_given_for_it(pool: PgPool) {
 }
 
 /// A commit with a link in it, made the way a workspace's sync would send one.
+/// A paper offered with long text starts through the route, under the app's own body
+/// limit: LaTeX's backslashes double in JSON and other scripts take several bytes a
+/// character.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_paper_starts_with_long_text_through_the_route(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let p = project(&pool, &ana, &[]).await;
+    // As the whole app has it, for every route that sets no limit of its own.
+    let app = app(&pool)
+        .await
+        .layer(axum::extract::DefaultBodyLimit::max(128 * 1024));
+    let text = "\\section{Ελληνικά} 日本語の文章です。 \\emph{x}\n".repeat(2600);
+    assert!(text.len() > 150_000 && text.len() < write::MAX_TEXT);
+    let (status, made) = call(
+        &app,
+        &ana,
+        "POST",
+        &format!("/api/projects/{p}/papers"),
+        json!({"title": "Long", "template": "article", "text": text}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(git(&pool, p, &["show", "main:paper/main.tex"]).await, text);
+}
+
 async fn add_link(pool: &PgPool, project: Uuid, user: Uuid) {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {

@@ -9,7 +9,7 @@ vi.mock("@/lib/session", () => ({ useSession: () => ({ phase: "ready", isAdmin: 
 const calls = vi.hoisted(() => ({ project: "", request: vi.fn(), move: vi.fn(), start: vi.fn() }));
 vi.mock("@/lib/api", () => ({ api: { request: calls.request } }));
 vi.mock("@/components/projects/api", () => ({ conversationProjectId: async () => calls.project, moveChatToNewProject: calls.move }));
-vi.mock("@/components/paper/api", () => ({ paperKeys: { list: (id: string) => ["papers", id] }, startPaper: calls.start }));
+vi.mock("@/components/paper/api", () => ({ LIMITS: { text: 500_000, startBody: 4 * 1024 * 1024 }, paperKeys: { list: (id: string) => ["papers", id] }, startPaper: calls.start }));
 import { ChatStore } from "@/lib/chat/store";
 import type { Message } from "@/lib/chat/types";
 import { ChatStoreProvider } from "./chat-provider";
@@ -85,6 +85,27 @@ describe("PaperOffer", () => {
     expect(calls.start).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Start paper" })).toBeTruthy();
+  });
+
+  it("starts a large paper with text in other scripts, and stops one over the limit before the chat moves", async () => {
+    calls.project = "";
+    calls.move.mockResolvedValue({ id: "p9", name: "Big" });
+    // About 150 kB: LaTeX with backslashes, which JSON doubles, and Greek and CJK text.
+    const big = "\\section{Ελληνικά} 日本語の文章です。 \\emph{x}\n".repeat(2600);
+    expect(new TextEncoder().encode(big).length).toBeGreaterThan(150_000);
+    const first = card(replyWith({ ...suggestion, text: big, inProject: false }));
+    fireEvent.click(screen.getByRole("button", { name: "Start paper" }));
+    await waitFor(() => expect(first.send).toHaveBeenCalled());
+    expect(calls.start).toHaveBeenCalledWith("p9", expect.objectContaining({ text: big }));
+
+    calls.move.mockReset();
+    calls.start.mockClear();
+    const { send, toast } = card(replyWith({ ...suggestion, text: "ü".repeat(250_001), inProject: false }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Start paper" }).at(-1)!);
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.stringMatching(/too large to start here/)));
+    expect(calls.move).not.toHaveBeenCalled();
+    expect(calls.start).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("can be turned down, and is closed on an older reply", () => {

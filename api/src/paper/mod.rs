@@ -97,7 +97,14 @@ pub const MARP_FIGURE: (&str, &[u8]) = (
 
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/api/projects/{id}/papers", get(list).post(start))
+        .route(
+            "/api/projects/{id}/papers",
+            get(list)
+                .post(start)
+                // A new paper's text and references hold up to 500,000 bytes each,
+                // escaped in JSON.
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         .route(
             "/api/projects/{id}/papers/{paper}",
             get(read).patch(rename).delete(remove),

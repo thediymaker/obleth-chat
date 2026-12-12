@@ -4,7 +4,7 @@
 // tab of the chat's project, or of a new one the chat moves into.
 
 import { appKeys, createAppFromSuggestion, type AppSuggestion } from "@/components/apps/api";
-import { type DeckFormat, type Paper, paperKeys, startPaper, type TemplateId } from "@/components/paper/api";
+import { type DeckFormat, LIMITS, type Paper, paperKeys, startPaper, type TemplateId } from "@/components/paper/api";
 import { moveChatToNewProject } from "@/components/projects/api";
 import { api } from "@/lib/api";
 import type { ChatStore } from "@/lib/chat/store";
@@ -53,7 +53,20 @@ export const PAPER_STARTS: Record<string, string> = {
 export async function startSuggestedPaper(store: ChatStore, id: string, entry: ActivityEntry, chatProject: string): Promise<{ project: string; paper: Paper }> {
   const queries = store.queries!;
   const title = String(entry.title || "Paper");
-  const kind = entry.what === "slides" ? "slides" : "paper";
+  const kind: "paper" | "slides" = entry.what === "slides" ? "slides" : "paper";
+  const body = {
+    title,
+    kind,
+    template: entry.template as TemplateId | DeckFormat,
+    ...(entry.text ? { text: String(entry.text) } : {}),
+    ...(entry.references ? { references: String(entry.references) } : {}),
+  };
+  // Too large to start is found before the chat moves into a new project for it.
+  if (!entry.main) {
+    const bytes = (text?: string) => new TextEncoder().encode(text ?? "").length;
+    if (bytes(body.text) > LIMITS.text || bytes(body.references) > LIMITS.text || bytes(JSON.stringify(body)) > LIMITS.startBody)
+      throw new Error(`This ${kind === "slides" ? "deck" : "paper"} is too large to start here: its text and its references may be up to 500,000 bytes each.`);
+  }
   const project = chatProject || (await moveChatToNewProject(queries, id, { name: title.slice(0, 120), description: kind === "slides" ? "Slides started from a chat." : "A paper started from a chat.", color: "blue" })).id;
   let made: { paper: Paper };
   if (entry.main) {
@@ -61,13 +74,7 @@ export async function startSuggestedPaper(store: ChatStore, id: string, entry: A
     if (synced.state !== "synced") throw new Error("The sync stopped at changes made in both places. Settle them on this chat’s Git tab, then start it from the project’s Paper tab.");
     made = await startPaper(project, { title, kind, main: String(entry.main) });
   } else {
-    made = await startPaper(project, {
-      title,
-      kind,
-      template: entry.template as TemplateId | DeckFormat,
-      ...(entry.text ? { text: String(entry.text) } : {}),
-      ...(entry.references ? { references: String(entry.references) } : {}),
-    });
+    made = await startPaper(project, body);
   }
   queries.invalidateQueries({ queryKey: paperKeys.list(project) });
   queries.invalidateQueries({ queryKey: keys.projects });

@@ -178,11 +178,12 @@ pub fn quotations(statement: &str) -> Vec<String> {
 
 /// Where `quotation` is in `source`, word for word as the Notebook matches its
 /// quotations: the source, its page and section, and the passage around the words with
-/// the words marked. None when it is not there.
+/// the words marked. None when it is not there. The whole quotation is compared: only
+/// the passage shown is shortened.
 pub fn find(source: &Source, quotation: &str) -> Option<Value> {
-    let quotation: String = quotation.trim().chars().take(600).collect();
-    let (page, section) = quotes::Index::new(&source.text).find(&quotation)?;
-    let passage = passage(&source.text.passages, &quotation);
+    let quotation = quotation.trim();
+    let (page, section) = quotes::Index::new(&source.text).find(quotation)?;
+    let passage = passage(&source.text.passages, quotation);
     Some(json!({
         "quote": quotation,
         "source": {"kind": source.kind.as_str(), "id": source.text.document, "name": source.text.name,
@@ -566,6 +567,30 @@ mod tests {
         assert!(
             after.ends_with("…") && after.chars().count() < 260,
             "{after}"
+        );
+    }
+
+    #[test]
+    fn a_long_quotation_is_found_only_when_all_of_it_is_in_the_source() {
+        let lead = "The measured throughput stayed within two percent of the baseline. ".repeat(14);
+        let text = format!("{lead}Sales rose in June.");
+        let s = source("Long.pdf", &[(4, &text)]);
+        // The words differ only after the first 600 characters.
+        let wrong = format!("{lead}Sales fell in June.");
+        assert!(wrong.find("fell").unwrap() > 600);
+        assert!(find(&s, &wrong).is_none());
+        let (outcome, _) = settled("x", &[(wrong.clone(), None)], None).unwrap();
+        assert_eq!(outcome, Outcome::QuoteMissing);
+        // The whole quotation matches: found, and only the shown passage is shortened.
+        let right = format!("{lead}{lead}Sales rose in June.");
+        let text = format!("Before. {right} After.");
+        let s = source("Long.pdf", &[(4, &text)]);
+        let found = find(&s, &right).unwrap();
+        assert_eq!(found["quote"], right.trim());
+        let shown = found["passage"]["match"].as_str().unwrap();
+        assert!(
+            shown.ends_with('…') && shown.chars().count() == MAX_MATCH + 1,
+            "{shown}"
         );
     }
 

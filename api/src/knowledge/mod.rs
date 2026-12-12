@@ -1179,20 +1179,12 @@ impl Knowledge {
             .bind(source_url)
             .execute(&mut *tx)
             .await?;
-            tx.commit().await?;
-            Ok::<_, ApiError>(())
+            Ok::<_, ApiError>((tx, ()))
         }
         .await;
-        match recorded {
-            Ok(()) => {
-                self.queued().await;
-                Ok(doc)
-            }
-            Err(error) => {
-                files.discard(&placed).await;
-                Err(error)
-            }
-        }
+        files.settle(&placed, recorded).await?;
+        self.queued().await;
+        Ok(doc)
     }
 
     /// Replaces a web page's document with the page as it reads now: the same document,
@@ -1268,20 +1260,12 @@ impl Knowledge {
                     .execute(&mut *tx)
                     .await?;
             }
-            tx.commit().await?;
-            Ok::<_, ApiError>(())
+            Ok::<_, ApiError>((tx, ()))
         }
         .await;
-        match recorded {
-            Ok(()) => {
-                self.queued().await;
-                Ok(())
-            }
-            Err(error) => {
-                files.discard(&placed).await;
-                Err(error)
-            }
-        }
+        files.settle(&placed, recorded).await?;
+        self.queued().await;
+        Ok(())
     }
 }
 

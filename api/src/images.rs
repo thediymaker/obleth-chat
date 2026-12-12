@@ -142,29 +142,32 @@ async fn save(
         .await
         .map_err(|_| "storage is unavailable")?;
     // The insert checks the person's total in the same statement.
-    let inserted = sqlx::query(
-        "INSERT INTO generated_images(id, owner_id, conversation_id, mime_type, size, data, object_key)
-         SELECT $1, $2, $3, $4, $5, $6, $7
-         WHERE (SELECT COALESCE(SUM(size), 0) FROM generated_images WHERE owner_id = $2) + $5 <= $8",
-    )
-    .bind(id)
-    .bind(owner)
-    .bind(conversation)
-    .bind(mime)
-    .bind(size)
-    .bind(&placed.data)
-    .bind(&placed.key)
-    .bind(MAX_USER_BYTES)
-    .execute(&store.pool)
+    let written = async {
+        let mut tx = store.pool.begin().await?;
+        let done = sqlx::query(
+            "INSERT INTO generated_images(id, owner_id, conversation_id, mime_type, size, data, object_key)
+             SELECT $1, $2, $3, $4, $5, $6, $7
+             WHERE (SELECT COALESCE(SUM(size), 0) FROM generated_images WHERE owner_id = $2) + $5 <= $8",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(conversation)
+        .bind(mime)
+        .bind(size)
+        .bind(&placed.data)
+        .bind(&placed.key)
+        .bind(MAX_USER_BYTES)
+        .execute(&mut *tx)
+        .await
+        .inspect_err(|e| tracing::warn!("storing a generated image failed: {e}"))?;
+        Ok::<_, ApiError>((tx, done.rows_affected() > 0))
+    }
     .await;
-    let inserted = match inserted {
-        Ok(done) => done.rows_affected() > 0,
-        Err(e) => {
-            tracing::warn!("storing a generated image failed: {e}");
-            store.files.discard(&placed).await;
-            return Err("storage is unavailable");
-        }
+    let inserted = match store.files.settle(&placed, written).await {
+        Ok(inserted) => inserted,
+        Err(_) => return Err("storage is unavailable"),
     };
+    // Committed without a row: nothing names the object.
     if !inserted {
         store.files.discard(&placed).await;
         return Err("your 512 MB of generated images is full; delete older chats to make room");

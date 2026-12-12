@@ -360,11 +360,10 @@ impl Store {
             ));
         }
         if action == "delete" {
-            sqlx::query("DELETE FROM conversations WHERE owner_id=$1 AND id=ANY($2)")
-                .bind(owner)
-                .bind(ids)
-                .execute(&mut *tx)
-                .await?;
+            // One at a time as Delete does, so a temporary chat takes its pasted text.
+            for id in ids {
+                delete_in(&mut tx, owner, *id).await?;
+            }
         } else {
             sqlx::query("UPDATE conversations SET archived=$3,updated_at=clock_timestamp() WHERE owner_id=$1 AND id=ANY($2)").bind(owner).bind(ids).bind(action=="archive").execute(&mut *tx).await?;
         }

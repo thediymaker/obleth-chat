@@ -481,6 +481,36 @@ async fn deleting_a_temporary_chat_takes_the_text_pasted_into_it_and_nothing_els
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_temporary_chat_deleted_with_others_at_once_takes_its_pasted_text_too(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let alice = session(&pool, "user").await;
+    let kept = chat(&app, &alice, "Kept chat", false).await;
+    let temporary = chat(&app, &alice, "Temporary chat", true).await;
+    exchange(&pool, alice.id, kept, "otters").await;
+    exchange(&pool, alice.id, temporary, "beavers").await;
+    let pasted = upload(&app, &alice, "Pasted.txt", "A long pasted text.", true).await;
+    let uploaded = upload(&app, &alice, "notes.txt", "A file from disk.", false).await;
+    attach(&pool, temporary, pasted).await;
+    attach(&pool, temporary, uploaded).await;
+    // The bulk route takes any of the person's chats by id, a temporary one included.
+    let (status, body) = json_call(
+        &app,
+        &alice,
+        "POST",
+        "/api/conversations/bulk",
+        Some(json!({"ids":[kept, temporary],"action":"delete"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(!exists(&pool, kept).await && !exists(&pool, temporary).await);
+    assert!(
+        !file_exists(&pool, pasted).await,
+        "pasted only here: deleted"
+    );
+    assert!(file_exists(&pool, uploaded).await, "uploaded: kept");
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn leaving_while_a_reply_runs_stops_it_and_the_sweep_deletes_the_chat(pool: PgPool) {
     let app = fixture(&pool).await;
     let alice = session(&pool, "user").await;

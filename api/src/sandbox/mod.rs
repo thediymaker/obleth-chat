@@ -810,10 +810,16 @@ impl Sandboxes {
                 PodState::Pending => {}
             }
         }
-        sqlx::query("UPDATE sandbox_pods SET status='starting',error_message=NULL,starting_since=NOW() WHERE id=$1")
+        // A record the retention released meanwhile is not started: its volume is
+        // being deleted, and a new one would be deleted with it.
+        let starting = sqlx::query("UPDATE sandbox_pods SET status='starting',error_message=NULL,starting_since=NOW() WHERE id=$1")
             .bind(pod)
             .execute(&self.inner.pool)
-            .await?;
+            .await?
+            .rows_affected();
+        if starting == 0 {
+            bail!("the workspace was removed for being unused. Try again");
+        }
         kube.create("persistentvolumeclaims", &self.volume_manifest(slug))
             .await?;
         create_pod(
@@ -988,19 +994,22 @@ impl Sandboxes {
         self.chats_deleted(sandbox.owner_id).await
     }
 
-    /// Deletes a person's pod and volume. Only the retention an administrator set
-    /// comes here.
-    async fn destroy_pod(&self, id: Uuid, slug: &str) -> Result<()> {
-        let name = pod_name(slug);
-        self.inner.kube.delete("pods", &name).await?;
-        self.inner
-            .kube
-            .delete("persistentvolumeclaims", &name)
-            .await?;
-        sqlx::query("DELETE FROM sandbox_pods WHERE id=$1")
-            .bind(id)
-            .execute(&self.inner.pool)
-            .await?;
+    /// Releases a person's pod record past the retention an administrator set, only
+    /// while it is still unused that long, not starting or running, and no paper build
+    /// holds it, all in one statement so a wake that began meanwhile keeps it. Deleting
+    /// the record commits its release, and the reconciler removes the pod and volume
+    /// from that record.
+    async fn expire_pod(&self, id: Uuid, retention: Duration) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM sandbox_pods p WHERE id=$1 \
+             AND last_used_at<NOW()-make_interval(secs=>$2) \
+             AND status NOT IN ('starting','running') \
+             AND NOT EXISTS (SELECT 1 FROM paper_builds WHERE owner_id=p.owner_id AND status='running' AND claimed_until>NOW())",
+        )
+        .bind(id)
+        .bind(retention.as_secs() as f64)
+        .execute(&self.inner.pool)
+        .await?;
         Ok(())
     }
 
@@ -1025,14 +1034,14 @@ impl Sandboxes {
         let kube = &self.inner.kube;
         let idle = self.inner.config.idle.as_secs() as f64;
         if let Some(retention) = self.inner.config.retention {
-            let expired: Vec<(Uuid, String)> = sqlx::query_as(
-                "SELECT id,slug FROM sandbox_pods WHERE last_used_at<NOW()-make_interval(secs=>$1)",
+            let expired: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM sandbox_pods WHERE last_used_at<NOW()-make_interval(secs=>$1)",
             )
             .bind(retention.as_secs() as f64)
             .fetch_all(&mut *tx)
             .await?;
-            for (id, slug) in expired {
-                self.destroy_pod(id, &slug).await?;
+            for id in expired {
+                self.expire_pod(id, retention).await?;
             }
         }
         let idle_pods: Vec<(Uuid, String)> = sqlx::query_as("SELECT id,slug FROM sandbox_pods WHERE status IN ('running','error') AND last_used_at<NOW()-make_interval(secs=>$1)")

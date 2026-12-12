@@ -1872,6 +1872,46 @@ async fn a_set_retention_deletes_a_volume_unused_that_long(pool: PgPool) {
     assert_eq!(pods, 0);
 }
 
+/// A retention never takes a volume whose workspace is waking: the start in progress
+/// keeps it, though the last use is older than the retention.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_set_retention_keeps_a_volume_while_its_workspace_starts(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    kube.set_volumes(&[POD_SLUG]);
+    let (app, sandboxes) = app_retaining(
+        pool.clone(),
+        Some(DOMAIN),
+        Some(kube.clone()),
+        Some(Duration::from_secs(7 * 86400)),
+    )
+    .await;
+    login(&app).await;
+    workspace(&pool, 3000, "starting").await;
+    unused_for_a_month(&pool).await;
+    sqlx::query("UPDATE sandbox_pods SET starting_since=NOW()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let passed = reconcile_until(&sandboxes, || {
+        kube.seen()
+            .iter()
+            .any(|r| r == "GET /api/v1/namespaces/nowhere/persistentvolumeclaims")
+    })
+    .await;
+    assert!(passed, "{:?}", kube.seen());
+    assert_eq!(kube.volumes(), [POD_SLUG], "{:?}", kube.seen());
+    let released: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sandbox_volumes_released")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(released, 0);
+    let pods: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sandbox_pods")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(pods, 1);
+}
+
 /// A volume Chat's database has no record of is left alone: a database restored from
 /// an older backup, or a new one in a namespace already in use, must not cost people
 /// their files. A pod without a record holds nothing and still goes.

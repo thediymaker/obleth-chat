@@ -815,7 +815,7 @@ async fn read_only_tools_run_and_actions_wait_for_allow(pool: PgPool) {
         &f.app,
         "POST",
         &format!("/api/conversations/{id}/approvals"),
-        json!({"callId":"call_submit","decision":"allow"}),
+        json!({"callId":"call_submit","generationId":approval_generation(&pool, "call_submit").await,"decision":"allow"}),
         &other,
     )
     .await;
@@ -847,7 +847,7 @@ async fn read_only_tools_run_and_actions_wait_for_allow(pool: PgPool) {
         &f.app,
         "POST",
         &format!("/api/conversations/{id}/approvals"),
-        json!({"callId":"call_submit","decision":"allow"}),
+        json!({"callId":"call_submit","generationId":approval_generation(&pool, "call_submit").await,"decision":"allow"}),
         &admin,
     )
     .await;
@@ -1026,6 +1026,56 @@ async fn auto_mode_nudges_a_turn_that_stopped_until_the_person_stops_it(pool: Pg
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn an_answer_counts_only_for_the_reply_its_card_was_shown_for(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = login(&f.app, "test-admin").await;
+    let (id, stream) = start_turn(&f, &admin).await;
+    pending(&pool).await;
+    // A card of an earlier reply with the same call id, left open in another tab.
+    let (status, _) = call(
+        &f.app,
+        "POST",
+        &format!("/api/conversations/{id}/approvals"),
+        json!({"callId":"call_submit","generationId":Uuid::new_v4(),"decision":"allow","remember":true}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (undecided, grants): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM tool_approvals WHERE decision IS NULL), (SELECT COUNT(*) FROM tool_grants)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((undecided, grants), (1, 0));
+    // Without naming the reply, an answer is refused.
+    let (status, _) = call(
+        &f.app,
+        "POST",
+        &format!("/api/conversations/{id}/approvals"),
+        json!({"callId":"call_submit","decision":"allow"}),
+        &admin,
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}");
+    // The card's own reply: the step runs on.
+    let (status, _) = call(
+        &f.app,
+        "POST",
+        &format!("/api/conversations/{id}/approvals"),
+        json!({"callId":"call_submit","generationId":approval_generation(&pool, "call_submit").await,"decision":"deny"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let text = tokio::time::timeout(Duration::from_secs(20), stream)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(text.contains("\"status\":\"declined\""));
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn declined_actions_do_not_run(pool: PgPool) {
     let f = fixture(pool.clone()).await;
     let admin = login(&f.app, "test-admin").await;
@@ -1035,7 +1085,7 @@ async fn declined_actions_do_not_run(pool: PgPool) {
         &f.app,
         "POST",
         &format!("/api/conversations/{id}/approvals"),
-        json!({"callId":"call_submit","decision":"deny"}),
+        json!({"callId":"call_submit","generationId":approval_generation(&pool, "call_submit").await,"decision":"deny"}),
         &admin,
     )
     .await;
@@ -1147,7 +1197,7 @@ async fn allow_for_this_chat_skips_later_questions_for_that_tool_only(pool: PgPo
         &f.app,
         "POST",
         &format!("/api/conversations/{id}/approvals"),
-        json!({"callId":"call_submit","decision":"allow","remember":true}),
+        json!({"callId":"call_submit","generationId":approval_generation(&pool, "call_submit").await,"decision":"allow","remember":true}),
         &admin,
     )
     .await;
@@ -1199,7 +1249,7 @@ async fn allow_for_this_chat_skips_later_questions_for_that_tool_only(pool: PgPo
         &f.app,
         "POST",
         &format!("/api/conversations/{other}/approvals"),
-        json!({"callId":"call_submit","decision":"deny"}),
+        json!({"callId":"call_submit","generationId":approval_generation(&pool, "call_submit").await,"decision":"deny"}),
         &admin,
     )
     .await;
@@ -1384,7 +1434,7 @@ async fn a_shared_mcp_server_can_take_each_persons_own_token(pool: PgPool) {
         &f.app,
         "POST",
         &format!("/api/conversations/{conversation}/approvals"),
-        json!({"callId":waiting,"decision":"deny"}),
+        json!({"callId":waiting,"generationId":approval_generation(&pool, &waiting).await,"decision":"deny"}),
         &admin,
     )
     .await;
@@ -1558,7 +1608,7 @@ async fn a_shared_slurm_cluster_runs_jobs_with_each_persons_own_token(pool: PgPo
         &f.app,
         "POST",
         &format!("/api/conversations/{chat}/approvals"),
-        json!({"callId":"call_submit","decision":"allow"}),
+        json!({"callId":"call_submit","generationId":approval_generation(&pool, "call_submit").await,"decision":"allow"}),
         &admin,
     )
     .await;
@@ -1781,7 +1831,7 @@ async fn a_slurm_cluster_brings_job_output_back(pool: PgPool) {
         &f.app,
         "POST",
         &format!("/api/conversations/{chat}/approvals"),
-        json!({"callId":"call_submit","decision":"allow"}),
+        json!({"callId":"call_submit","generationId":approval_generation(&pool, "call_submit").await,"decision":"allow"}),
         &admin,
     )
     .await;
@@ -1859,7 +1909,7 @@ async fn a_slurm_cluster_brings_job_output_back(pool: PgPool) {
         &f.app,
         "POST",
         &format!("/api/conversations/{padded}/approvals"),
-        json!({"callId":"call_padded","decision":"allow"}),
+        json!({"callId":"call_padded","generationId":approval_generation(&pool, "call_padded").await,"decision":"allow"}),
         &admin,
     )
     .await;
@@ -2268,7 +2318,7 @@ async fn thoughts_are_placed_between_steps_and_notes_steer_the_next_step(pool: P
         &f.app,
         "POST",
         &format!("/api/conversations/{id}/approvals"),
-        json!({"callId":"call_submit","decision":"allow"}),
+        json!({"callId":"call_submit","generationId":approval_generation(&pool, "call_submit").await,"decision":"allow"}),
         &admin,
     )
     .await;
@@ -2767,11 +2817,25 @@ async fn device_tools_are_carried_out_by_the_persons_browser(pool: PgPool) {
         activity[0]["request"],
         json!({"tool":"read","arguments":{"waitMs":10}})
     );
+    // The step names its reply, and a result for another reply's call of that id is refused.
+    assert_eq!(
+        activity[0]["generationId"],
+        device_generation(&pool, "call_read").await
+    );
     let (status, _) = call(
         &f.app,
         "POST",
         &format!("/api/conversations/{id}/device-calls/call_read"),
-        json!({"ok":true,"output":"ready>\r\n","detail":"7 bytes"}),
+        json!({"generationId":Uuid::new_v4(),"ok":true,"output":"stale"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(
+        &f.app,
+        "POST",
+        &format!("/api/conversations/{id}/device-calls/call_read"),
+        json!({"generationId":device_generation(&pool, "call_read").await,"ok":true,"output":"ready>\r\n","detail":"7 bytes"}),
         &admin,
     )
     .await;
@@ -2780,7 +2844,7 @@ async fn device_tools_are_carried_out_by_the_persons_browser(pool: PgPool) {
         &f.app,
         "POST",
         &format!("/api/conversations/{id}/device-calls/call_read"),
-        json!({"ok":true,"output":"again"}),
+        json!({"generationId":device_generation(&pool, "call_read").await,"ok":true,"output":"again"}),
         &admin,
     )
     .await;
@@ -2804,7 +2868,7 @@ async fn device_tools_are_carried_out_by_the_persons_browser(pool: PgPool) {
         &f.app,
         "POST",
         &format!("/api/conversations/{id}/approvals"),
-        json!({"callId":"call_write","decision":"allow"}),
+        json!({"callId":"call_write","generationId":approval_generation(&pool, "call_write").await,"decision":"allow"}),
         &admin,
     )
     .await;
@@ -2816,7 +2880,7 @@ async fn device_tools_are_carried_out_by_the_persons_browser(pool: PgPool) {
         &f.app,
         "POST",
         &format!("/api/conversations/{id}/device-calls/call_write"),
-        json!({"ok":true,"output":"Sent 3 bytes"}),
+        json!({"generationId":device_generation(&pool, "call_write").await,"ok":true,"output":"Sent 3 bytes"}),
         &admin,
     )
     .await;
@@ -2995,7 +3059,7 @@ async fn secrets_are_named_to_the_model_and_opened_only_by_the_owners_browser(po
         &f.app,
         "POST",
         &format!("/api/conversations/{id}/device-calls/call_l"),
-        json!({"ok":true,"output":"Signed in as debian."}),
+        json!({"generationId":device_generation(&pool, "call_l").await,"ok":true,"output":"Signed in as debian."}),
         &admin,
     )
     .await;
@@ -3254,7 +3318,7 @@ async fn a_slurm_cluster_reaches_files_through_a_session_job(pool: PgPool) {
         &f.app,
         "POST",
         &format!("/api/conversations/{chat}/approvals"),
-        json!({"callId":"call_write","decision":"allow"}),
+        json!({"callId":"call_write","generationId":approval_generation(&pool, "call_write").await,"decision":"allow"}),
         &admin,
     )
     .await;
@@ -3516,7 +3580,7 @@ async fn a_decision_lets_a_change_the_person_asked_for_run_unasked(pool: PgPool)
         &f.app,
         "POST",
         &format!("/api/conversations/{doubt}/approvals"),
-        json!({"callId":"call_doubt","decision":"deny"}),
+        json!({"callId":"call_doubt","generationId":approval_generation(&pool, "call_doubt").await,"decision":"deny"}),
         &admin,
     )
     .await;
@@ -3541,7 +3605,7 @@ async fn a_decision_lets_a_change_the_person_asked_for_run_unasked(pool: PgPool)
         &f.app,
         "POST",
         &format!("/api/conversations/{trash}/approvals"),
-        json!({"callId":"call_trash","decision":"deny"}),
+        json!({"callId":"call_trash","generationId":approval_generation(&pool, "call_trash").await,"decision":"deny"}),
         &admin,
     )
     .await;
@@ -3610,7 +3674,7 @@ async fn a_decision_lets_a_change_the_person_asked_for_run_unasked(pool: PgPool)
         &f.app,
         "POST",
         &format!("/api/conversations/{provisional}/approvals"),
-        json!({"callId":"call_provisional","decision":"deny"}),
+        json!({"callId":"call_provisional","generationId":approval_generation(&pool, "call_provisional").await,"decision":"deny"}),
         &admin,
     )
     .await;
@@ -3627,7 +3691,7 @@ async fn a_decision_lets_a_change_the_person_asked_for_run_unasked(pool: PgPool)
         &f.app,
         "POST",
         &format!("/api/conversations/{quiet}/approvals"),
-        json!({"callId":"call_quiet","decision":"deny"}),
+        json!({"callId":"call_quiet","generationId":approval_generation(&pool, "call_quiet").await,"decision":"deny"}),
         &admin,
     )
     .await;
@@ -3732,7 +3796,7 @@ async fn a_decision_lets_a_change_the_person_asked_for_run_unasked(pool: PgPool)
         &f.app,
         "POST",
         &format!("/api/conversations/{off}/approvals"),
-        json!({"callId":"call_off","decision":"allow"}),
+        json!({"callId":"call_off","generationId":approval_generation(&pool, "call_off").await,"decision":"allow"}),
         &admin,
     )
     .await;
@@ -3968,4 +4032,22 @@ async fn a_wakeup_sent_on_one_replica_wakes_a_wait_on_another(pool: PgPool) {
     // A wait with nothing coming ends by itself.
     assert!(!there.wait("call:y", Duration::from_millis(100)).await);
     shutdown.cancel();
+}
+
+/// The reply a step waiting for approval belongs to, as its card names it.
+async fn approval_generation(pool: &PgPool, call: &str) -> String {
+    sqlx::query_scalar("SELECT COALESCE((SELECT generation_id::text FROM tool_approvals WHERE call_id=$1 ORDER BY created_at DESC LIMIT 1), '00000000-0000-0000-0000-000000000000')")
+        .bind(call)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The reply a device call belongs to, as the browser names it with the result.
+async fn device_generation(pool: &PgPool, call: &str) -> String {
+    sqlx::query_scalar("SELECT COALESCE((SELECT generation_id::text FROM device_calls WHERE call_id=$1 ORDER BY created_at DESC LIMIT 1), '00000000-0000-0000-0000-000000000000')")
+        .bind(call)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }

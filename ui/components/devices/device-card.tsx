@@ -9,6 +9,7 @@
 import { Cpu } from "lucide-react";
 import { useState } from "react";
 import { useChat } from "@/components/chat/chat-provider";
+import { HeldFollowUp } from "@/components/chat/question-cards";
 import { AddDeviceDialog, type Picked } from "@/components/devices/devices-page";
 import { Button } from "@/components/ui/button";
 import type { Message } from "@/lib/chat/types";
@@ -19,6 +20,8 @@ export function DeviceCard({ m, index, isLast, streaming }: { m: Message; index:
   const store = useChat();
   const [picked, setPicked] = useState<Picked | null>(null);
   const [error, setError] = useState("");
+  // The chat the device was asked for in: its follow-up goes there and nowhere else.
+  const [chat, setChat] = useState("");
   if (m.role !== "assistant") return null;
   const request = (Array.isArray(m.activity) ? m.activity : []).find((e) => e.kind === "device-request");
   if (!request) return null;
@@ -28,6 +31,14 @@ export function DeviceCard({ m, index, isLast, streaming }: { m: Message; index:
   const open = isLast && m.status === "completed" && !streaming;
   const name = String(request.name || "").trim();
 
+  if (store.heldFollowUps.has(`${key}:device`))
+    return (
+      <HeldFollowUp icon={Cpu} k={`${key}:device`}>
+        <p>
+          <strong className="font-medium">Device</strong> Attached for your chats.
+        </p>
+      </HeldFollowUp>
+    );
   if (offer === "done")
     return (
       <div className="mt-3 flex gap-2.5 rounded-lg border px-3 py-2.5 text-md">
@@ -74,6 +85,7 @@ export function DeviceCard({ m, index, isLast, streaming }: { m: Message; index:
             disabled={busy || !supported}
             onClick={async () => {
               setError("");
+              setChat(store.active?.id || "");
               bridge.setOffer(key, "busy");
               try {
                 setPicked(await bridge.pick());
@@ -98,7 +110,7 @@ export function DeviceCard({ m, index, isLast, streaming }: { m: Message; index:
           store.run(async () => {
             setPicked(null);
             bridge.setOffer(key, "done");
-            if (isLast) await store.send(`${item.name} is attached. Go ahead.`);
+            if (isLast && chat) await store.followUp(`${key}:device`, chat, `${item.name} is attached. Go ahead.`);
           })
         }
       />

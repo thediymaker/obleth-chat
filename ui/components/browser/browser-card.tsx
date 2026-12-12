@@ -8,6 +8,7 @@
 
 import { Globe, Hand } from "lucide-react";
 import { useChat } from "@/components/chat/chat-provider";
+import { HeldFollowUp } from "@/components/chat/question-cards";
 import { Button } from "@/components/ui/button";
 import { useBranding } from "@/lib/branding-context";
 import type { Message } from "@/lib/chat/types";
@@ -57,7 +58,15 @@ export function BrowserCard({ m, index, isLast, streaming }: { m: Message; index
 
   let requestCard: React.ReactNode = null;
   if (request) {
-    if (on || offer === "done")
+    if (store.heldFollowUps.has(`${key}:browser`))
+      requestCard = (
+        <HeldFollowUp icon={Globe} k={`${key}:browser`}>
+          <p>
+            <strong className="font-medium">Browser</strong> Turned on for this chat.
+          </p>
+        </HeldFollowUp>
+      );
+    else if (on || offer === "done")
       requestCard = (
         <Closed icon={Globe}>
           <p>
@@ -100,7 +109,7 @@ export function BrowserCard({ m, index, isLast, streaming }: { m: Message; index
                       throw error;
                     }
                     bridge.setOffer(key, "done");
-                    await store.send("The browser is on. Go ahead.");
+                    await store.followUp(`${key}:browser`, id, "The browser is on. Go ahead.");
                   })
                 }
               >
@@ -118,7 +127,13 @@ export function BrowserCard({ m, index, isLast, streaming }: { m: Message; index
   let handoffCard: React.ReactNode = null;
   if (handoff) {
     const waiting = open && on && c.controller === "user";
-    handoffCard = waiting ? (
+    handoffCard = store.heldFollowUps.has(`${key}:handoff`) ? (
+      <HeldFollowUp icon={Hand} k={`${key}:handoff`}>
+        <p>
+          <strong className="font-medium">Browser</strong> Handed back.
+        </p>
+      </HeldFollowUp>
+    ) : waiting ? (
       <Card
         icon={Hand}
         label="Your turn in the browser"
@@ -134,7 +149,8 @@ export function BrowserCard({ m, index, isLast, streaming }: { m: Message; index
               onClick={() =>
                 store.run(async () => {
                   await bridge.setController(id, "model");
-                  if (!store.streaming) await store.send("I’m done in the browser. Carry on.");
+                  // A reply already running in this chat sees the hand-back by itself.
+                  if (!(store.active?.id === id && store.streaming)) await store.followUp(`${key}:handoff`, id, "I’m done in the browser. Carry on.");
                 })
               }
             >

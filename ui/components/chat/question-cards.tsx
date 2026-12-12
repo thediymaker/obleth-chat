@@ -75,6 +75,24 @@ function Closed({ icon: Icon, children, className }: { icon: typeof Terminal; ch
     </div>
   );
 }
+/** An offer whose setup finished after the person left its chat: its message to the
+ *  chat went nowhere and waits here until they send it. */
+export function HeldFollowUp({ icon, k, children }: { icon: typeof Terminal; k: string; children: React.ReactNode }) {
+  const store = useChatStore();
+  const held = store.heldFollowUps.get(k);
+  if (!held) return null;
+  return (
+    <Closed icon={icon}>
+      {children}
+      <p className="text-faint">Set up. The message telling the chat was not sent yet.</p>
+      <p>
+        <Button size="sm" disabled={store.streaming} onClick={() => store.run(() => store.followUp(k, held.conversation, held.text))}>
+          Send it
+        </Button>
+      </p>
+    </Closed>
+  );
+}
 function Offer({ icon: Icon, label, title, children, busy, busyLabel, acceptLabel, onAccept, onDismiss }: { icon: typeof Terminal; label: string; title: React.ReactNode; children: React.ReactNode; busy: boolean; busyLabel: string; acceptLabel: string; onAccept: () => void; onDismiss: () => void }) {
   return (
     <section className="mt-3 flex flex-wrap gap-3 rounded-lg border bg-card p-3" aria-label={label}>
@@ -278,6 +296,15 @@ export function WorkspaceOffer({ m, index }: { m: Message; index: number }) {
   if (!entry) return null;
   const id = store.active?.id;
   const isLast = index === (store.active?.messages?.length || 0) - 1;
+  const heldKey = `${key}:workspace`;
+  if (store.heldFollowUps.has(heldKey))
+    return (
+      <HeldFollowUp icon={Terminal} k={heldKey}>
+        <p>
+          <strong className="font-medium">Workspace</strong> Turned on for this chat.
+        </p>
+      </HeldFollowUp>
+    );
   if ((id && store.workspace.has(id)) || offer === "done")
     return (
       <Closed icon={Terminal}>
@@ -315,7 +342,7 @@ export function WorkspaceOffer({ m, index }: { m: Message; index: number }) {
             throw error;
           }
           setOffer("done");
-          store.send("The workspace is on. Go ahead.");
+          await store.followUp(heldKey, id, "The workspace is on. Go ahead.");
         })
       }
     >
@@ -395,14 +422,22 @@ export function ModelOffer({ m, index }: { m: Message; index: number }) {
 export function ResearchOffer({ m, index }: { m: Message; index: number }) {
   const store = useChatStore();
   const entry = suggestionOf(m);
-  const [offer, setOffer] = useOffer(store, keyOf(m, index));
+  const key = keyOf(m, index);
+  const [offer, setOffer] = useOffer(store, key);
   if (!entry) return null;
   const isLast = index === (store.active?.messages?.length || 0) - 1;
+  const heldKey = `${key}:research`;
   const goal = (
     <p>
       <strong className="font-medium">Research</strong> {entry.goal || "Suggested research."}
     </p>
   );
+  if (store.heldFollowUps.has(heldKey))
+    return (
+      <HeldFollowUp icon={FlaskConical} k={heldKey}>
+        {goal}
+      </HeldFollowUp>
+    );
   if (offer === "done")
     return (
       <Closed icon={FlaskConical}>
@@ -438,7 +473,7 @@ export function ResearchOffer({ m, index }: { m: Message; index: number }) {
             throw error;
           }
           setOffer("done");
-          store.send(`Let's set this up as research. The goal: ${entry.goal}${entry.metric ? ` Measured by ${entry.metric}.` : ""}`);
+          await store.followUp(heldKey, id, `Let's set this up as research. The goal: ${entry.goal}${entry.metric ? ` Measured by ${entry.metric}.` : ""}`);
         })
       }
     >
@@ -459,11 +494,18 @@ export function AppOffer({ m, index }: { m: Message; index: number }) {
   const { made } = stateOf(store);
   const project = made.get(key);
   const isLast = index === (store.active?.messages?.length || 0) - 1;
+  const heldKey = `${key}:app`;
   const name = (
     <p>
       <strong className="font-medium">App</strong> {entry.name || "Suggested app."}
     </p>
   );
+  if (store.heldFollowUps.has(heldKey))
+    return (
+      <HeldFollowUp icon={Box} k={heldKey}>
+        {name}
+      </HeldFollowUp>
+    );
   if (project)
     return (
       <Closed icon={Box}>
@@ -507,7 +549,7 @@ export function AppOffer({ m, index }: { m: Message; index: number }) {
           }
           made.set(key, result.project);
           setOffer("done");
-          store.send(`I created the app “${entry.name}”${result.collection ? `, with the collection “${result.collection}” for its documents` : ""}. What should I do next?`);
+          await store.followUp(heldKey, id, `I created the app “${entry.name}”${result.collection ? `, with the collection “${result.collection}” for its documents` : ""}. What should I do next?`);
         })
       }
     >
@@ -581,6 +623,7 @@ export function PaperOffer({ m, index }: { m: Message; index: number }) {
   const { made } = stateOf(store);
   const where = made.get(key);
   const isLast = index === (store.active?.messages?.length || 0) - 1;
+  const heldKey = `${key}:paper`;
   const slides = entry.what === "slides";
   const what = slides ? "slides" : "paper";
   const title = (
@@ -588,6 +631,12 @@ export function PaperOffer({ m, index }: { m: Message; index: number }) {
       <strong className="font-medium">{slides ? "Slides" : "Paper"}</strong> {entry.title || (slides ? "Suggested slides." : "Suggested paper.")}
     </p>
   );
+  if (store.heldFollowUps.has(heldKey))
+    return (
+      <HeldFollowUp icon={ScrollText} k={heldKey}>
+        {title}
+      </HeldFollowUp>
+    );
   if (where)
     return (
       <Closed icon={ScrollText}>
@@ -631,7 +680,7 @@ export function PaperOffer({ m, index }: { m: Message; index: number }) {
           }
           made.set(key, `/projects/${encodeURIComponent(result.project)}/paper?paper=${encodeURIComponent(result.paper.id)}`);
           setOffer("done");
-          store.send(`I started the ${what} “${result.paper.title}”. It is on the project’s Paper tab now.`);
+          await store.followUp(heldKey, id, `I started the ${what} “${result.paper.title}”. It is on the project’s Paper tab now.`);
         })
       }
     >
@@ -667,11 +716,18 @@ function ProjectOfferCard({ m, index }: { m: Message; index: number }) {
   const { made } = stateOf(store);
   const project = made.get(key);
   const isLast = index === (store.active?.messages?.length || 0) - 1;
+  const heldKey = `${key}:project`;
   const name = (
     <p>
       <strong className="font-medium">Project</strong> {entry.name || "Suggested project."}
     </p>
   );
+  if (store.heldFollowUps.has(heldKey))
+    return (
+      <HeldFollowUp icon={Folder} k={heldKey}>
+        {name}
+      </HeldFollowUp>
+    );
   if (project || current)
     return (
       <Closed icon={Folder}>
@@ -715,7 +771,7 @@ function ProjectOfferCard({ m, index }: { m: Message; index: number }) {
         onMoved={(p) => {
           made.set(key, p.id);
           setOffer("done");
-          store.send(`I started the project “${p.name}” for this chat. Go ahead.`);
+          void store.followUp(heldKey, id, `I started the project “${p.name}” for this chat. Go ahead.`);
         }}
       />
     </>

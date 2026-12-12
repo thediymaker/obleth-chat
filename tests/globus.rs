@@ -1251,7 +1251,7 @@ async fn a_transfer_waits_for_allow_and_a_lost_answer_is_sent_again_with_the_sam
         &f.app,
         "POST",
         &format!("/api/conversations/{chat}/approvals"),
-        json!({"callId":"call_move","decision":"allow"}),
+        json!({"callId":"call_move","generationId":approval_generation(&pool, "call_move").await,"decision":"allow"}),
         &ada,
     )
     .await;
@@ -1431,7 +1431,7 @@ async fn cancel_waits_for_allow_and_wait_ends_when_the_transfer_does(pool: PgPoo
         &f.app,
         "POST",
         &format!("/api/conversations/{chat}/approvals"),
-        json!({"callId":"call_cancel","decision":"allow"}),
+        json!({"callId":"call_cancel","generationId":approval_generation(&pool, "call_cancel").await,"decision":"allow"}),
         &ada,
     )
     .await;
@@ -1796,4 +1796,13 @@ async fn a_transfer_card_asked_after_globus_was_taken_off_says_globus_is_no_long
         gone["error"]["message"],
         "Globus is no longer set up on this server"
     );
+}
+
+/// The reply a step waiting for approval belongs to, as its card names it.
+async fn approval_generation(pool: &PgPool, call: &str) -> String {
+    sqlx::query_scalar("SELECT COALESCE((SELECT generation_id::text FROM tool_approvals WHERE call_id=$1 ORDER BY created_at DESC LIMIT 1), '00000000-0000-0000-0000-000000000000')")
+        .bind(call)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }

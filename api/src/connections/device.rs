@@ -378,6 +378,8 @@ pub async fn pending(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Result_ {
+    /// The reply the call belongs to: call ids repeat across replies.
+    generation_id: Uuid,
     ok: bool,
     #[serde(default)]
     output: String,
@@ -394,11 +396,12 @@ pub async fn resolve(
 ) -> Result<StatusCode, ApiError> {
     let user = s.auth.require(&headers, true).await?;
     let tool: Option<String> = sqlx::query_scalar(
-        "SELECT tool_name FROM device_calls WHERE conversation_id=$1 AND call_id=$2 AND owner_id=$3",
+        "SELECT tool_name FROM device_calls WHERE conversation_id=$1 AND call_id=$2 AND owner_id=$3 AND generation_id=$4",
     )
     .bind(conversation)
     .bind(&call)
     .bind(user.id)
+    .bind(body.generation_id)
     .fetch_optional(&s.store.pool)
     .await?;
     let output = if tool.as_deref() == Some("read") {
@@ -410,8 +413,8 @@ pub async fn resolve(
         .detail
         .as_deref()
         .map(|d| output::head(d, output::DETAIL_OUTPUT));
-    let done = sqlx::query("UPDATE device_calls SET ok=$4,output=$5,detail=$6 WHERE conversation_id=$1 AND call_id=$2 AND owner_id=$3 AND ok IS NULL")
-        .bind(conversation).bind(&call).bind(user.id).bind(body.ok).bind(output).bind(detail)
+    let done = sqlx::query("UPDATE device_calls SET ok=$4,output=$5,detail=$6 WHERE conversation_id=$1 AND call_id=$2 AND owner_id=$3 AND generation_id=$7 AND ok IS NULL")
+        .bind(conversation).bind(&call).bind(user.id).bind(body.ok).bind(output).bind(detail).bind(body.generation_id)
         .execute(&s.store.pool).await?;
     if done.rows_affected() == 0 {
         return Err(ApiError::conflict(

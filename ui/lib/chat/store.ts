@@ -15,9 +15,10 @@ import { createCodeBridge, type CodeBridge } from "@/lib/code/bridge";
 import { createDevicesBridge, type DevicesBridge } from "@/lib/devices/bridge";
 import { createWorkspaceBridge, type WorkspaceBridge } from "@/lib/workspace/bridge";
 import { createAttachments, type Attachments } from "./attachments";
+import { checksKey } from "./checks";
 import { EFFORTS } from "./composer";
 import { conversationBusy, isPendingMessage, mergeProgress, renderSignature, suggestionsPending } from "./conversation-state";
-import { applyToolsDraft, chatToolsKey, enableAuto, resetToolsDraft } from "./tools-draft";
+import { chatToolsKey, clearHeldTools, enableAuto, holdToolsDraft, resetToolsDraft, saveHeldTools, toolsDraft } from "./tools-draft";
 import { resetSteerDraft } from "@/lib/chat/steer-draft";
 import { forgetShownCode } from "./rendered";
 import { keys, type Capabilities } from "@/lib/queries";
@@ -182,6 +183,8 @@ export class ChatStore {
   panes = new Map<string, PaneState>();
   /** Notes sent with Steer per chat, until the reply reads them. */
   queuedNotes = new Map<string, string[]>();
+  /** Follow-ups of offer cards that could not go out when their setup finished, by card key. */
+  heldFollowUps = new Map<string, { conversation: string; text: string }>();
 
   // ---- Parts ----
   readonly attachments: Attachments;
@@ -326,6 +329,7 @@ export class ChatStore {
     // What was set up for a chat not yet started, or typed and not sent, is this
     // person's: the next one to sign in on this page starts clean, with Auto off.
     resetToolsDraft();
+    clearHeldTools();
     chatDraft.reset();
     resetSteerDraft();
     this.views.traceFilters.clear();
@@ -720,7 +724,7 @@ export class ChatStore {
     this.shared = r.share;
     this.chatError = "";
     this.chatMissing = false;
-    this.sharedSignature = sharedSignatureOf(r.conversation);
+    this.sharedSignature = sharedSignatureOf(r.conversation, r.share);
     this.sharedValidator = { tag: "" };
     this.watchShared(r.conversation.id, sequence);
   }
@@ -739,7 +743,9 @@ export class ChatStore {
           try {
             const r = await this.options.api.request<any>(sharedPath(id), { validator: this.sharedValidator });
             if (sequence !== this.loadSequence || !this.shared) return;
-            const signature = r === NOT_MODIFIED ? this.sharedSignature : sharedSignatureOf(r.conversation);
+            const signature = r === NOT_MODIFIED ? this.sharedSignature : sharedSignatureOf(r.conversation, r.share);
+            // Something changed for the server: Source Checks someone else ran may be new.
+            if (r !== NOT_MODIFIED) void this.options.queries?.invalidateQueries({ queryKey: checksKey(id) });
             if (signature !== this.sharedSignature) {
               next = SHARED_IDLE;
               const follow = this.follow?.on() ?? true;
@@ -1109,15 +1115,32 @@ export class ChatStore {
       await this.forkAndSend(m.id, "regenerate");
     }
   }
+  /** Sends an offer card's follow-up into the chat the card belongs to, with no files and
+   *  without the composer's text. When that chat is not on screen or cannot take a message
+   *  now, it is held on the card instead (never sent to another chat); false then. */
+  async followUp(key: string, conversation: string, text: string) {
+    this.syncStreamingState();
+    const here = this.route.page === "chat" && this.route.id === conversation && this.active?.id === conversation;
+    if (!here || this.streaming || this.switchingVersion || !this.model || this.disposed) {
+      this.heldFollowUps.set(key, { conversation, text });
+      this.emit();
+      return false;
+    }
+    this.heldFollowUps.delete(key);
+    await this.send(text, { attached: [], composer: false });
+    return true;
+  }
   async send(
     input: string,
-    options: { kind?: "send" | "edit" | "regenerate"; messageId?: string; userIndex?: number; attached?: Attachment[] } = {},
+    options: { kind?: "send" | "edit" | "regenerate"; messageId?: string; userIndex?: number; attached?: Attachment[]; composer?: boolean } = {},
   ) {
     this.syncStreamingState();
     const prompt = String(input || "").trim();
+    // A message that is not the composer's leaves its text, files and picks alone.
+    const composer = options.composer !== false;
     const kind = options.kind || "send",
       attached = options.attached || this.attachments.current();
-    if ((!prompt && !attached.length && kind !== "regenerate") || this.streaming || this.switchingVersion || !this.model || this.disposed || this.attachments.busy()) return;
+    if ((!prompt && !attached.length && kind !== "regenerate") || this.streaming || this.switchingVersion || !this.model || this.disposed || (composer && this.attachments.busy())) return;
     if (attached.some((a) => a.kind === "image") && this.model !== "auto" && this.policyModel()?.metadata?.supportsVision !== true) {
       this.toast("Choose a vision-capable model to send an image.");
       return;
@@ -1138,14 +1161,16 @@ export class ChatStore {
       kind,
       prompt,
       attached,
-      picked: kind === "send" ? this.picked : [],
+      picked: kind === "send" && composer ? this.picked : [],
       beforeMessageIds: selected?.messages?.map((m) => m.id) || [],
       stopRequested: false,
       stopSent: false,
     };
     this.operations.set(op.key, op);
+    // The new chat's tool choices as they are now, not as a draft opened meanwhile has them.
+    const toolsChosen = toolsDraft();
     if (selected) this.touchConversation(selected.id);
-    if (kind === "send") {
+    if (kind === "send" && composer) {
       this.draft = "";
       this.picked = [];
       this.attachments.consume();
@@ -1185,6 +1210,7 @@ export class ChatStore {
         this.operations.set(c.id, op);
         this.touchConversation(c.id);
         this.upsert(c);
+        holdToolsDraft(c.id, toolsChosen);
         if (this.route.page === "chat" && !this.route.id && this.draftKey === op.draftKey) {
           this.active = c;
           // The new address; navigate() finds the running operation and keeps it.
@@ -1205,9 +1231,19 @@ export class ChatStore {
           await this.browser.setOn(c.id, true);
           if (!this.operationIsCurrent(op)) return;
         }
-        await applyToolsDraft(c.id, this.options.queries);
       }
       const c = op.conversation!;
+      // The connections switched off for this chat are saved before anything is sent.
+      try {
+        await saveHeldTools(c.id, this.options.queries);
+      } catch {
+        if (!this.operationIsCurrent(op)) return;
+        op.rejected = true;
+        op.error = "The connections switched off for this chat could not be saved, so nothing was sent. Try again.";
+        // Its text and files go back to the composer when the chat settles (finishOperation).
+        if (this.route.id !== c.id) this.toast(op.error);
+        return;
+      }
       c.model = settings.model as string;
       c.reasoningEffort = settings.reasoningEffort as string;
       c.settings = { ...settings };
@@ -1365,20 +1401,21 @@ export class ChatStore {
     return list.filter((n) => !read.has(n));
   }
   /** Allow, allow for the chat, allow for the routine whose run this is, or deny a
-   *  step waiting for approval. */
-  async decide(callId: string, choice: "allow" | "chat" | "routine" | "deny") {
+   *  step waiting for approval. The answer names the reply the card belongs to, since
+   *  call ids repeat across replies. */
+  async decide(callId: string, choice: "allow" | "chat" | "routine" | "deny", generationId?: string) {
     const id = this.route.id,
       remember = choice === "chat",
       routine = choice === "routine",
       decision = remember || routine ? "allow" : choice;
     try {
-      await this.options.api.request(`${chatPath(id)}/approvals`, { method: "POST", body: { callId, decision, remember, ...(routine ? { routine } : {}) } });
+      await this.options.api.request(`${chatPath(id)}/approvals`, { method: "POST", body: { callId, generationId, decision, remember, ...(routine ? { routine } : {}) } });
     } catch (e) {
       // The answer never arrived, so the step still waits for one: the card stays.
       this.toast((e as Error).message);
       return;
     }
-    const waiting = (this.active?.messages || []).flatMap((m) => m.activity || []).find((s) => s.id === callId && s.status === "awaiting");
+    const waiting = (this.active?.messages || []).flatMap((m) => m.activity || []).find((s) => s.id === callId && s.generationId === generationId && s.status === "awaiting");
     if (waiting) waiting.status = decision === "allow" ? "running" : "declined";
     this.emit();
   }
@@ -1486,5 +1523,6 @@ export class ChatStore {
 
 const SHARED_IDLE = 4000,
   SHARED_IDLE_MAX = 30000;
-const sharedSignatureOf = (c: Conversation) =>
-  JSON.stringify([c.title, (c.messages || []).map((m) => [m.id, m.status, m.content?.length, m.reasoningContent?.length, (m.activity || []).length])]);
+// The share details count too: the owner's name, the group and who it is shared with.
+const sharedSignatureOf = (c: Conversation, share?: ShareInfo | null) =>
+  JSON.stringify([c.title, share ?? null, (c.messages || []).map((m) => [m.id, m.status, m.content?.length, m.reasoningContent?.length, (m.activity || []).length])]);

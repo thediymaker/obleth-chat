@@ -2433,6 +2433,9 @@ async fn owned(pool: &PgPool, user: Uuid, conversation: Uuid) -> Result<(), ApiE
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Approval {
     call_id: String,
+    /// The reply the card was shown for: call ids repeat across replies, so a card
+    /// left open in another tab must not answer a newer reply's step.
+    generation_id: Uuid,
     decision: String,
     /// With allow: run this tool without asking for the rest of the conversation.
     #[serde(default)]
@@ -2454,8 +2457,8 @@ async fn decide(
         return Err(ApiError::bad("Choose allow or deny"));
     }
     let mut tx = s.store.pool.begin().await?;
-    let decided: Option<(Option<Uuid>, Option<String>, Option<Uuid>)> = sqlx::query_as("UPDATE tool_approvals SET decision=$4 WHERE conversation_id=$1 AND call_id=$2 AND owner_id=$3 AND decision IS NULL RETURNING connection_id,tool_name,routine_id")
-        .bind(conversation).bind(&body.call_id).bind(user.id).bind(&body.decision)
+    let decided: Option<(Option<Uuid>, Option<String>, Option<Uuid>)> = sqlx::query_as("UPDATE tool_approvals SET decision=$4 WHERE conversation_id=$1 AND call_id=$2 AND owner_id=$3 AND generation_id=$5 AND decision IS NULL RETURNING connection_id,tool_name,routine_id")
+        .bind(conversation).bind(&body.call_id).bind(user.id).bind(&body.decision).bind(body.generation_id)
         .fetch_optional(&mut *tx).await?;
     let Some((connection, name, routine)) = decided else {
         return Err(ApiError::conflict(

@@ -1558,6 +1558,75 @@ async fn builds_run_one_at_a_time_and_each_paper_waits_its_turn(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_build_builds_what_was_there_when_it_was_asked_for(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let p = project(&pool, &ana, &[]).await;
+    let first = start(&pool, &ana, p, "article").await;
+    let second = start(&pool, &ana, p, "ieee").await;
+    let files = Files::new(pool.clone(), None);
+    let pod = FakePod {
+        seen: Arc::default(),
+        gate: Arc::new(tokio::sync::Semaphore::new(10)),
+        exit: "0",
+    };
+    let main_text =
+        |tar: &[u8]| String::from_utf8_lossy(&build::untar(tar)["main.tex"]).into_owned();
+    let asked = main_of(&pool, p).await;
+
+    // Ana asks with one draft, then types on before the build reaches her pod.
+    draft(&pool, &first, &ana, "paper/main.tex", &asked, "Asked for").await;
+    let build::Requested::Started { run } =
+        build::request(&pool, first.id, ana.who.id).await.unwrap()
+    else {
+        panic!("the first build starts");
+    };
+    draft(&pool, &first, &ana, "paper/main.tex", &asked, "Typed after").await;
+    // Her second paper waits, as main is now, with no drafts of hers.
+    assert_eq!(
+        build::request(&pool, second.id, ana.who.id).await.unwrap(),
+        build::Requested::Waiting
+    );
+    let outcome =
+        build::execute_run(&pool, &first, ana.who.id, run, PaperBuild::Tectonic, &pod).await;
+    assert_eq!(main_text(&pod.seen.lock().unwrap()[0]), "Asked for");
+    assert!(outcome.ok && outcome.drafts);
+    assert_eq!(outcome.main_sha.as_deref(), Some(asked.as_str()));
+
+    // Main moves while the second waits; it still builds main as it was when asked.
+    save(&pool, &ana, &first, &[]).await;
+    assert_ne!(main_of(&pool, p).await, asked);
+    let (next, next_run) = build::finish(&pool, &files, first.id, ana.who.id, run, outcome)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next, second.id);
+    let outcome = build::execute_run(
+        &pool,
+        &second,
+        ana.who.id,
+        next_run,
+        PaperBuild::Tectonic,
+        &pod,
+    )
+    .await;
+    assert!(outcome.ok && !outcome.drafts);
+    assert_eq!(outcome.main_sha.as_deref(), Some(asked.as_str()));
+    // What a build was asked for is not kept once it has run.
+    build::finish(&pool, &files, second.id, ana.who.id, next_run, outcome)
+        .await
+        .unwrap();
+    let kept: Value = sqlx::query_scalar(
+        "SELECT source_drafts FROM paper_builds WHERE paper_id = $1 AND owner_id = $2",
+    )
+    .bind(first.id)
+    .bind(ana.who.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(kept, json!([]));
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn comments_keep_their_words_and_their_writers(pool: PgPool) {
     let ana = person(&pool, "Ana").await;
     let ben = person(&pool, "Ben").await;

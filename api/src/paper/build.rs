@@ -1,7 +1,8 @@
 //! Building a paper's PDF. TeX never runs on this server: a build runs in the
 //! person's own workspace pod, in a fresh folder of its own under the paper's folder in
-//! `.obleth-papers` (no chat's folder), holding only the paper's folder as it is on
-//! main with the person's drafts laid over it. Its files go to the pod as a tar on standard input, and the PDF, the log and
+//! `.obleth-papers` (no chat's folder), holding only the paper's folder as it was on
+//! main when the person asked for the build, with the drafts they had then laid over
+//! it, so a build that waits builds what they saw. Its files go to the pod as a tar on standard input, and the PDF, the log and
 //! BibTeX's or biber's notes come back as one; the folder goes when the build ends. A
 //! name that climbs out of the folder is refused and links are left out. The command
 //! is latexmk with the workspace image's TeX Live by default (OBLETH_CHAT_PAPER_BUILD),
@@ -385,21 +386,86 @@ struct Input {
     files: Vec<String>,
 }
 
-async fn prepare(pool: &PgPool, paper: &Paper, owner: Uuid) -> Result<Input, ApiError> {
+/// What a build is of: main and the person's drafts as they were when they asked for
+/// it. A build from before these were kept has no main, and takes main as it is.
+#[derive(Debug, Clone, Default)]
+pub struct Source {
+    pub main: Option<String>,
+    pub drafts: Vec<(String, String)>,
+}
+
+impl Source {
+    fn from_row(main: Option<String>, drafts: Value) -> Self {
+        let drafts = drafts
+            .as_array()
+            .map(|all| {
+                all.iter()
+                    .filter_map(|d| {
+                        Some((
+                            d.get("path")?.as_str()?.to_owned(),
+                            d.get("content")?.as_str()?.to_owned(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self { main, drafts }
+    }
+}
+
+/// Main and person `owner`'s drafts of `paper` as they are now, as (main, drafts).
+const SOURCE_NOW: &str = "SELECT (SELECT c.main FROM project_papers pp JOIN project_code c ON c.project_id = pp.project_id WHERE pp.id = $1),
+        COALESCE((SELECT jsonb_agg(jsonb_build_object('path', path, 'content', content) ORDER BY path)
+                  FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2), '[]'::jsonb)";
+
+/// Main and person `owner`'s drafts of `paper` as they are now.
+pub async fn source_now(pool: &PgPool, paper: Uuid, owner: Uuid) -> Result<Source, ApiError> {
+    let (main, drafts): (Option<String>, Value) = sqlx::query_as(SOURCE_NOW)
+        .bind(paper)
+        .bind(owner)
+        .fetch_one(pool)
+        .await?;
+    Ok(Source::from_row(main, drafts))
+}
+
+/// What run `run` of `paper` for `owner` was asked to build.
+pub async fn source_of(
+    pool: &PgPool,
+    paper: Uuid,
+    owner: Uuid,
+    run: Uuid,
+) -> Result<Source, ApiError> {
+    let row: Option<(Option<String>, Value)> = sqlx::query_as(
+        "SELECT source_main, source_drafts FROM paper_builds WHERE paper_id = $1 AND owner_id = $2 AND run_id = $3",
+    )
+    .bind(paper)
+    .bind(owner)
+    .bind(run)
+    .fetch_optional(pool)
+    .await?;
+    match row {
+        Some((Some(main), drafts)) => Ok(Source::from_row(Some(main), drafts)),
+        // From before builds kept what they were asked for.
+        _ => source_now(pool, paper, owner).await,
+    }
+}
+
+async fn prepare(pool: &PgPool, paper: &Paper, source: &Source) -> Result<Input, ApiError> {
     let mut db = pool.acquire().await?;
     let server = Repo::load(&mut db, paper.project_id).await?;
     drop(db);
-    let main = server
-        .main
-        .clone()
-        .ok_or_else(|| ApiError::bad("The project has no code yet"))?;
-    let drafts: Vec<(String, String)> = sqlx::query_as(
-        "SELECT path, content FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2",
-    )
-    .bind(paper.id)
-    .bind(owner)
-    .fetch_all(pool)
-    .await?;
+    let main = match &source.main {
+        Some(main) => server.resolve(main).await?.ok_or_else(|| {
+            ApiError::bad(
+                "The code this build was asked for is no longer in the project. Build again",
+            )
+        })?,
+        None => server
+            .main
+            .clone()
+            .ok_or_else(|| ApiError::bad("The project has no code yet"))?,
+    };
+    let drafts = &source.drafts;
     let edits: Vec<Edit> = drafts
         .iter()
         .filter(|(path, _)| write::within(&paper.folder, path).is_ok())
@@ -499,7 +565,7 @@ async fn prepare(pool: &PgPool, paper: &Paper, owner: Uuid) -> Result<Input, Api
     })
 }
 
-/// Builds `paper` for `owner` in `sh` (their pod, or a stand-in in tests).
+/// Builds `paper` for `owner` as it is now in `sh` (their pod, or a stand-in in tests).
 pub async fn execute(
     pool: &PgPool,
     paper: &Paper,
@@ -507,8 +573,36 @@ pub async fn execute(
     build: PaperBuild,
     sh: &impl Shell,
 ) -> Outcome {
+    match source_now(pool, paper.id, owner).await {
+        Ok(source) => execute_source(pool, paper, &source, build, sh).await,
+        Err(error) => Outcome::failed(error.1),
+    }
+}
+
+/// Builds run `run` of `paper` for `owner` in `sh`: what they asked for when they did.
+pub async fn execute_run(
+    pool: &PgPool,
+    paper: &Paper,
+    owner: Uuid,
+    run: Uuid,
+    build: PaperBuild,
+    sh: &impl Shell,
+) -> Outcome {
+    match source_of(pool, paper.id, owner, run).await {
+        Ok(source) => execute_source(pool, paper, &source, build, sh).await,
+        Err(error) => Outcome::failed(error.1),
+    }
+}
+
+async fn execute_source(
+    pool: &PgPool,
+    paper: &Paper,
+    source: &Source,
+    build: PaperBuild,
+    sh: &impl Shell,
+) -> Outcome {
     let started = Instant::now();
-    let input = match prepare(pool, paper, owner).await {
+    let input = match prepare(pool, paper, source).await {
         Ok(input) => input,
         Err(error) => return Outcome::failed(error.1),
     };
@@ -646,19 +740,28 @@ async fn lock_owner(tx: &mut sqlx::PgConnection, owner: Uuid) -> Result<(), ApiE
     Ok(())
 }
 
-/// Marks `paper`'s build for `owner` running as a new run.
-async fn begin(tx: &mut sqlx::PgConnection, paper: Uuid, owner: Uuid) -> Result<Uuid, ApiError> {
+/// Marks `paper`'s build for `owner` running as a new run of what they asked for:
+/// main `source_main` with drafts `source_drafts`.
+async fn begin(
+    tx: &mut sqlx::PgConnection,
+    paper: Uuid,
+    owner: Uuid,
+    source_main: Option<String>,
+    source_drafts: Value,
+) -> Result<Uuid, ApiError> {
     let run = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO paper_builds (paper_id, owner_id, status, run_id, started_at, claimed_until)
-         VALUES ($1,$2,'running',$3,NOW(),NOW() + make_interval(secs => $4))
+        "INSERT INTO paper_builds (paper_id, owner_id, status, run_id, started_at, claimed_until, source_main, source_drafts)
+         VALUES ($1,$2,'running',$3,NOW(),NOW() + make_interval(secs => $4),$5,$6)
          ON CONFLICT (paper_id, owner_id) DO UPDATE SET status = 'running', run_id = $3, started_at = NOW(),
-             claimed_until = NOW() + make_interval(secs => $4)",
+             claimed_until = NOW() + make_interval(secs => $4), source_main = $5, source_drafts = $6",
     )
     .bind(paper)
     .bind(owner)
     .bind(run)
     .bind(CLAIM_SECONDS as f64)
+    .bind(source_main)
+    .bind(source_drafts)
     .execute(&mut *tx)
     .await?;
     Ok(run)
@@ -684,13 +787,23 @@ pub async fn request(pool: &PgPool, paper: Uuid, owner: Uuid) -> Result<Requeste
     .bind(owner)
     .fetch_optional(&mut *tx)
     .await?;
+    // The build is of main and the person's drafts as they are now, when they ask.
+    let (main, drafts): (Option<String>, Value) = sqlx::query_as(SOURCE_NOW)
+        .bind(paper)
+        .bind(owner)
+        .fetch_one(&mut *tx)
+        .await?;
     let requested = if running.is_some() {
+        // Asking again keeps the paper's place and builds what is there now.
         sqlx::query(
-            "INSERT INTO paper_build_queue (owner_id, paper_id, requested_at) VALUES ($1,$2,NOW())
-             ON CONFLICT (owner_id, paper_id) DO NOTHING",
+            "INSERT INTO paper_build_queue (owner_id, paper_id, requested_at, source_main, source_drafts)
+             VALUES ($1,$2,NOW(),$3,$4)
+             ON CONFLICT (owner_id, paper_id) DO UPDATE SET source_main = $3, source_drafts = $4",
         )
         .bind(owner)
         .bind(paper)
+        .bind(&main)
+        .bind(&drafts)
         .execute(&mut *tx)
         .await?;
         Requested::Waiting
@@ -701,7 +814,7 @@ pub async fn request(pool: &PgPool, paper: Uuid, owner: Uuid) -> Result<Requeste
             .execute(&mut *tx)
             .await?;
         Requested::Started {
-            run: begin(&mut tx, paper, owner).await?,
+            run: begin(&mut tx, paper, owner, main, drafts).await?,
         }
     };
     tx.commit().await?;
@@ -777,7 +890,8 @@ pub async fn finish(
     }
     sqlx::query(
         "UPDATE paper_builds SET status = $4, claimed_until = NULL, finished_at = NOW(), duration_ms = $5,
-             main_sha = $6, drafts = $7, pages = $8, log_tail = $9, problems = $10, error = $11, pdf_id = $12
+             main_sha = $6, drafts = $7, pages = $8, log_tail = $9, problems = $10, error = $11, pdf_id = $12,
+             source_drafts = '[]'
          WHERE paper_id = $1 AND owner_id = $2 AND run_id = $3",
     )
     .bind(paper)
@@ -815,17 +929,28 @@ pub async fn finish(
     .bind(kept.unwrap_or(Uuid::nil()))
     .execute(&mut *tx)
     .await?;
-    let waiting: Option<Uuid> = sqlx::query_scalar(
+    let waiting: Option<(Uuid, Option<String>, Value)> = sqlx::query_as(
         "DELETE FROM paper_build_queue WHERE (owner_id, paper_id) =
                  (SELECT owner_id, paper_id FROM paper_build_queue WHERE owner_id = $1
                   ORDER BY requested_at, paper_id LIMIT 1)
-             RETURNING paper_id",
+             RETURNING paper_id, source_main, source_drafts",
     )
     .bind(owner)
     .fetch_optional(&mut *tx)
     .await?;
     let next = match waiting {
-        Some(next) => Some((next, begin(&mut tx, next, owner).await?)),
+        // One that waited from before builds kept their source takes main as it is.
+        Some((next, None, _)) => {
+            let (main, drafts): (Option<String>, Value) = sqlx::query_as(SOURCE_NOW)
+                .bind(next)
+                .bind(owner)
+                .fetch_one(&mut *tx)
+                .await?;
+            Some((next, begin(&mut tx, next, owner, main, drafts).await?))
+        }
+        Some((next, main, drafts)) => {
+            Some((next, begin(&mut tx, next, owner, main, drafts).await?))
+        }
         None => None,
     };
     tx.commit().await?;
@@ -843,7 +968,13 @@ async fn paper_for(pool: &PgPool, owner: Uuid, paper: Uuid) -> Result<Paper, Api
 }
 
 /// One build in the person's pod.
-async fn in_pod(s: &AppState, sandboxes: &Sandboxes, owner: Uuid, paper: Uuid) -> Outcome {
+async fn in_pod(
+    s: &AppState,
+    sandboxes: &Sandboxes,
+    owner: Uuid,
+    paper: Uuid,
+    run: Uuid,
+) -> Outcome {
     let pool = &s.store.pool;
     let paper = match paper_for(pool, owner, paper).await {
         Ok(paper) => paper,
@@ -868,7 +999,7 @@ async fn in_pod(s: &AppState, sandboxes: &Sandboxes, owner: Uuid, paper: Uuid) -
         pod: &pod,
         paper: paper.id,
     };
-    let outcome = execute(pool, &paper, owner, s.paper_build, &shell).await;
+    let outcome = execute_run(pool, &paper, owner, run, s.paper_build, &shell).await;
     sandboxes.touch_pod(&pod).await;
     outcome
 }
@@ -878,7 +1009,7 @@ fn spawn(s: AppState, sandboxes: Sandboxes, owner: Uuid, paper: Uuid, run: Uuid)
     tokio::spawn(async move {
         let mut next = Some((paper, run));
         while let Some((paper, run)) = next.take() {
-            let outcome = in_pod(&s, &sandboxes, owner, paper).await;
+            let outcome = in_pod(&s, &sandboxes, owner, paper, run).await;
             match finish(&s.store.pool, &s.store.files, paper, owner, run, outcome).await {
                 Ok(following) => next = following,
                 Err(error) => {

@@ -295,6 +295,19 @@ describe("the Paper tab", () => {
     expect(screen.getByText("Main, built by Ana")).toBeInTheDocument();
   });
 
+  it("says who gets the PDF before Build is pressed", async () => {
+    setup({ detail: state() });
+    renderPage(<ProjectPaper projectId="p1" />);
+    expect(await screen.findByText("Build uses the saved paper, so everyone in the project gets the PDF.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Build/ })).toHaveAttribute("title", expect.stringContaining("everyone in the project"));
+  });
+
+  it("says a build with unsaved changes is the person's alone", async () => {
+    setup({ detail: state({ drafts: [{ path: "paper/main.tex", base: SHA, updatedAt: "2026-12-06T10:00:00Z", bytes: 4 }] }) });
+    renderPage(<ProjectPaper projectId="p1" />);
+    expect(await screen.findByText("Build includes your unsaved changes, so only you get the PDF.")).toBeInTheDocument();
+  });
+
   it("shows open, changed and resolved comments, and marks the open ones' words", async () => {
     setup({
       comments: [

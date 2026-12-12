@@ -2294,3 +2294,39 @@ async fn a_browser_made_during_a_pass_keeps_its_profile(pool: PgPool) {
         kube.seen()
     );
 }
+
+/// A retention never takes a browser profile while its browser starts, though its last
+/// use is older than the retention.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_set_retention_keeps_a_browser_profile_while_it_starts(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    old_browser_profile(&pool, &kube).await;
+    sqlx::query("UPDATE browsers SET status='starting', starting_since=NOW()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let browsers = browsers(
+        pool.clone(),
+        kube.clone(),
+        Some(Duration::from_secs(7 * 86400)),
+    )
+    .await;
+    let passed = reconcile_browsers_until(&browsers, || {
+        kube.seen()
+            .iter()
+            .any(|r| r == "GET /api/v1/namespaces/nowhere/persistentvolumeclaims")
+    })
+    .await;
+    assert!(passed, "{:?}", kube.seen());
+    assert_eq!(
+        *kube.browser_volumes.lock().unwrap(),
+        [SLUG],
+        "{:?}",
+        kube.seen()
+    );
+    let records: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM browsers")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(records, 1);
+}

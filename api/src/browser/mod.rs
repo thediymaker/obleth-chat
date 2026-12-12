@@ -326,10 +326,16 @@ impl Browsers {
         }
         // The idle sweep stops 'starting' browsers not used for a while; a browser
         // last used hours ago would otherwise be stopped while its pod starts.
-        sqlx::query("UPDATE browsers SET status='starting',error_message=NULL,starting_since=NOW(),last_used_at=NOW() WHERE id=$1")
+        // A record the retention released meanwhile is not started: its profile is being
+        // deleted, and a new one would be deleted with it.
+        let starting = sqlx::query("UPDATE browsers SET status='starting',error_message=NULL,starting_since=NOW(),last_used_at=NOW() WHERE id=$1")
             .bind(browser.id)
             .execute(&self.inner.pool)
-            .await?;
+            .await?
+            .rows_affected();
+        if starting == 0 {
+            bail!("the browser profile was removed for being unused. Try again");
+        }
         create_volume(kube, &self.volume_manifest(&browser.slug)).await?;
         create_pod(
             &self.inner.pool,
@@ -618,6 +624,31 @@ impl Browsers {
         }
     }
 
+    /// Releases a browser past the retention an administrator set, only while it is
+    /// still unused that long and neither starting nor running, in one statement so a
+    /// start begun meanwhile keeps it. Its site permissions go with it; the reconciler
+    /// then removes the pod and profile, which no record names any more.
+    async fn expire(&self, browser: &Browser, retention: Duration) -> Result<()> {
+        let mut tx = self.inner.pool.begin().await?;
+        let released = sqlx::query(
+            "DELETE FROM browsers WHERE id=$1 AND last_used_at<NOW()-make_interval(secs=>$2) \
+             AND status NOT IN ('starting','running')",
+        )
+        .bind(browser.id)
+        .bind(retention.as_secs() as f64)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if released > 0 {
+            sqlx::query("DELETE FROM browser_site_grants WHERE owner_id=$1")
+                .bind(browser.owner_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Deletes the person's browser: pod, profile (cookies, sign-ins, history), tabs
     /// and site permissions.
     pub async fn forget(&self, browser: &Browser) -> Result<()> {
@@ -674,7 +705,7 @@ impl Browsers {
             .fetch_all(&mut *tx)
             .await?;
             for browser in expired {
-                self.forget(&browser).await?;
+                self.expire(&browser, retention).await?;
             }
         }
         let idle = sqlx::query_as::<_, Browser>(&format!(

@@ -35,6 +35,8 @@ pub struct Config {
     pub file_quota_mb: Option<u32>,
     /// OBLETH_CHAT_MAX_FILES: how many files one person may keep.
     pub max_files: u32,
+    /// OBLETH_CHAT_UPLOAD_MEMORY_MB: file bytes one server holds in memory at once.
+    pub upload_memory_mb: u32,
     /// OBLETH_CHAT_KNOWLEDGE_USER_MB: one person's knowledge documents in all.
     pub knowledge_quota_mb: u32,
     /// OBLETH_CHAT_PAPER_BUILD: what builds a paper's PDF in a person's workspace.
@@ -190,6 +192,8 @@ impl Config {
             max_file_mb: env::number("OBLETH_CHAT_MAX_FILE_MB", 1..=2000)?.unwrap_or(50),
             file_quota_mb: env::number("OBLETH_CHAT_FILE_QUOTA_MB", 1..=10_000_000)?,
             max_files: env::number("OBLETH_CHAT_MAX_FILES", 1..=1_000_000)?.unwrap_or(500),
+            upload_memory_mb: env::number("OBLETH_CHAT_UPLOAD_MEMORY_MB", 16..=65_536)?
+                .unwrap_or(256),
             knowledge_quota_mb: env::number("OBLETH_CHAT_KNOWLEDGE_USER_MB", 1..=10_000_000)?
                 .unwrap_or(2048),
             paper_build: PaperBuild::from_env()?,

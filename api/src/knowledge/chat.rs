@@ -84,6 +84,12 @@ impl Knowledge {
                 collections.push(*id);
             }
         }
+        // Only collections the person may open: the search keeps to those, and the
+        // names of the others must not reach the model either.
+        let collections = self
+            .visible(user.id, &collections)
+            .await
+            .unwrap_or_default();
         if collections.is_empty() && !library {
             return None;
         }
@@ -644,6 +650,77 @@ mod tests {
         let prompt = turn.prompt(false);
         assert!(prompt.contains("could not read which sources"), "{prompt}");
         assert!(prompt.contains("Tell the person plainly"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn a_project_chat_names_only_the_collections_the_person_may_open() {
+        use crate::notebook::tests::{collection, group, identity, person, project, stand_in};
+        let Some(db) = crate::test_support::Database::new().await else {
+            return;
+        };
+        let pool = &db.pool;
+        let (ana, bo, cy) = (
+            person(pool, "ana").await,
+            person(pool, "bo").await,
+            person(pool, "cy").await,
+        );
+        let team = group(pool, &[ana, bo]).await;
+        let p = project(pool, ana, Some(team)).await;
+        // Ana's own collection in the project, and one Cy shared with Ana alone.
+        let papers = collection(pool, ana, None, Some(p)).await;
+        let theirs = collection(pool, cy, Some(group(pool, &[ana, cy]).await), Some(p)).await;
+        sqlx::query("UPDATE knowledge_collections SET name = 'Cy private notes' WHERE id = $1")
+            .bind(theirs)
+            .execute(pool)
+            .await
+            .unwrap();
+        let chat = Uuid::new_v4();
+        sqlx::query("INSERT INTO conversations (id, owner_id, title, model, project_id) VALUES ($1, $2, 'Plan', 'm', $3)")
+            .bind(chat)
+            .bind(bo)
+            .bind(p)
+            .execute(pool)
+            .await
+            .unwrap();
+        let knowledge = Knowledge::new(
+            pool.clone(),
+            crate::knowledge::ObjectStore::new(
+                "http://127.0.0.1:9".parse().unwrap(),
+                "bucket".into(),
+                "us-east-1".into(),
+                "k".into(),
+                "s".into(),
+            ),
+            crate::knowledge::extract::Tools::from_env(),
+            "fixture-embed".into(),
+            1 << 30,
+        );
+        let (gateway, _) = stand_in("m", 200_000).await;
+        let context = crate::projects::Context {
+            id: p,
+            name: "Batching paper".into(),
+            instructions: String::new(),
+            collections: vec![papers, theirs],
+        };
+        let question = Question::new(&[("user".to_owned(), "What do the papers say?".to_owned())]);
+        let turn = knowledge
+            .prepare(
+                &gateway,
+                &identity(bo, "bo"),
+                chat,
+                &[],
+                &question,
+                true,
+                false,
+                Some(&context),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(turn.names, vec!["Papers".to_string()]);
+        assert_eq!(turn.collections, vec![papers]);
+        assert!(!turn.prompt(false).contains("Cy private notes"));
+        db.close().await;
     }
 
     #[test]

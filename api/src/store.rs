@@ -920,10 +920,19 @@ impl Store {
             .await?;
         tx.commit().await?;
         // The bytes come after the lock, so a slow bucket never holds the user
-        // row. The turn is already recorded, so a read that fails ends it as an
+        // row; the turn's lease is kept meanwhile, so a slow read does not let it run
+        // out. The turn is already recorded, so a read that fails ends it as an
         // error instead of leaving the response pending.
-        let (files, mut attached) = match attachments::read_turn(&self.files, files, attached).await
-        {
+        let reading = crate::lifecycle::keep_lease(
+            self.pool.clone(),
+            owner,
+            id,
+            generation_id,
+            crate::lifecycle::LEASE_RENEW_INTERVAL,
+        );
+        let read = attachments::read_turn(&self.files, files, attached).await;
+        drop(reading);
+        let (files, mut attached) = match read {
             Ok(read) => read,
             Err(error) => {
                 self.finish_turn_detailed(

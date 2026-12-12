@@ -1059,11 +1059,93 @@ async fn auto_mode_nudges_a_turn_that_stopped_until_the_person_stops_it(pool: Pg
     obleth_chat::autopilot::tick(&f.state).await.unwrap();
     assert_eq!(messages().await.len(), 4);
 
+    // So does one whose API token was revoked.
+    stop("The API token that started this was revoked").await;
+    obleth_chat::autopilot::tick(&f.state).await.unwrap();
+    assert_eq!(messages().await.len(), 4);
+
     // Nor is a chat nudged once Auto mode is off.
     stop("Service shutting down").await;
     call(&f.app, "PATCH", &path, json!({"auto":false}), &admin).await;
     obleth_chat::autopilot::tick(&f.state).await.unwrap();
     assert_eq!(messages().await.len(), 4);
+}
+
+/// Starts an Auto mode chat and lets its first reply finish.
+async fn auto_chat(f: &Fixture, session: &(String, String), title: &str) -> uuid::Uuid {
+    let (_, chat) = call(
+        &f.app,
+        "POST",
+        "/api/conversations",
+        json!({"title":title,"model":"fixture-model"}),
+        session,
+    )
+    .await;
+    let id = chat["conversation"]["id"].as_str().unwrap().to_owned();
+    let path = format!("/api/conversations/{id}/connections");
+    call(&f.app, "PATCH", &path, json!({"auto":true}), session).await;
+    let response = f
+        .app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/api/conversations/{id}/messages"),
+            json!({"content":"Check job 42 and resubmit it","model":"fixture-model"}),
+            session,
+        ))
+        .await
+        .unwrap();
+    response.into_body().collect().await.unwrap();
+    let uuid: uuid::Uuid = id.parse().unwrap();
+    for _ in 0..200 {
+        let active: Option<uuid::Uuid> =
+            sqlx::query_scalar("SELECT active_generation FROM conversations WHERE id=$1")
+                .bind(uuid)
+                .fetch_one(&f.state.store.pool)
+                .await
+                .unwrap();
+        if active.is_none() {
+            return uuid;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the reply did not finish");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn auto_mode_reaches_a_stopped_chat_behind_finished_ones(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = login(&f.app, "test-admin").await;
+    call(
+        &f.app,
+        "POST",
+        "/api/connections",
+        json!({"name":"Fixture","url":f.mcp_url,"token":TOKEN}),
+        &admin,
+    )
+    .await;
+    let mut finished = Vec::new();
+    for title in ["One", "Two", "Three", "Four", "Five", "Six"] {
+        finished.push(auto_chat(&f, &admin, title).await);
+    }
+    let stopped = auto_chat(&f, &admin, "Stopped").await;
+    // Six chats that finished normally are older than the one that stopped.
+    sqlx::query("UPDATE conversations SET updated_at=NOW()-INTERVAL '30 minutes',auto_nudged_at=NULL WHERE id=ANY($1)")
+        .bind(&finished)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE messages SET status='interrupted',error_message='Service shutting down' WHERE id=(SELECT selected_leaf_id FROM conversations WHERE id=$1)")
+        .bind(stopped).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE conversations SET updated_at=NOW()-INTERVAL '5 minutes',auto_nudged_at=NULL WHERE id=$1")
+        .bind(stopped).execute(&pool).await.unwrap();
+    obleth_chat::autopilot::tick(&f.state).await.unwrap();
+    let nudges: i32 = sqlx::query_scalar("SELECT auto_nudges FROM conversations WHERE id=$1")
+        .bind(stopped)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(nudges, 1, "the stopped chat was nudged");
 }
 
 #[sqlx::test(migrations = "./migrations")]

@@ -45,9 +45,21 @@ async fn put_object(State(o): State<Objects>, Path(key): Path<String>, body: Byt
     o.lock().unwrap().insert(key, body.to_vec());
     StatusCode::OK
 }
+/// A file whose reads the bucket answers only after 12 seconds, by the end of its key.
+static SLOW_FILE: Mutex<Option<String>> = Mutex::new(None);
+
 async fn get_object(State(o): State<Objects>, Path(key): Path<String>) -> impl IntoResponse {
-    match o.lock().unwrap().get(&key) {
-        Some(bytes) => (StatusCode::OK, bytes.clone()).into_response(),
+    let slow = SLOW_FILE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|file| key.ends_with(file.as_str()));
+    if slow {
+        tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+    }
+    let found = o.lock().unwrap().get(&key).cloned();
+    match found {
+        Some(bytes) => (StatusCode::OK, bytes).into_response(),
         None => (
             StatusCode::NOT_FOUND,
             "<Error><Code>NoSuchKey</Code></Error>",
@@ -638,4 +650,72 @@ async fn uploads_no_row_claims_are_deleted_after_a_grace_period(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(left, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_turn_keeps_its_lease_while_a_slow_bucket_reads_its_files(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = login(&f.app, "test-admin").await;
+    let file = json_call(
+        &f.app,
+        "POST",
+        "/api/attachments",
+        json!({"name":"pixel.png","mimeType":"image/png","dataBase64":PIXEL}),
+        &admin,
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let chat = json_call(
+        &f.app,
+        "POST",
+        "/api/conversations",
+        json!({"title":"Slow","model":"fixture-model"}),
+        &admin,
+    )
+    .await["conversation"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The bucket takes 12 seconds to hand the file back, longer than a renewal.
+    *SLOW_FILE.lock().unwrap() = Some(file.clone());
+    let app = f.app.clone();
+    let session = admin.clone();
+    let path = format!("/api/conversations/{chat}/messages");
+    let sent = tokio::spawn(async move {
+        call(
+            &app,
+            "POST",
+            &path,
+            json!({"content":"What is this?","model":"fixture-model","attachmentIds":[file]}),
+            &session,
+        )
+        .await
+    });
+    let expires = || async {
+        sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+            "SELECT generation_expires FROM conversations WHERE id = $1::uuid",
+        )
+        .bind(&chat)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let mut first = None;
+    for _ in 0..40 {
+        first = expires().await;
+        if first.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let first = first.expect("the turn started");
+    tokio::time::sleep(std::time::Duration::from_millis(11_000)).await;
+    let later = expires().await.expect("the turn still runs");
+    assert!(
+        later - first >= chrono::Duration::seconds(5),
+        "the lease was renewed while the file was read: {first} then {later}"
+    );
+    sent.await.unwrap();
 }

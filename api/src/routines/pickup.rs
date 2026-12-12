@@ -97,7 +97,8 @@ pub async fn queue_slot(
         "UPDATE project_cards SET queued_for = $1, queued_at = clock_timestamp(), queued_hand = FALSE
          WHERE id IN (SELECT id FROM project_cards
                       WHERE project_id = $2 AND status = 'next' AND worker IS NULL AND queued_for IS NULL
-                        AND next_by = 'person'
+                        AND next_by = 'person' AND NOT EXISTS (SELECT 1 FROM routine_runs x
+                            WHERE x.card_id = project_cards.id AND x.status = 'running')
                       ORDER BY position, created_at, id LIMIT $3 FOR UPDATE SKIP LOCKED)",
     )
     .bind(routine)
@@ -151,6 +152,7 @@ pub async fn claim_cards(
            AND c.status NOT IN ('done', 'dismissed')
            AND NOT COALESCE(v.active_generation IS NOT NULL AND v.generation_expires > clock_timestamp(), FALSE)
            AND NOT EXISTS (SELECT 1 FROM routine_runs x WHERE x.routine_id = r.id AND x.status = 'running')
+           AND NOT EXISTS (SELECT 1 FROM routine_runs x WHERE x.card_id = c.id AND x.status = 'running')
            AND ($3::uuid IS NULL OR r.id = $3)
          ORDER BY c.queued_at, c.position, c.id LIMIT $1
          FOR UPDATE OF c, r SKIP LOCKED",
@@ -169,10 +171,12 @@ pub async fn claim_cards(
         }
         let run = Uuid::new_v4();
         let card: Uuid = row.get("card");
+        // One running run per routine and per card: a card another run holds, from
+        // its claim until it ends, waits in the queue.
         let inserted = sqlx::query(
             "INSERT INTO routine_runs (id, routine_id, owner_id, deadline_at, by_hand, card_id)
              VALUES ($1, $2, $3, NOW() + make_interval(mins => $4), $5, $6)
-             ON CONFLICT (routine_id) WHERE status = 'running' DO NOTHING",
+             ON CONFLICT DO NOTHING",
         )
         .bind(run)
         .bind(routine)
@@ -523,7 +527,8 @@ pub(super) async fn begin(
         });
     }
     let now = sqlx::query(
-        "SELECT c.status, c.chat_id, c.answer, c.answered_at,
+        "SELECT c.status, c.chat_id, c.answer, c.answered_at, c.answered_by = $2 AS own_answer,
+                (SELECT COALESCE(NULLIF(a.display_name, ''), a.username) FROM users a WHERE a.id = c.answered_by) AS answerer,
                 COALESCE(v.active_generation IS NOT NULL AND v.generation_expires > clock_timestamp(), FALSE) AS live,
                 v.owner_id = $2 AND EXISTS (SELECT 1 FROM routine_runs x
                     WHERE x.card_id = c.id AND x.conversation_id = c.chat_id AND x.id <> $3) AS ours,
@@ -563,8 +568,15 @@ pub(super) async fn begin(
             let fresh = !answer.is_empty()
                 && answer != GO_ON
                 && answered.is_some_and(|a| last.is_none_or(|l| a > l));
+            // Another member's answer is passed on as theirs, never as the owner's.
+            let own: Option<bool> = now.get("own_answer");
+            let answerer: Option<String> = now.get("answerer");
             let content = if fresh {
-                format!("Go on with the card. My answer: {answer}")
+                match (own, answerer) {
+                    (Some(true), _) => format!("Go on with the card. My answer: {answer}"),
+                    (_, Some(who)) => format!("Go on with the card. {who} answered: {answer}"),
+                    _ => format!("Go on with the card. The answer on it: {answer}"),
+                }
             } else {
                 "Go on with the card.".to_owned()
             };
@@ -591,8 +603,11 @@ pub(super) async fn begin(
         .execute(pool)
         .await?;
     let started = async {
-        if earlier.is_none() {
-            run::prepare(s, &user, chat, st).await?;
+        // A new chat gets the routine's settings; an earlier one is narrowed to
+        // what the routine allows now, which may have changed since it asked.
+        match earlier {
+            None => run::prepare(s, &user, chat, st).await?,
+            Some(_) => run::narrow(s, &user, chat, st).await?,
         }
         link(pool, st, project, card.id, chat).await?;
         let overrides = models::ParameterOverrides {

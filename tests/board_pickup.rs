@@ -1017,7 +1017,7 @@ async fn another_members_answer_stays_on_the_card_in_up_next_and_says_whose_run_
 ) {
     let f = fixture(pool).await;
     let me = login(&f).await;
-    let (project, _) = setup(&f, &me).await;
+    let (project, routine) = setup(&f, &me).await;
     let ben = person(&f.pool, "Ben").await;
     share(&f.pool, project, ben.id).await;
     let (id, _) = asked(&f, &me, project, "Choose the axis").await;
@@ -1029,6 +1029,35 @@ async fn another_members_answer_stays_on_the_card_in_up_next_and_says_whose_run_
     )
     .await;
     assert_eq!(card["answer"], "Linear");
+    // The owner's next slot takes the card, and says whose answer it goes on with.
+    let (status, body) = call(
+        &f.app,
+        "POST",
+        &format!("/api/routines/{routine}/run"),
+        json!({}),
+        &me,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let mut second = None;
+    for _ in 0..100 {
+        if runs_on(&f.pool, id).await == 2 {
+            second = Some(run_of(&f.pool, id).await);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    ended(&f.pool, second.expect("a second run")).await;
+    let request = last_request(&f.seen);
+    let said = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .unwrap()["content"]
+        .clone();
+    assert_eq!(said, "Go on with the card. Ben answered: Linear");
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -1226,4 +1255,155 @@ async fn a_card_another_persons_pickup_run_works_now_is_not_handed_over(pool: Pg
         .await
         .unwrap();
     ended(&f.pool, run).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_answered_card_goes_on_with_the_pickups_settings_as_they_are_now(pool: PgPool) {
+    let f = fixture(pool).await;
+    let me = login(&f).await;
+    let (project, routine) = setup(&f, &me).await;
+    let routine: Uuid = routine.parse().unwrap();
+    let (id, chat) = asked(&f, &me, project, "Choose the axis").await;
+    // The chat the run asked in has the browser, a collection and a connection on.
+    let (collection, connection) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO knowledge_collections (id, owner_id, name) VALUES ($1, $2, 'Papers')")
+        .bind(collection)
+        .bind(me.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO connections (id, owner_id, name, url) VALUES ($1, $2, 'Cluster', 'https://cluster.invalid/mcp')")
+        .bind(connection)
+        .bind(me.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO conversation_collections (conversation_id, collection_id) VALUES ($1, $2)",
+    )
+    .bind(chat)
+    .bind(collection)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE conversations SET browser = TRUE WHERE id = $1")
+        .bind(chat)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    // Before the answer, the person turns the browser off for the pickup, drops the
+    // collection and turns the connection off.
+    sqlx::query("UPDATE routines SET browser = FALSE, collection_ids = '{}', connections_off = ARRAY[$2]::uuid[] WHERE id = $1")
+        .bind(routine)
+        .bind(connection)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    answer(&f, &me, project, id, "Log").await;
+    let mut second = None;
+    for _ in 0..100 {
+        let run = run_of(&f.pool, id).await;
+        if runs_on(&f.pool, id).await == 2 {
+            second = Some(run);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (_, _, again) = ended(&f.pool, second.expect("a second run")).await;
+    assert_eq!(again, Some(chat), "it went on in the same chat");
+    let (browser, collections, off): (bool, i64, i64) = sqlx::query_as(
+        "SELECT browser,
+                (SELECT COUNT(*) FROM conversation_collections WHERE conversation_id = c.id),
+                (SELECT COUNT(*) FROM conversation_connections_off WHERE conversation_id = c.id AND connection_id = $2)
+         FROM conversations c WHERE id = $1",
+    )
+    .bind(chat)
+    .bind(connection)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!((browser, collections, off), (false, 0, 1));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_card_one_pickup_claimed_is_not_taken_by_another_until_its_run_ends(pool: PgPool) {
+    let f = fixture(pool).await;
+    let me = login(&f).await;
+    let (project, routine) = setup(&f, &me).await;
+    let ben = person(&f.pool, "Ben").await;
+    share(&f.pool, project, ben.id).await;
+    let (status, body) = call(
+        &f.app,
+        "PUT",
+        &format!("/api/projects/{project}/pickup"),
+        json!({"model":"fixture-model","schedule":{"kind":"weekdays","time":"08:00"},"timeZone":"Europe/Berlin","prompt":""}),
+        &ben,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let bens = body["routine"]["id"].as_str().unwrap().to_owned();
+    let id = add(&f, &me, project, "Plot the sweep", "next").await;
+    // My pickup has claimed the card and is still getting its chat ready.
+    sqlx::query(
+        "INSERT INTO routine_runs (id, routine_id, owner_id, deadline_at, card_id)
+         VALUES (gen_random_uuid(), $1, $2, NOW() + INTERVAL '10 minutes', $3)",
+    )
+    .bind(Uuid::parse_str(&routine).unwrap())
+    .bind(me.id)
+    .bind(id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let (status, body) = call(
+        &f.app,
+        "POST",
+        &format!("/api/routines/{bens}/run"),
+        json!({}),
+        &ben,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(runs_on(&f.pool, id).await, 1, "one run on the card");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_run_whose_card_was_deleted_ends_as_such(pool: PgPool) {
+    let f = fixture(pool).await;
+    let me = login(&f).await;
+    let (project, routine) = setup(&f, &me).await;
+    let id = add(&f, &me, project, "Plot the sweep", "next").await;
+    let run = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO routine_runs (id, routine_id, owner_id, deadline_at, card_id)
+         VALUES ($1, $2, $3, NOW() + INTERVAL '10 minutes', $4)",
+    )
+    .bind(run)
+    .bind(Uuid::parse_str(&routine).unwrap())
+    .bind(me.id)
+    .bind(id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM project_cards WHERE id = $1")
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    obleth_chat::routines::run::execute(&f.state, f.state.gateway.clone().unwrap(), run)
+        .await
+        .unwrap();
+    let (status, summary, chat) = ended(&f.pool, run).await;
+    assert_eq!(
+        (status.as_str(), summary.as_str(), chat),
+        (
+            "skipped",
+            "The card was deleted before the run started",
+            None
+        )
+    );
+    assert!(
+        f.seen.lock().unwrap().is_empty(),
+        "nothing was sent to the model"
+    );
 }

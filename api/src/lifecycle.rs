@@ -94,6 +94,8 @@ pub enum TurnEnd {
     ShuttingDown,
     /// The sign-in that started the turn ended.
     SessionEnded,
+    /// The API token that started the turn was revoked.
+    Revoked,
     /// The model sent nothing for STALL_SECS. A tool turn pauses instead.
     Stalled,
     Failed(String),
@@ -106,6 +108,7 @@ impl TurnEnd {
             TurnEnd::Superseded => "Response is no longer active".into(),
             TurnEnd::ShuttingDown => "Service shutting down".into(),
             TurnEnd::SessionEnded => "Sign-in session ended".into(),
+            TurnEnd::Revoked => "The API token that started this was revoked".into(),
             TurnEnd::Stalled => format!(
                 "The model sent nothing for {} minutes",
                 crate::STALL_SECS / 60
@@ -122,7 +125,8 @@ impl TurnEnd {
             TurnEnd::Stopped
             | TurnEnd::Superseded
             | TurnEnd::ShuttingDown
-            | TurnEnd::SessionEnded => "interrupted",
+            | TurnEnd::SessionEnded
+            | TurnEnd::Revoked => "interrupted",
             TurnEnd::Stalled | TurnEnd::Failed(_) => "error",
         }
     }

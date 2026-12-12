@@ -354,6 +354,31 @@ impl Store {
         Ok(())
     }
 
+    /// Deletes the chat of a quiet routine run that nobody took up: only while it is
+    /// still archived and holds nothing but the run's own message, rechecked under the
+    /// owner's lock. Returns whether it was deleted.
+    pub async fn delete_quiet_run_chat(&self, owner: Uuid, id: Uuid) -> Result<bool, ApiError> {
+        let mut tx = self.owner_transaction(owner).await?;
+        recover_expired_in(&mut tx, owner).await?;
+        let untouched: bool = sqlx::query_scalar(
+            "SELECT c.archived AND c.active_generation IS NULL
+                    AND (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.role = 'user') <= 1
+                    AND NOT EXISTS (SELECT 1 FROM routine_runs x WHERE x.conversation_id = c.id AND x.seen_at IS NOT NULL)
+             FROM conversations c WHERE c.id = $1 AND c.owner_id = $2 FOR UPDATE",
+        )
+        .bind(id)
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(false);
+        if !untouched {
+            return Ok(false);
+        }
+        delete_in(&mut tx, owner, id).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Its owner left a temporary chat: it is deleted as Delete does. While a reply
     /// still runs, the reply is stopped and the sweep deletes the chat once it ends.
     pub async fn leave_temporary(&self, owner: Uuid, id: Uuid) -> Result<(), ApiError> {
@@ -887,12 +912,27 @@ impl Store {
         .bind(assistant_id)
         .execute(&mut *tx)
         .await?;
+        // A chat a routine's run left that gets a new message is the person's now.
+        sqlx::query("UPDATE routine_runs SET seen_at = NOW() WHERE conversation_id = $1 AND owner_id = $2 AND status <> 'running' AND seen_at IS NULL")
+            .bind(id)
+            .bind(owner)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         // The bytes come after the lock, so a slow bucket never holds the user
-        // row. The turn is already recorded, so a read that fails ends it as an
+        // row; the turn's lease is kept meanwhile, so a slow read does not let it run
+        // out. The turn is already recorded, so a read that fails ends it as an
         // error instead of leaving the response pending.
-        let (files, mut attached) = match attachments::read_turn(&self.files, files, attached).await
-        {
+        let reading = crate::lifecycle::keep_lease(
+            self.pool.clone(),
+            owner,
+            id,
+            generation_id,
+            crate::lifecycle::LEASE_RENEW_INTERVAL,
+        );
+        let read = attachments::read_turn(&self.files, files, attached).await;
+        drop(reading);
+        let (files, mut attached) = match read {
             Ok(read) => read,
             Err(error) => {
                 self.finish_turn_detailed(
@@ -1124,17 +1164,24 @@ async fn recover_expired_in(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
 ) -> Result<u64, ApiError> {
+    // A reply the person stopped is recorded as stopped, so Auto mode leaves it alone.
     let result = sqlx::query(
-        "WITH expired AS (
-           UPDATE conversations SET active_generation = NULL, generation_expires = NULL,generation_cancel_requested=FALSE,
-                  updated_at = clock_timestamp()
+        "WITH old AS (
+           SELECT id, generation_cancel_requested AS stopped FROM conversations
            WHERE owner_id = $1 AND active_generation IS NOT NULL AND generation_expires <= clock_timestamp()
-           RETURNING id
+           FOR UPDATE
+         ), expired AS (
+           UPDATE conversations c SET active_generation = NULL, generation_expires = NULL,generation_cancel_requested=FALSE,
+                  updated_at = clock_timestamp()
+           FROM old WHERE c.id = old.id
+           RETURNING c.id, old.stopped
          )
-         UPDATE messages SET status = 'interrupted', error_message = 'The response was interrupted when its generation lease expired. You can retry it.' FROM expired
+         UPDATE messages SET status = 'interrupted', error_message = CASE WHEN expired.stopped THEN $2
+             ELSE 'The response was interrupted when its generation lease expired. You can retry it.' END FROM expired
          WHERE messages.conversation_id = expired.id AND messages.status = 'pending'",
     )
     .bind(owner)
+    .bind(crate::lifecycle::TurnEnd::Stopped.message().as_ref())
     .execute(&mut **tx)
     .await?;
     crate::operations::recover_in(tx, owner).await?;

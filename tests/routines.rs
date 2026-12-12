@@ -13,7 +13,9 @@ use obleth_chat::{
     auth::{Auth, AuthConfig},
     connections::Connections,
     gateway::Gateway,
-    router, AppState,
+    router,
+    sandbox::{SandboxConfig, Sandboxes},
+    AppState,
 };
 use rsa::{pkcs8::EncodePrivateKey, RsaPrivateKey};
 use serde_json::{json, Value};
@@ -122,6 +124,12 @@ fn calls(list: &[(&str, &str, Value)]) -> Value {
 }
 
 async fn fixture(pool: PgPool) -> Fixture {
+    fixture_with(pool, false).await
+}
+
+/// `workspaces`: whether the person may have workspaces. Their Kubernetes API points
+/// nowhere, so none starts.
+async fn fixture_with(pool: PgPool, workspaces: bool) -> Fixture {
     let mcp_seen: Seen = Arc::default();
     let gateway_seen: Seen = Arc::default();
     let script: Script = Arc::new(Mutex::new(json!([])));
@@ -167,6 +175,34 @@ async fn fixture(pool: PgPool) -> Fixture {
     state.followups_enabled = false;
     // The mock listens on loopback, so private addresses are allowed here.
     state.connections = Some(Connections::new(pool.clone(), pem.as_bytes(), true).unwrap());
+    if workspaces {
+        let ca = std::env::temp_dir().join("obleth-routines-test-ca.pem");
+        std::fs::write(&ca, "").unwrap();
+        let token = std::env::temp_dir().join("obleth-routines-test-token");
+        std::fs::write(&token, "fixture-kube-token").unwrap();
+        std::env::set_var("OBLETH_CHAT_KUBE_API", "https://127.0.0.1:9");
+        std::env::set_var("OBLETH_CHAT_KUBE_CA_FILE", &ca);
+        std::env::set_var("OBLETH_CHAT_KUBE_TOKEN_FILE", &token);
+        let config = SandboxConfig {
+            namespace: "nowhere".into(),
+            image: "example.invalid/none".into(),
+            runtime_class: None,
+            storage_class: None,
+            storage: "1Gi".into(),
+            disk_limit: 1 << 30,
+            cpu_limit: "1".into(),
+            memory_limit: "1Gi".into(),
+            everyone: false,
+            slots: 8,
+            preview_domain: None,
+            preview_suffix: String::new(),
+            preview_scheme: "http".into(),
+            chat_origin: ORIGIN.into(),
+            idle: Duration::from_secs(3600),
+            retention: None,
+        };
+        state.sandboxes = Some(Sandboxes::new(config, pool.clone()).unwrap());
+    }
     Fixture {
         app: router(state, "branding".into()),
         pool,
@@ -1152,6 +1188,253 @@ async fn renew_never_brings_the_end_date_closer(pool: PgPool) {
             "{body}"
         );
     }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_run_with_workspace_off_never_starts_one_for_its_workers(pool: PgPool) {
+    let f = fixture_with(pool, true).await;
+    let admin = login(&f.app).await;
+    turn_on(&f, &admin).await;
+    sqlx::query("INSERT INTO model_profiles (model_id, name, worker) VALUES ('fixture-worker', 'Worker', TRUE)")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let id = make(&f, &admin, routine("Survey", "Survey the queue", false)).await;
+    let run = run_now(&f, &admin, &id).await;
+    assert_eq!(ended(&f.pool, run).await.0, "reported");
+    let request = f.gateway_seen.lock().unwrap()[0].clone();
+    let delegate = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "delegate")
+        .expect("workers are offered")
+        .clone();
+    let about = delegate["function"]["description"].as_str().unwrap();
+    assert!(about.contains("no tools or files"), "{about}");
+    assert!(delegate["function"]["parameters"]["properties"]
+        .get("repo")
+        .is_none());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn in_a_run_a_change_that_may_destroy_waits_whatever_the_chat_allows(pool: PgPool) {
+    let f = fixture(pool).await;
+    let admin = login(&f.app).await;
+    turn_on(&f, &admin).await;
+    let (status, created) = call(
+        &f.app,
+        "POST",
+        "/api/connections",
+        json!({"name":"Fixture","url":f.mcp_url,"token":TOKEN}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let connection: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+    let id = make(
+        &f,
+        &admin,
+        routine("Nightly", "Resubmit what failed", false),
+    )
+    .await;
+    *f.script.lock().unwrap() = calls(&[
+        ("call_a", "fixture__submit_job", json!({"script":"a.sh"})),
+        ("call_b", "fixture__submit_job", json!({"script":"b.sh"})),
+    ]);
+    let run = run_now(&f, &admin, &id).await;
+    let (call_id, _) = pending(&f.pool).await;
+    assert_eq!(call_id, "call_a");
+    let chat: Uuid = sqlx::query_scalar("SELECT conversation_id FROM routine_runs WHERE id = $1")
+        .bind(run)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    // The person turns Auto on in the run's chat and allows the tool for the chat.
+    sqlx::query("UPDATE conversations SET auto_approve = TRUE WHERE id = $1")
+        .bind(chat)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, _) = call(
+        &f.app,
+        "POST",
+        &format!("/api/conversations/{chat}/approvals"),
+        json!({"callId":"call_a","generationId":approval_generation(&f.pool, "call_a").await,"decision":"allow","remember":true}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // The next change that may destroy still waits for a person.
+    let (call_id, _) = pending(&f.pool).await;
+    assert_eq!(call_id, "call_b");
+    assert_eq!(tool_calls(&f.mcp_seen), ["submit_job"]);
+    call(
+        &f.app,
+        "POST",
+        &format!("/api/conversations/{chat}/approvals"),
+        json!({"callId":"call_b","generationId":approval_generation(&f.pool, "call_b").await,"decision":"deny"}),
+        &admin,
+    )
+    .await;
+    ended(&f.pool, run).await;
+    assert_eq!(tool_calls(&f.mcp_seen), ["submit_job"]);
+    // A connection whose owner turned confirmation off runs without asking, in a
+    // routine's run as anywhere.
+    sqlx::query("UPDATE connections SET confirm_actions = FALSE WHERE id = $1")
+        .bind(connection)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let run = run_now(&f, &admin, &id).await;
+    assert_eq!(ended(&f.pool, run).await.0, "reported");
+    assert_eq!(
+        tool_calls(&f.mcp_seen),
+        ["submit_job", "submit_job", "submit_job"]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_stop_at_the_time_limit_that_fails_is_tried_again(pool: PgPool) {
+    let f = fixture(pool).await;
+    let admin = login(&f.app).await;
+    turn_on(&f, &admin).await;
+    // The first Stop fails, as a passing database error would.
+    sqlx::query("CREATE SEQUENCE stop_tries")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE FUNCTION fail_first_stop() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF NEW.generation_cancel_requested AND NOT OLD.generation_cancel_requested THEN
+             IF nextval('stop_tries') = 1 THEN
+               RAISE EXCEPTION 'the database went away for a moment';
+             END IF;
+           END IF;
+           RETURN NEW;
+         END $$",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_first_stop BEFORE UPDATE ON conversations
+         FOR EACH ROW EXECUTE FUNCTION fail_first_stop()",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let id = make(
+        &f,
+        &admin,
+        routine("Slow", "Think slowly about the queue", false),
+    )
+    .await;
+    let run = run_now(&f, &admin, &id).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    sqlx::query("UPDATE routine_runs SET deadline_at = NOW() WHERE id = $1")
+        .bind(run)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    // The model would answer after a minute; the Stop tried again ends it well before.
+    let (status, summary, _) = ended(&f.pool, run).await;
+    assert_eq!(
+        (status.as_str(), summary.as_str()),
+        ("stopped", "Stopped at the time limit (10 minutes)")
+    );
+    let tries: i64 = sqlx::query_scalar("SELECT last_value FROM stop_tries")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(tries >= 2, "the Stop was tried again");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_quiet_runs_chat_the_person_took_up_is_kept_when_the_routine_goes(pool: PgPool) {
+    let f = fixture(pool).await;
+    let admin = login(&f.app).await;
+    turn_on(&f, &admin).await;
+    let id = make(
+        &f,
+        &admin,
+        routine("New papers", "Look for new papers", true),
+    )
+    .await;
+    let untouched = one_run(&f, &admin, &id, true).await;
+    let restored = one_run(&f, &admin, &id, true).await;
+    let rearchived = one_run(&f, &admin, &id, true).await;
+    let continued = one_run(&f, &admin, &id, true).await;
+    // Restored from the archive in bulk, without opening it.
+    let (status, _) = call(
+        &f.app,
+        "POST",
+        "/api/conversations/bulk",
+        json!({"ids":[restored, rearchived],"action":"unarchive"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // Then archived again: it was taken up all the same.
+    let (status, _) = call(
+        &f.app,
+        "POST",
+        "/api/conversations/bulk",
+        json!({"ids":[rearchived],"action":"archive"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // Written in without being opened, as an MCP client does.
+    *f.script.lock().unwrap() = json!([]);
+    let response = f
+        .app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/api/conversations/{continued}/messages"),
+            json!({"content":"Which of them is newest?","model":"fixture-model"}),
+            &admin,
+        ))
+        .await
+        .unwrap();
+    response.into_body().collect().await.unwrap();
+    for _ in 0..100 {
+        let going: bool = sqlx::query_scalar(
+            "SELECT active_generation IS NOT NULL FROM conversations WHERE id = $1",
+        )
+        .bind(continued)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        if !going {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Archived again, so only what was written in it says it was taken up.
+    sqlx::query("UPDATE conversations SET archived = TRUE WHERE id = $1")
+        .bind(continued)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, _) = call(
+        &f.app,
+        "DELETE",
+        &format!("/api/routines/{id}"),
+        Value::Null,
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(!kept(&f.pool, untouched).await, "nobody took it up");
+    assert!(kept(&f.pool, restored).await, "restored from the archive");
+    assert!(
+        kept(&f.pool, rearchived).await,
+        "restored, then archived again"
+    );
+    assert!(kept(&f.pool, continued).await, "written in");
 }
 
 /// The reply a step waiting for approval belongs to, as its card names it.

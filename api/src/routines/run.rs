@@ -38,8 +38,6 @@ use uuid::Uuid;
 
 /// How often the runner looks at a run it started.
 const WATCH_EVERY: Duration = Duration::from_secs(2);
-/// How long it waits for a stopped turn to end before leaving it to lease recovery.
-const STOP_WAIT: Duration = Duration::from_secs(120);
 /// A run still marked running this long after its time limit lost its replica.
 const ORPHAN_MINUTES: i32 = 10;
 
@@ -413,13 +411,15 @@ pub(super) struct Starting {
     pub(super) connections_off: Vec<Uuid>,
     pub(super) workspace: bool,
     pub(super) browser: bool,
+    /// A board pickup's run, whose card may be gone by now.
+    pub(super) board: bool,
 }
 
 async fn load(pool: &PgPool, run: Uuid) -> Result<Option<Starting>, sqlx::Error> {
     let Some(row) = sqlx::query(
         "SELECT x.id AS run, r.id, r.owner_id, r.name, r.prompt, r.model, r.project_id,
                 r.collection_ids, r.connections_off, r.workspace, r.browser, r.quiet, r.time_zone,
-                r.notes, x.by_hand, x.card_id, k.title AS card_title,
+                r.notes, r.kind, x.by_hand, x.card_id, k.title AS card_title,
                 l.status AS last_status,
                 to_char(l.started_at AT TIME ZONE r.time_zone, 'FMDay FMDD FMMonth YYYY \"at\" HH24:MI') AS last_local
          FROM routine_runs x JOIN routines r ON r.id = x.routine_id
@@ -457,6 +457,7 @@ async fn load(pool: &PgPool, run: Uuid) -> Result<Option<Starting>, sqlx::Error>
                     handed: row.get("by_hand"),
                     instructions: row.get("prompt"),
                 }),
+            workspace: row.get("workspace"),
         },
         owner: row.get("owner_id"),
         prompt: row.get("prompt"),
@@ -466,6 +467,7 @@ async fn load(pool: &PgPool, run: Uuid) -> Result<Option<Starting>, sqlx::Error>
         connections_off: row.get("connections_off"),
         workspace: row.get("workspace"),
         browser: row.get("browser"),
+        board: row.get::<String, _>("kind") == "board",
     }))
 }
 
@@ -499,6 +501,16 @@ pub async fn execute(s: &AppState, gateway: Gateway, run: Uuid) -> Result<(), sq
     };
     let begun = if starting.run.card.is_some() {
         pickup::begin(s, gateway, &starting).await
+    } else if starting.board {
+        // Its card was deleted after the claim: there is nothing to work.
+        Err(Ending {
+            counts: false,
+            ..Ending::new(
+                Outcome::Skipped,
+                "The card was deleted before the run started",
+            )
+        }
+        .into())
     } else {
         begin(s, gateway, &starting).await
     };
@@ -698,14 +710,61 @@ pub(super) async fn prepare(
     Ok(())
 }
 
+/// Narrows an earlier run's chat, which a run goes on in, to what the routine allows
+/// now: the browser off when the routine has it off, the connections it does not
+/// use off, and only collections it still searches. What the chat itself has off
+/// stays off. The workspace follows the run itself (`Run::workspace`).
+pub(super) async fn narrow(
+    s: &AppState,
+    user: &crate::auth::Identity,
+    chat: Uuid,
+    st: &Starting,
+) -> Result<(), ApiError> {
+    let pool = &s.store.pool;
+    if !st.browser {
+        sqlx::query("UPDATE conversations SET browser = FALSE WHERE id = $1 AND owner_id = $2")
+            .bind(chat)
+            .bind(user.id)
+            .execute(pool)
+            .await?;
+    }
+    sqlx::query(
+        "DELETE FROM conversation_collections cc USING conversations c
+         WHERE cc.conversation_id = c.id AND c.id = $1 AND c.owner_id = $2
+           AND NOT (cc.collection_id = ANY($3))",
+    )
+    .bind(chat)
+    .bind(user.id)
+    .bind(&st.collections)
+    .execute(pool)
+    .await?;
+    if !st.connections_off.is_empty() {
+        sqlx::query(
+            "INSERT INTO conversation_connections_off (conversation_id, connection_id)
+             SELECT $1, id FROM connections WHERE id = ANY($3) AND (owner_id = $2 OR owner_id IS NULL)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(chat)
+        .bind(user.id)
+        .bind(&st.connections_off)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Waits for the run's turn to end, stopping it at the run's deadline as Stop does.
-/// Returns whether it was stopped at the time limit.
+/// A Stop that fails is tried again against the same turn on the next look, and the
+/// run keeps its place until the turn has really ended: a turn that was stopped
+/// renews its lease no more, so it ends within the lease. Returns whether it was
+/// stopped at the time limit.
 async fn watch(s: &AppState, owner: Uuid, chat: Uuid, generation: Uuid, run: Uuid) -> bool {
     let pool = &s.store.pool;
-    let mut stopped: Option<tokio::time::Instant> = None;
+    let mut stopped = false;
     loop {
         let state: Result<(bool, bool), _> = sqlx::query_as(
-            "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = $1 AND active_generation = $2),
+            "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = $1 AND active_generation = $2
+                           AND generation_expires > clock_timestamp()),
                     COALESCE((SELECT deadline_at <= NOW() FROM routine_runs WHERE id = $3), TRUE)",
         )
         .bind(chat)
@@ -721,21 +780,20 @@ async fn watch(s: &AppState, owner: Uuid, chat: Uuid, generation: Uuid, run: Uui
                 false
             }
         };
-        if stopped.is_none() && due {
+        if !stopped && due {
             match lifecycle::request_stop(s, owner, chat, generation).await {
-                Ok(()) => tracing::info!(chat = %chat, "a routine's run reached its time limit"),
+                Ok(()) => {
+                    tracing::info!(chat = %chat, "a routine's run reached its time limit");
+                    stopped = true;
+                }
                 Err(error) => {
-                    tracing::warn!(chat = %chat, "routines: could not stop a run: {}", error.1)
+                    tracing::warn!(chat = %chat, "routines: could not stop a run, trying again: {}", error.1)
                 }
             }
-            stopped = Some(tokio::time::Instant::now());
-        }
-        if stopped.is_some_and(|at| at.elapsed() > STOP_WAIT) {
-            break;
         }
         tokio::time::sleep(WATCH_EVERY).await;
     }
-    stopped.is_some()
+    stopped
 }
 
 /// Records how a run whose turn has ended went, from its chat.

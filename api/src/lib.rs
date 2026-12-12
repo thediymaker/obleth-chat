@@ -815,8 +815,10 @@ pub(crate) async fn launch_turn(
     // A conversation with a workspace gives the model its tools. Catalog metadata
     // often under-reports tool support, so the explicit workspace choice decides; a
     // model that cannot call tools answers without them or reports the error.
+    // A routine's run with Workspace off leaves the chat's workspace alone.
+    let no_workspace = matches!(&starter, Started::Routine(run) if !run.workspace);
     let workspace = match &s.sandboxes {
-        Some(sb) if sb.allowed(&user) => sb.get(user.id, id).await?,
+        Some(sb) if sb.allowed(&user) && !no_workspace => sb.get(user.id, id).await?,
         _ => None,
     };
     // Connection tools go to every chat whose model may call tools.
@@ -1496,7 +1498,9 @@ async fn run_generation(
             tools.push(code::tool_definition());
         }
     }
-    let may_launch = s.sandboxes.as_ref().is_some_and(|sb| sb.allowed(&user));
+    // Nor does such a run start one, for delegated work either.
+    let may_launch = s.sandboxes.as_ref().is_some_and(|sb| sb.allowed(&user))
+        && !routine.as_ref().is_some_and(|run| !run.workspace);
     let worker_files = if workspace.is_some() {
         agents::Files::Workspace
     } else if may_launch {
@@ -2643,10 +2647,15 @@ async fn run_generation(
                         }
                         _ => false,
                     };
+                    // Nobody watches a routine's run: there a change that may destroy or
+                    // replace waits for a person, whatever Auto or a chat grant allow.
+                    let unattended = routine.is_some() && replaces;
                     if set.needs_approval(index)
-                        && !auto
-                        && !routine_granted
-                        && !connections::granted(&s.store.pool, id, set.grant(index)).await
+                        && (unattended
+                            || (!auto
+                                && !routine_granted
+                                && !connections::granted(&s.store.pool, id, set.grant(index))
+                                    .await))
                     {
                         // What the card shows comes from the code that will carry the
                         // call out; a call it would refuse is refused without asking.
@@ -3132,10 +3141,9 @@ async fn run_generation(
                 }
                 // A token is revoked to stop what it can do, so that holds in
                 // Auto mode too.
-                Started::Token(token) if due => Some((
-                    s.auth.token_live(*token).await,
-                    TurnEnd::from("The API token that started this was revoked"),
-                )),
+                Started::Token(token) if due => {
+                    Some((s.auth.token_live(*token).await, TurnEnd::Revoked))
+                }
                 _ => None,
             };
             match live {

@@ -192,7 +192,8 @@ function NeedCard({ need }: { need: GlobusNeed }) {
   );
 }
 
-/** The transfers this reply started or looked at, and what Globus needs from the person. */
+/** Every transfer this reply started or looked at, and all Globus needs from the person:
+ *  any of them may need the person. */
 export function TransferCards({ m }: { m: Message }) {
   const transfers = transferCards(m.activity);
   const needs = globusNeeds(m.activity);
@@ -201,12 +202,12 @@ export function TransferCards({ m }: { m: Message }) {
     <>
       {transfers.length > 0 && (
         <div className={cn("grid gap-2", transfers.length > 1 && "min-[900px]:grid-cols-2")}>
-          {transfers.slice(-4).map((item) => (
+          {transfers.map((item) => (
             <TransferCard key={item.key} item={item} />
           ))}
         </div>
       )}
-      {needs.slice(-2).map((need) => (
+      {needs.map((need) => (
         <NeedCard key={need.key} need={need} />
       ))}
     </>

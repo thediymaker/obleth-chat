@@ -171,3 +171,17 @@ test("the Allow card shows a transfer's two collections, every item and what it 
   expect(screen.getAllByText("Folder, with everything in it")).toHaveLength(1);
   expect(screen.getByText("Copies every file, and replaces files with the same names at the destination")).toBeInTheDocument();
 });
+
+test("every transfer of a reply is shown, the first one needing the person among them", () => {
+  const ended = (i: number) => step({ kind: "globus-transfer", transfer: transfer({ id: `t${i}`, label: `Run ${i}`, status: "SUCCEEDED", filesTransferred: 12 }) });
+  renderWithQueries(
+    <TransferCards
+      m={message([
+        step({ kind: "globus-transfer", transfer: transfer({ id: "n", label: "Stopped one", status: "INACTIVE", niceStatus: "CREDENTIALS_EXPIRED", niceStatusText: "The credentials for Lab scratch have expired" }) }),
+        ...[1, 2, 3, 4, 5].map(ended),
+      ])}
+    />,
+  );
+  expect(screen.getByRole("article", { name: "Transfer Stopped one: Needs you" })).toBeInTheDocument();
+  expect(screen.getAllByRole("article", { name: /^Transfer Run \d/ })).toHaveLength(5);
+});

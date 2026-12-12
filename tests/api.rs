@@ -1543,6 +1543,33 @@ async fn a_send_at_capacity_is_refused_before_any_discovery(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_group_share_without_a_group_is_refused(pool: PgPool) {
+    let (app, _, _, task) = fixture(pool).await;
+    let (cookie, csrf, _) = login(&app, "test-admin").await;
+    let id = conversation(&app, &cookie, &csrf).await;
+    let response = app
+        .clone()
+        .oneshot(req(
+            "PUT",
+            &format!("/api/conversations/{id}/share"),
+            json!({"scope":"group"}),
+            &cookie,
+            &csrf,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let shared = fetch(
+        &app,
+        &format!("/api/conversations/{id}/share"),
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(value(shared).await["share"]["scope"], "none");
+    task.abort();
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn a_shared_chat_answers_not_modified_until_it_changes(pool: PgPool) {
     let (app, _, _, task) = fixture(pool).await;
     let (cookie, csrf, _) = login(&app, "test-admin").await;

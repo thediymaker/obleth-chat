@@ -445,6 +445,17 @@ impl Store {
         id: Uuid,
     ) -> Result<Conversation, ApiError> {
         let mut tx = self.owner_transaction(viewer).await?;
+        // Asked again now: a fork can wait its turn, and the share may have ended since.
+        let still: Option<Uuid> = sqlx::query_scalar(&format!(
+            "SELECT c.id FROM conversations c WHERE c.id = $2 AND c.owner_id = $3 AND (c.owner_id = $1 OR {}) FOR SHARE OF c",
+            crate::shares::SEES
+        ))
+        .bind(viewer)
+        .bind(id)
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await?;
+        still.ok_or_else(ApiError::not_found)?;
         let original = read_conversation(&mut tx, owner, id).await?;
         require_conversation_capacity(&mut tx, viewer).await?;
         // A reply still being written is left out; the rest of the chat is copied.

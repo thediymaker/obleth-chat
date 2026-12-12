@@ -63,9 +63,11 @@ export interface MarkdownProps {
   className?: string;
   /** Saves a code block to the Library; without it the Save buttons are hidden. */
   onSaveCode?: (item: SaveCodeItem) => void;
+  /** The shared chat being read, whose images show inline. */
+  sharedChat?: string;
 }
 
-export const Markdown = memo(function Markdown({ text, cite, className, onSaveCode }: MarkdownProps) {
+export const Markdown = memo(function Markdown({ text, cite, className, onSaveCode, sharedChat }: MarkdownProps) {
   const ref = useRef<HTMLDivElement>(null);
   // Bumped when a library or drawing finished, so the HTML is made again with it.
   const [version, setVersion] = useState(0);
@@ -73,7 +75,7 @@ export const Markdown = memo(function Markdown({ text, cite, className, onSaveCo
   const source = String(text ?? "");
   // eslint-disable-next-line react-hooks/exhaustive-deps -- version and theme change
   // what markdown() returns
-  const made = useMemo(() => markdown(source), [source, version, theme]);
+  const made = useMemo(() => markdown(source, sharedChat), [source, sharedChat, version, theme]);
   const html = useMemo(() => (cite ? cite(made) : made), [made, cite]);
 
   useEffect(() => {
@@ -83,12 +85,12 @@ export const Markdown = memo(function Markdown({ text, cite, className, onSaveCo
     hydrate(root).then((waited) => {
       // Only draw again when something changed: a language no grammar reads would
       // otherwise ask forever.
-      if (live && waited && markdown(source) !== made) setVersion((v) => v + 1);
+      if (live && waited && markdown(source, sharedChat) !== made) setVersion((v) => v + 1);
     });
     return () => {
       live = false;
     };
-  }, [html, made, source]);
+  }, [html, made, source, sharedChat]);
 
   const onClick = useCallback(
     (event: React.MouseEvent<HTMLDivElement>) => {

@@ -133,6 +133,7 @@ function setup({ papers = [paper], detail = state(), files = {}, comments = [], 
     if (path === "/api/projects/p1/papers") return { papers, limit: 10, templates: [], decks: [] };
     if (path === "/api/projects/p1/papers/pa1" || path === "/api/projects/p1/papers/pa1/state") return detail;
     if (path.startsWith("/api/projects/p1/papers/pa1/file?path=")) return all[decodeURIComponent(path.split("path=")[1]!)] ?? file("x", "");
+    if (path === "/api/projects/p1/papers/pa1/files") return { files: (options.body as { paths: string[] }).paths.map((p) => all[p] ?? file(p, "")) };
     if (path === "/api/projects/p1/papers/pa1/comments") return { comments };
     if (path === "/api/projects/p1/papers/pa1/numbers") return numbers;
     if (path === "/api/projects/p1/papers/pa1/save") return save ?? { state: "saved", main: SHA, saved: ["paper/main.tex"], message: "Update paper/main.tex" };
@@ -185,6 +186,25 @@ describe("the Paper tab", () => {
     expect(await within(nav).findByRole("button", { name: "Results" })).toBeInTheDocument();
     expect(screen.getByTestId("pdf")).toHaveTextContent("/api/projects/p1/papers/pa1/pdf?build=mine");
     expect(await screen.findByLabelText("Text of paper/main.tex")).toHaveValue(MAIN);
+  });
+
+  it("reads the outline's other files in one request", async () => {
+    const calls = setup({
+      detail: state({ files: [...state().files, { path: "paper/intro.tex", size: 30, kind: "text" }, { path: "paper/method.tex", size: 30, kind: "text" }] }),
+      files: {
+        "paper/main.tex": file("paper/main.tex", MAIN.replace("\\section{Results}", "\\input{intro}\n\\input{method}\n\\section{Results}")),
+        "paper/intro.tex": file("paper/intro.tex", "\\section{Background}\n"),
+        "paper/method.tex": file("paper/method.tex", "\\section{Method}\n"),
+      },
+    });
+    renderPage(<ProjectPaper projectId="p1" />);
+    expect((await screen.findAllByRole("button", { name: "Method" })).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("button", { name: "Background" }).length).toBeGreaterThan(0);
+    const reads = calls.filter((c) => c.path.endsWith("/files"));
+    expect(reads.length).toBeGreaterThan(0);
+    expect(reads).toHaveLength(1);
+    expect(reads[0]!.body).toEqual({ paths: ["paper/main.tex", "paper/intro.tex", "paper/method.tex"] });
+    expect(calls.filter((c) => c.path.includes("/file?path=paper%2Fintro") || c.path.includes("/file?path=paper/intro"))).toHaveLength(0);
   });
 
   it("keeps typing as a draft from the main it began with, and counts it for Save", async () => {

@@ -23,7 +23,7 @@ test("people see nothing about Globus until an administrator sets it up", async 
 });
 
 test("an administrator registers the app with the redirect address shown, and the secret is sent once", async () => {
-  const calls = mockApi((path, options) => (options.method === "PUT" ? { ...set(), ...admin({ clientId: "8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70", hasSecret: true, people: 0 }) } : { configured: false, ...admin() }), { connections: true });
+  const calls = mockApi((_path, options) => (options.method === "PUT" ? { ...set(), ...admin({ clientId: "8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70", hasSecret: true, people: 0 }) } : { configured: false, ...admin() }), { connections: true });
   renderPage(<GlobusSection />, { user: { role: "admin" } });
   expect(await screen.findByLabelText("Redirect address")).toHaveValue("https://chat.example.edu/api/globus/callback");
   expect(screen.getByText(/not a native app/)).toBeInTheDocument();
@@ -37,7 +37,7 @@ test("an administrator registers the app with the redirect address shown, and th
 });
 
 test("a client ID and secret Globus refuses are not saved, and the form says so", async () => {
-  mockApi((path, options) => (options.method === "PUT" ? new ApiError("Globus did not accept this client ID and secret. Check both at app.globus.org and enter them again.", 400) : { configured: false, ...admin() }), { connections: true });
+  mockApi((_path, options) => (options.method === "PUT" ? new ApiError("Globus did not accept this client ID and secret. Check both at app.globus.org and enter them again.", 400) : { configured: false, ...admin() }), { connections: true });
   renderPage(<GlobusSection />, { user: { role: "admin" } });
   await userEvent.type(await screen.findByLabelText("Client ID"), "8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70");
   await userEvent.type(screen.getByLabelText("Client secret"), "wrong");
@@ -48,7 +48,7 @@ test("a client ID and secret Globus refuses are not saved, and the form says so"
 
 test("when Globus cannot be reached to check them, the app is saved and the toast says they were not checked", async () => {
   vi.mocked(toast).mockClear();
-  mockApi((path, options) => (options.method === "PUT" ? { ...set(), ...admin({ clientId: "8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70", hasSecret: true, people: 0 }), checked: false } : { configured: false, ...admin() }), { connections: true });
+  mockApi((_path, options) => (options.method === "PUT" ? { ...set(), ...admin({ clientId: "8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70", hasSecret: true, people: 0 }), checked: false } : { configured: false, ...admin() }), { connections: true });
   renderPage(<GlobusSection />, { user: { role: "admin" } });
   await userEvent.type(await screen.findByLabelText("Client ID"), "8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70");
   await userEvent.type(screen.getByLabelText("Client secret"), "s3cret");
@@ -81,7 +81,7 @@ test("a person connects through Globus, and sees whom they are connected as", as
 });
 
 test("connected: Globus can be switched off for one's chats, and disconnecting is confirmed", async () => {
-  const calls = mockApi((path, options) => (options.method === "DELETE" ? { ...set(), revoked: true } : options.method === "PATCH" ? {} : set({ account: { state: "connected", identity: "ada@uni.example" } })), { connections: true });
+  const calls = mockApi((_path, options) => (options.method === "DELETE" ? { ...set(), revoked: true } : options.method === "PATCH" ? {} : set({ account: { state: "connected", identity: "ada@uni.example" } })), { connections: true });
   renderPage(<GlobusSection />, { user: { role: "user" } });
   expect(await screen.findByText("ada@uni.example")).toBeInTheDocument();
   expect(screen.getByText(/Connected as/)).toBeInTheDocument();

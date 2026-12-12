@@ -644,7 +644,9 @@ async fn page(
 
 const MAX_MESSAGE_CHARS: usize = 20_000;
 const MAX_TURNS: usize = 40;
-const MAX_HISTORY_BYTES: usize = 200_000;
+// Under the 128 KiB request body limit, with room for the message, so the trim
+// below is what shortens a long conversation rather than a refused request.
+const MAX_HISTORY_BYTES: usize = 96 * 1024;
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]

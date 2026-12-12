@@ -29,6 +29,10 @@ describe("transferView", () => {
   });
   it("says what it moved once it is done, and why it failed or waits", () => {
     expect(transferView(transfer({ status: "SUCCEEDED", bytes: 9_800_000_000, files: 12, filesTransferred: 12, rate: 5 })).line).toBe("Moved 9.80 GB · 12 files");
+    // An ended transfer that moved none of its files does not show the total as moved.
+    expect(transferView(transfer({ status: "FAILED", files: 12, filesTransferred: 0 })).line).toBe("0 of 12 files");
+    expect(transferView(transfer({ status: "SUCCEEDED", bytes: 9_800_000_000, files: 12, filesTransferred: 10, filesSkipped: 2 })).line).toBe("Moved 9.80 GB · 10 of 12 files · 2 skipped");
+    expect(transferView(transfer({ status: "SUCCEEDED", files: 12 })).line).toBe("12 files");
     const failed = transferView(transfer({ status: "FAILED", fatal: { code: "PERMISSION_DENIED", description: "Permission denied on the destination" }, faults: 3 }));
     expect([failed.state, failed.why, failed.faults, failed.share]).toEqual(["Failed", "Permission denied on the destination", "3 faults", null]);
     const needs = transferView(transfer({ status: "INACTIVE", niceStatus: "CREDENTIALS_EXPIRED", niceStatusText: "The credentials for the destination have expired" }));

@@ -114,7 +114,10 @@ export function transferView(t: Transfer): TransferView {
     done = Number(t.filesTransferred) || 0;
   const going = tone === "moving" || tone === "trouble" || tone === "queued" || tone === "needs";
   const data = going ? (total > 0 ? `${size(moved)} of about ${size(total)}` : moved > 0 ? `${size(moved)} moved` : "") : moved > 0 ? `Moved ${size(moved)}` : "";
-  const count = files > 0 ? (going ? `${done.toLocaleString()} of ${plural(files, "file")}` : plural(done || files, "file")) : "";
+  // An ended transfer that moved fewer files than it had, none among them, says so;
+  // a record that never counted what moved shows the total.
+  const partly = going || (t.filesTransferred != null && done !== files);
+  const count = files > 0 ? (partly ? `${done.toLocaleString()} of ${plural(files, "file")}` : plural(files, "file")) : "";
   const skipped = Number(t.filesSkipped) > 0 ? `${Number(t.filesSkipped).toLocaleString()} skipped` : "";
   const share = (tone === "moving" || tone === "trouble") && total > 0 ? Math.min(1, Math.max(0, moved / total)) : null;
   const faults = Number(t.faults) || 0;

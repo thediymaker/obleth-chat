@@ -754,6 +754,68 @@ async fn drafts_are_each_persons_and_save_merges_what_others_saved(pool: PgPool)
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn several_files_are_read_at_once_each_with_the_persons_draft(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let ben = person(&pool, "Ben").await;
+    let p = project(&pool, &ana, &[&ben]).await;
+    let paper = start(&pool, &ana, p, "article").await;
+    let base = main_of(&pool, p).await;
+    let original = git(&pool, p, &["show", "main:paper/main.tex"]).await;
+    draft(&pool, &paper, &ana, "paper/main.tex", &base, "Ana's text").await;
+    let app = app(&pool).await;
+    let path = format!("/api/projects/{p}/papers/{}/files", paper.id);
+    let (status, read) = call(
+        &app,
+        &ben,
+        "POST",
+        &path,
+        json!({"paths": ["paper/main.tex", "paper/missing.tex", "paper/main.tex"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    let files = read["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0]["path"], "paper/main.tex");
+    assert_eq!(files[0]["main"]["content"], original.as_str());
+    assert_eq!(files[0]["main"]["sha"], base.as_str());
+    // Another person's draft is theirs alone.
+    assert_eq!(files[0]["draft"], Value::Null);
+    assert_eq!(files[1]["main"]["exists"], false);
+    let (_, mine) = call(
+        &app,
+        &ana,
+        "POST",
+        &path,
+        json!({"paths": ["paper/main.tex"]}),
+    )
+    .await;
+    assert_eq!(mine["files"][0]["draft"]["content"], "Ana's text");
+    // Only the paper's own folder, and a bounded number at once.
+    let (status, _) = call(
+        &app,
+        &ana,
+        "POST",
+        &path,
+        json!({"paths": ["../secret.tex"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let many: Vec<String> = (0..31).map(|i| format!("paper/f{i}.tex")).collect();
+    let (status, _) = call(&app, &ana, "POST", &path, json!({ "paths": many })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let outsider = person(&pool, "Cy").await;
+    let (status, _) = call(
+        &app,
+        &outsider,
+        "POST",
+        &path,
+        json!({"paths": ["paper/main.tex"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn a_clash_is_not_saved_until_the_person_chooses(pool: PgPool) {
     let ana = person(&pool, "Ana").await;
     let ben = person(&pool, "Ben").await;

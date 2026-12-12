@@ -23,7 +23,7 @@ import { type Intent, intents, shownIntent } from "@/lib/chat/home";
 import type { Attachment } from "@/lib/chat/types";
 import { useCapabilities, useConversations } from "@/lib/queries";
 import { ChatMenuItems } from "./chat-menu";
-import { NEW_CHAT_EVENT, OPEN_SEARCH_EVENT, useChat, useChatContent, useChatSelect, useChatStore } from "./chat-provider";
+import { NEW_CHAT_EVENT, OPEN_SEARCH_EVENT, useChat, useChatContent, useChatStore } from "./chat-provider";
 import { Composer, TemporaryNote } from "./composer";
 import { FocusToggle } from "./focus-toggle";
 import { IntentTabs, RunningNow } from "./home-parts";

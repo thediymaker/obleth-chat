@@ -86,6 +86,16 @@ describe("MessageView", () => {
     expect(screen.queryByRole("button", { name: "Good response" })).toBeNull();
     expect(screen.getByRole("button", { name: "Copy response" })).toBeTruthy();
   });
+
+  it("shows a shared chat's images inline to its viewers", () => {
+    const chat = "6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b";
+    const src = `/api/shared/${chat}/images/0b0c3a52-5f0e-4c6e-9d43-8c1e0f2a9b11`;
+    view([user, { ...answer, content: `![Plot](${src})` }], 1, (store) => {
+      store.shared = { scope: "link", ownerName: "Ana" };
+      (store.active as { id: string }).id = chat;
+    });
+    expect(screen.getByRole("img", { name: "Plot" })).toHaveAttribute("src", src);
+  });
 });
 
 describe("the thinking row", () => {

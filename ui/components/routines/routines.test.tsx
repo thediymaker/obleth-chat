@@ -200,7 +200,7 @@ describe("a routine's page", () => {
   });
 
   test("removing a grant asks again from the next run", async () => {
-    const calls = mockApi((path, options) => (options.method === "DELETE" ? detail({ grants: [] }) : detail()), { routines: true });
+    const calls = mockApi((_path, options) => (options.method === "DELETE" ? detail({ grants: [] }) : detail()), { routines: true });
     renderPage(<RoutinePage id="r1" />);
     await userEvent.click(await screen.findByRole("button", { name: "Ask again before List jobs" }));
     await waitFor(() => expect(calls).toContainEqual({ path: "/api/routines/r1/grants", method: "DELETE", body: { connectionId: "c1", tool: "squeue" } }));

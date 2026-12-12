@@ -535,6 +535,20 @@ async fn a_published_app_answers_on_its_chat_page_as_the_person_chatting(pool: P
         reply["output"],
         json!({"answer": "You asked: Hi", "turns": 2})
     );
+    // A long conversation still fits the request; the oldest turns are left out.
+    let long = "x".repeat(30_000);
+    let (status, reply) = call(
+        &app,
+        &other,
+        "POST",
+        &chat,
+        json!({"message": "Hi", "history": [
+            {"role": "user", "content": long}, {"role": "assistant", "content": long},
+            {"role": "user", "content": long}, {"role": "assistant", "content": long}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["output"]["turns"], 3, "{reply}");
     let (status, error) = call(
         &app,
         &other,

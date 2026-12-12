@@ -115,6 +115,18 @@ test('images Chat stored are shown; look-alike paths stay links', () => {
   assert.equal((html.match(/<img /g) || []).length, 1);
 });
 
+test("a shared chat's images are shown to its viewers, only from that chat's shared route", () => {
+  const chat = '6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b';
+  const image = '0b0c3a52-5f0e-4c6e-9d43-8c1e0f2a9b11';
+  const other = '11111111-2222-4333-8444-555555555555';
+  const text = `![Plot](/api/shared/${chat}/images/${image}) ![x](/api/shared/${other}/images/${image}) ![y](/api/shared/${chat}/images/../${image})`;
+  const html = markdown(text, chat);
+  assert.match(html, new RegExp(`<a class="generated-image" href="/api/shared/${chat}/images/${image}"[^>]*><img src="/api/shared/${chat}/images/${image}" alt="Plot" loading="lazy"></a>`));
+  assert.equal((html.match(/<img /g) || []).length, 1);
+  // Outside a shared chat, the route stays a link.
+  assert.equal((markdown(text).match(/<img /g) || []).length, 0);
+});
+
 // From tests/client.test.mjs.
 test('HTML and code fences from model content remain inert', () => {
   const html = markdown('<img src=x onerror=alert(1)>\n\n**hello**\n\n```<script>\n</code><svg onload=alert(1)>\n```');

@@ -71,6 +71,21 @@ const TYPES: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpe
 /** A figure as a data: URL, typed by its name as the figure route serves it. An SVG
  *  shown as an image runs no script. */
 async function readFigure(projectId: string, paperId: string, path: string): Promise<string> {
+  // A few at a time: each read loads the project's code on the server.
+  while (reading >= MAX_READS) await new Promise<void>((go) => waiting.push(go));
+  reading++;
+  try {
+    return await readOne(projectId, paperId, path);
+  } finally {
+    reading--;
+    waiting.shift()?.();
+  }
+}
+const MAX_READS = 4;
+let reading = 0;
+const waiting: (() => void)[] = [];
+
+async function readOne(projectId: string, paperId: string, path: string): Promise<string> {
   // Read as the PDF is: from the page's own origin, with the person's session.
   const response = await fetch(figureUrl(projectId, paperId, path), { credentials: "same-origin", cache: "no-store" });
   if (!response.ok) throw new Error(`The image could not be read (${response.status})`);
@@ -82,7 +97,7 @@ async function readFigure(projectId: string, paperId: string, path: string): Pro
 }
 
 export function MarpView({ projectId, paperId, folder, deckFolder, text, mainSha, title, className, handle }: Props) {
-  const [drawn, setDrawn] = useState<{ html: string; css: string } | null>(null);
+  const [drawn, setDrawn] = useState<{ html: string; css: string; text: string } | null>(null);
   const [error, setError] = useState("");
   const [width, setWidth] = useState(0);
   const [current, setCurrent] = useState(1);
@@ -98,7 +113,7 @@ export function MarpView({ projectId, paperId, folder, deckFolder, text, mainSha
         .then((m) => {
           if (gone) return;
           const { html, css } = m.render(text);
-          setDrawn({ html, css });
+          setDrawn({ html, css, text });
           setError("");
         })
         .catch((e) => !gone && setError(e instanceof Error ? e.message : String(e)));
@@ -258,7 +273,7 @@ export function MarpView({ projectId, paperId, folder, deckFolder, text, mainSha
           />
         )}
       </div>
-      {deck && <PrintView open={printing} onOpenChange={setPrinting} html={deck.html} css={deck.css} title={title} pending={pending} />}
+      {deck && <PrintView open={printing} onOpenChange={setPrinting} html={deck.html} css={deck.css} title={title} ready={drawn?.text === text && pending === 0} />}
     </div>
   );
 }
@@ -266,9 +281,10 @@ export function MarpView({ projectId, paperId, folder, deckFolder, text, mainSha
 /** The rendered deck, one slide a page, in a frame of the app's own origin so the page
  *  can open the browser's print dialog for it; the frame runs no scripts and its
  *  document loads nothing. */
-function PrintView({ open, onOpenChange, html, css, title, pending }: { open: boolean; onOpenChange: (open: boolean) => void; html: string; css: string; title: string; pending: number }) {
+function PrintView({ open, onOpenChange, html, css, title, ready }: { open: boolean; onOpenChange: (open: boolean) => void; html: string; css: string; title: string; ready: boolean }) {
   const frame = useRef<HTMLIFrameElement>(null);
-  const [ready, setReady] = useState(false);
+  // The browser's print dialog has opened once for this opening of the view.
+  const [printed, setPrinted] = useState(false);
   const doc = useMemo(() => deckDocument(html, css, { print: true, title }), [html, css, title]);
   const printNow = () => {
     try {
@@ -278,37 +294,44 @@ function PrintView({ open, onOpenChange, html, css, title, pending }: { open: bo
     }
   };
   useEffect(() => {
-    if (!open) setReady(false);
+    if (!open) setPrinted(false);
   }, [open]);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="flex h-[90dvh] max-w-[min(64rem,96vw)] flex-col gap-3 sm:max-w-[min(64rem,96vw)]">
         <DialogHeader>
           <DialogTitle className="truncate">Print or save as PDF</DialogTitle>
-          <DialogDescription>One slide a page. In the print dialog, choose Save as PDF for a file{pending > 0 ? ". Some images are still being read" : ""}.</DialogDescription>
+          <DialogDescription>{ready ? "One slide a page. In the print dialog, choose Save as PDF for a file." : "Still getting the slides ready: drawing the latest text and reading its images. Printing opens once they are."}</DialogDescription>
         </DialogHeader>
-        <iframe
-          ref={frame}
-          // Its own origin's, so the page may print it; still no scripts.
-          sandbox="allow-same-origin allow-modals"
-          srcDoc={doc}
-          title={`Slides of ${title}, to print`}
-          referrerPolicy="no-referrer"
-          className="min-h-0 w-full flex-1 rounded-md border bg-muted"
-          style={{ colorScheme: "light" }}
-          onLoad={() => {
-            if (!ready) {
-              setReady(true);
-              printNow();
-            }
-          }}
-          data-testid="marp-print"
-        />
+        {/* Only the deck as the text now reads, with its images, is printed. */}
+        {ready ? (
+          <iframe
+            ref={frame}
+            // Its own origin's, so the page may print it; still no scripts.
+            sandbox="allow-same-origin allow-modals"
+            srcDoc={doc}
+            title={`Slides of ${title}, to print`}
+            referrerPolicy="no-referrer"
+            className="min-h-0 w-full flex-1 rounded-md border bg-muted"
+            style={{ colorScheme: "light" }}
+            onLoad={() => {
+              if (!printed) {
+                setPrinted(true);
+                printNow();
+              }
+            }}
+            data-testid="marp-print"
+          />
+        ) : (
+          <div role="status" className="grid min-h-0 flex-1 place-items-center rounded-md border bg-muted text-sm text-muted-foreground">
+            Getting the slides ready…
+          </div>
+        )}
         <div className="flex flex-wrap justify-end gap-2">
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
             Close
           </Button>
-          <Button onClick={printNow}>
+          <Button onClick={printNow} disabled={!ready}>
             <Printer /> Print
           </Button>
         </div>

@@ -1,3 +1,4 @@
+import { QueryClientProvider } from "@tanstack/react-query";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -106,5 +107,44 @@ describe("Marp slides in the browser", () => {
     expect(doc).toContain(`content="${DECK_POLICY}"`);
     expect(doc).toContain("@page{size:1280px 720px;margin:0}");
     expect(doc).not.toMatch(/<script/i);
+  });
+
+  it("prints only the deck as the text now reads, once its images are in", async () => {
+    let answer: (r: Response) => void = () => {};
+    vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise<Response>((resolve) => (answer = resolve)));
+    const props = { projectId: "p1", paperId: "pa1", folder: "slides", deckFolder: "slides", mainSha: "abc", title: "Decode throughput" };
+    const view = renderPage(<MarpView {...props} text={"---\nmarp: true\n---\n\n# Old\n\n![](figures/plot.svg)\n"} />);
+    await screen.findByTestId("marp-frame", {}, { timeout: 10_000 });
+    await userEvent.click(screen.getByRole("button", { name: "Print or save as PDF" }));
+    // The figure is still being read.
+    expect(await screen.findByText("Getting the slides ready…")).toBeInTheDocument();
+    expect(screen.queryByTestId("marp-print")).toBeNull();
+    expect(screen.getByRole("button", { name: "Print" })).toBeDisabled();
+    answer(new Response(SVG));
+    const print = await screen.findByTestId("marp-print");
+    expect(print.getAttribute("srcdoc")).toContain("Old");
+    // New text not drawn yet: the old deck is not offered.
+    view.rerender(
+      <QueryClientProvider client={view.client}>
+        <MarpView {...props} text={"---\nmarp: true\n---\n\n# New\n\n![](figures/plot.svg)\n"} />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByTestId("marp-print")).toBeNull();
+    await waitFor(() => expect(screen.getByTestId("marp-print").getAttribute("srcdoc")).toContain("New"));
+  });
+
+  it("reads a deck's images a few at a time", async () => {
+    let now = 0;
+    let most = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      most = Math.max(most, ++now);
+      await new Promise((r) => setTimeout(r, 5));
+      now--;
+      return new Response(SVG);
+    });
+    const many = Array.from({ length: 12 }, (_, i) => `![](figures/p${i}.svg)`).join("\n\n");
+    renderPage(<MarpView projectId="p1" paperId="pa1" folder="slides" deckFolder="slides" text={`---\nmarp: true\n---\n\n${many}\n`} mainSha="abc" title="Decode throughput" />);
+    await waitFor(() => expect(globalThis.fetch).toHaveBeenCalledTimes(12), { timeout: 10_000 });
+    expect(most).toBeLessThanOrEqual(4);
   });
 });

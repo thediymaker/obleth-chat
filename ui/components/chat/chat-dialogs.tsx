@@ -325,6 +325,8 @@ export function ShareDialog({ id, close }: { id: string; close: () => void }) {
   const store = useChat();
   const loaded = useQuery({ queryKey: ["chat", "share", id], queryFn: () => api.request<{ share: ShareInfo; groups?: { id: string; name: string }[] }>(`/api/conversations/${encodeURIComponent(id)}/share`) });
   const [share, setShare] = useState<ShareInfo | null>(null);
+  // "A group" chosen but no group picked yet: nothing is shared until one is.
+  const [picking, setPicking] = useState(false);
   useEffect(() => {
     if (loaded.data) setShare(loaded.data.share);
   }, [loaded.data]);
@@ -336,14 +338,21 @@ export function ShareDialog({ id, close }: { id: string; close: () => void }) {
   }, [loaded.error, close]);
   if (!loaded.data || !share) return null;
   const groups = loaded.data.groups || [];
-  const scope = share.scope || "none";
+  const shared = share.scope || "none";
+  const scope = picking ? "group" : shared;
   // The group it is shared with stays a choice even after its owner leaves that group.
   const options = share.groupId && !groups.some((g) => g.id === share.groupId) ? [...groups, { id: share.groupId, name: share.groupName || "Current group" }] : groups;
+  function choose(next: string) {
+    // "A group" only shows the group list; picking a group is what shares it.
+    if (next === "group" && shared !== "group") return setPicking(true);
+    setPicking(false);
+    if (next !== shared) void save(next);
+  }
   async function save(next: string, groupId?: string) {
-    // Picking "A group" first shares with the group it had, or the first one offered.
-    const body = { scope: next, ...(next === "group" ? { groupId: groupId || share!.groupId || options[0]?.id } : {}) };
+    const body = { scope: next, ...(next === "group" ? { groupId } : {}) };
     try {
       const r = await api.request<{ share: ShareInfo }>(`/api/conversations/${encodeURIComponent(id)}/share`, { method: "PUT", body });
+      setPicking(false);
       setShare(r.share);
       toast(r.share.scope === "none" ? "Only you can open it now" : r.share.scope === "group" ? `Shared with ${r.share.groupName}` : "Anyone signed in with the link can open it");
       store.shareChanged(id, r.share.scope);
@@ -358,14 +367,14 @@ export function ShareDialog({ id, close }: { id: string; close: () => void }) {
           label="Who can open it"
           name="share-scope"
           value={scope}
-          onChange={(v) => save(v)}
+          onChange={choose}
           options={CHOICES.map(([value, label, note]) => {
             const off = value === "group" && !options.length;
             return [value, label, off ? "You are not in any groups yet." : note, off] as const;
           })}
         />
         {options.length > 0 && scope === "group" && (
-          <Dropdown aria-label="Group" value={share.groupId ?? undefined} onChange={(e) => save("group", e.target.value)}>
+          <Dropdown aria-label="Group" value={shared === "group" ? (share.groupId ?? "") : ""} placeholder="Choose a group" onChange={(e) => e.target.value && save("group", e.target.value)}>
             {options.map((g) => (
               <option key={g.id} value={g.id}>
                 {g.name}
@@ -374,7 +383,7 @@ export function ShareDialog({ id, close }: { id: string; close: () => void }) {
           </Dropdown>
         )}
       </div>
-      {scope !== "none" && (
+      {shared !== "none" && (
         <div className="flex gap-2">
           <Input readOnly value={shareLink(id)} aria-label="Link to this chat" onFocus={(e) => e.currentTarget.select()} />
           <Button

@@ -22,7 +22,8 @@ export interface Banner {
   [key: string]: unknown;
 }
 
-export type Phase = "loading" | "login" | "password-required" | "ready" | "error";
+/** "signout-failed": the server did not end the session; the app stays hidden until it does. */
+export type Phase = "loading" | "login" | "password-required" | "ready" | "error" | "signout-failed";
 
 interface SessionResponse {
   authenticated: boolean;
@@ -77,6 +78,18 @@ export function onBeforeSignOut(hook: () => Promise<unknown> | unknown) {
   };
 }
 
+/** Where a published app's page keeps its conversation for the tab, per person. */
+export const appChatStoragePrefix = "obleth-chat:app-chat:";
+// The next person to sign in on this tab must not find the last one's app conversations.
+function forgetAppChats() {
+  try {
+    const keys = Array.from({ length: sessionStorage.length }, (_, i) => sessionStorage.key(i)).filter((k): k is string => !!k?.startsWith(appChatStoragePrefix));
+    keys.forEach((k) => sessionStorage.removeItem(k));
+  } catch {
+    // Storage may be refused; then nothing was kept either.
+  }
+}
+
 const initial: SessionState = { phase: "loading", user: null, oidc: false, passwords: true, banner: null, error: "", notice: "" };
 
 export function SessionProvider({ children }: { children: React.ReactNode }) {
@@ -90,6 +103,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       epoch.current++;
       api.clearSession();
       queries.clear();
+      forgetAppChats();
       // A request left over from a session that has already ended says nothing new:
       // someone who signed out is not then told their session expired.
       setState((s) => (s.phase === "login" ? s : { ...s, phase: "login", user: null, error: "", notice }));
@@ -143,11 +157,19 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       },
       async signOut() {
         await Promise.allSettled([...beforeSignOut].map((hook) => hook()));
+        const mine = ++epoch.current;
         try {
           await api.request("/api/auth/logout", { method: "POST" });
-        } finally {
-          expire("");
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 401) return expire("");
+          // The session cookie only goes away when the server ends it, so a failed request
+          // leaves it working: say so, and keep the app hidden rather than show sign-in.
+          if (mine !== epoch.current) return;
+          queries.clear();
+          setState((s) => (s.phase === "login" ? s : { ...s, phase: "signout-failed", error: (error as Error).message }));
+          return;
         }
+        expire("");
       },
       async adopt(csrfToken) {
         if (csrfToken) api.csrfToken = csrfToken;
@@ -155,7 +177,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       },
       setBanner: (banner) => setState((s) => ({ ...s, banner })),
     }),
-    [state, reload, expire],
+    [state, reload, expire, queries],
   );
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }

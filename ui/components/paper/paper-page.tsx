@@ -9,7 +9,7 @@
 // pane shows at a time. Each person's unsaved text is kept on the server as they type;
 // Save puts it on main. Others' saves, drafts and builds arrive by polling.
 
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, ChevronDown, CircleAlert, Download, Ellipsis, FilePlus2, FileText, Hammer, Hash, Image as ImageIcon, Loader2, MessageSquare, Pencil, Plus, Presentation, Printer, Save, ScrollText, Trash2, Upload } from "lucide-react";
 import Link from "next/link";
 import dynamic from "next/dynamic";
@@ -33,6 +33,7 @@ import {
   deleteComment,
   discardDraft,
   fetchFile,
+  fetchFiles,
   figureTypes,
   type FileDetail,
   LIMITS,
@@ -337,18 +338,15 @@ function PaperWorkspace({ projectId, paper, papers, choose, start, canStart }: {
   // The texts the outline reads: the main file and what it brings in, with the open
   // file as it is typed.
   const known: Record<string, string | undefined> = {};
-  const outlineFiles = useQueries({
-    queries: [paper.mainPath, ...(detail.data?.files || []).filter((f) => f.kind === "text" && f.path.endsWith(".tex")).map((f) => f.path)]
-      .filter((p, i, all) => all.indexOf(p) === i && p !== open?.path)
-      .slice(0, 30)
-      .map((p) => ({
-        queryKey: [...paperKeys.file(projectId, paper.id, p), "outline", mainSha ?? ""],
-        queryFn: () => fetchFile(projectId, paper.id, p),
-        enabled: !!mainSha,
-        staleTime: 30_000,
-      })),
+  // One request for all of them, so the project's code is loaded once.
+  const outlinePaths = [paper.mainPath, ...(detail.data?.files || []).filter((f) => f.kind === "text" && f.path.endsWith(".tex")).map((f) => f.path)].filter((p, i, all) => all.indexOf(p) === i).slice(0, 30);
+  const outlineFiles = useQuery({
+    queryKey: [...paperKeys.detail(projectId, paper.id), "outline", mainSha ?? "", ...outlinePaths],
+    queryFn: () => fetchFiles(projectId, paper.id, outlinePaths),
+    enabled: !!mainSha && outlinePaths.length > 0,
+    staleTime: 30_000,
   });
-  for (const q of outlineFiles) if (q.data) known[q.data.path] = q.data.draft?.content ?? q.data.main?.content ?? undefined;
+  for (const f of outlineFiles.data || []) known[f.path] = f.draft?.content ?? f.main?.content ?? undefined;
   if (open) known[open.path] = open.text;
   const slides = marp ? slideOutline(known[paper.mainPath] ?? "") : [];
   const sections = marp ? slides.map((s) => ({ level: 1 as const, title: s.title, path: paper.mainPath, line: s.line, slide: s.index })) : outline(known, paper.mainPath, paper.folder, paper.kind === "slides");

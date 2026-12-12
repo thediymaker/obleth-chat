@@ -40,7 +40,9 @@ parser.renderer.rules.image = (tokens, index, options, env, renderer) => {
   const token = tokens[index]!;
   const label = escape(renderer.renderInlineAsText(token.children || [], options, env) || "Image");
   const source = String(token.attrGet("src") || "");
-  if (/^\/api\/images\/[0-9a-f-]{36}$/.test(source))
+  // A shared chat's images come from its own shared route, for this chat only.
+  const shared = typeof env?.sharedChat === "string" && /^[0-9a-f-]{36}$/.test(env.sharedChat) ? env.sharedChat : "";
+  if (/^\/api\/images\/[0-9a-f-]{36}$/.test(source) || (shared && source.startsWith(`/api/shared/${shared}/images/`) && /^[0-9a-f-]{36}$/.test(source.slice(`/api/shared/${shared}/images/`.length))))
     return `<a class="generated-image" href="${source}" target="_blank" rel="noopener noreferrer"><img src="${source}" alt="${label}" loading="lazy"></a>`;
   if (!parser.validateLink(source)) return `<span class="markdown-image-link">${label}</span>`;
   return `<a class="markdown-image-link" href="${escape(source)}" target="_blank" rel="noopener noreferrer">${svgIcon("external")}${label}</a>`;
@@ -111,8 +113,8 @@ parser.renderer.rules.table_close = (_tokens, _index, _options, env: Env | undef
 
 parser.use(mathPlugin, math);
 
-/** A reply's Markdown as safe HTML. */
-export function markdown(text: unknown): string {
+/** A reply's Markdown as safe HTML; `sharedChat` is the shared chat being read, whose images show inline. */
+export function markdown(text: unknown, sharedChat?: string): string {
   const source = String(text ?? "");
-  return parser.render(source, { lines: source.replace(/\r\n?/g, "\n").split("\n") } satisfies Env);
+  return parser.render(source, { lines: source.replace(/\r\n?/g, "\n").split("\n"), sharedChat } satisfies Env);
 }

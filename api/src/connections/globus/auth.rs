@@ -13,7 +13,7 @@
 use super::super::{audit, credential_aad, duplicate, Connections};
 use super::{Failure, NAME, PAGE, URL};
 use crate::audit::Action;
-use crate::{error::ApiError, AppState};
+use crate::{auth::Identity, error::ApiError, AppState};
 use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, HeaderValue},
@@ -664,6 +664,18 @@ async fn save_app(
         }
         Some(app) => {
             let changed = app.client_id != client_id;
+            // The new app is saved first: a sign-in finishing meanwhile either saved
+            // before this (and is revoked below) or sees the new app and saves nothing.
+            let sealed = secret
+                .as_deref()
+                .map(|secret| connections.seal(app.connection.as_bytes(), secret));
+            sqlx::query("UPDATE connections SET options=$2, token=COALESCE($3, token), tools=$4, updated_at=NOW() WHERE id=$1")
+                .bind(app.connection)
+                .bind(json!({"clientId": client_id}))
+                .bind(sealed)
+                .bind(&tools)
+                .execute(&connections.pool)
+                .await?;
             if changed {
                 connections.globus_revoke_everyone(&app).await;
                 let users: Vec<Uuid> = sqlx::query_scalar(
@@ -680,16 +692,6 @@ async fn save_app(
                 }
                 tx.commit().await?;
             }
-            let sealed = secret
-                .as_deref()
-                .map(|secret| connections.seal(app.connection.as_bytes(), secret));
-            sqlx::query("UPDATE connections SET options=$2, token=COALESCE($3, token), tools=$4, updated_at=NOW() WHERE id=$1")
-                .bind(app.connection)
-                .bind(json!({"clientId": client_id}))
-                .bind(sealed)
-                .bind(&tools)
-                .execute(&connections.pool)
-                .await?;
             audit(
                 &connections.pool,
                 user.id,
@@ -1001,8 +1003,9 @@ async fn finish(s: &AppState, headers: &HeaderMap, input: CallbackInput) -> (Str
         return (settings, "expired");
     };
     // Taking the row uses the state up: only the sign-in that started this trip, as
-    // the same person, gets to trade its code, once.
-    let taken: Option<SignIn> = sqlx::query_as("DELETE FROM globus_sign_ins WHERE state_hash=$1 AND owner_id=$2 AND session_id=$3 AND expires_at > NOW() RETURNING connection_id, pkce_verifier, return_to")
+    // the same person, gets to trade its code, once. The row stays, taken, until the
+    // tokens are saved: a disconnect meanwhile deletes it.
+    let taken: Option<SignIn> = sqlx::query_as("UPDATE globus_sign_ins SET taken_at=NOW() WHERE state_hash=$1 AND owner_id=$2 AND session_id=$3 AND expires_at > NOW() AND taken_at IS NULL RETURNING connection_id, pkce_verifier, return_to")
         .bind(digest(&state))
         .bind(user.id)
         .bind(session)
@@ -1015,10 +1018,40 @@ async fn finish(s: &AppState, headers: &HeaderMap, input: CallbackInput) -> (Str
         return (settings, "expired");
     };
     let to = back_to(taken.return_to.as_deref());
-    if input.error.is_some() {
+    let (to, outcome) = trade(
+        s,
+        &connections,
+        &user,
+        &state,
+        taken,
+        to,
+        input.code,
+        input.error,
+    )
+    .await;
+    let _ = sqlx::query("DELETE FROM globus_sign_ins WHERE state_hash=$1")
+        .bind(digest(&state))
+        .execute(&connections.pool)
+        .await;
+    (to, outcome)
+}
+
+/// Trades a taken sign-in's code for tokens and saves them, if the sign-in and the
+/// app are still the ones the trip started with.
+async fn trade(
+    s: &AppState,
+    connections: &Connections,
+    user: &Identity,
+    state: &str,
+    taken: SignIn,
+    to: String,
+    code: Option<String>,
+    error: Option<String>,
+) -> (String, &'static str) {
+    if error.is_some() {
         return (to, "cancelled");
     }
-    let Some(code) = input.code.filter(|c| !c.is_empty() && c.len() <= 4096) else {
+    let Some(code) = code.filter(|c| !c.is_empty() && c.len() <= 4096) else {
         return (to, "failed");
     };
     let Ok(Some(app)) = connections.globus_app().await else {
@@ -1087,16 +1120,24 @@ async fn finish(s: &AppState, headers: &HeaderMap, input: CallbackInput) -> (Str
         "name": text("name"),
         "sub": text("sub"),
     });
-    if let Err(error) = sqlx::query("INSERT INTO connection_credentials(connection_id,user_id,token,options) VALUES($1,$2,$3,$4) ON CONFLICT (connection_id,user_id) DO UPDATE SET token=EXCLUDED.token, options=EXCLUDED.options, updated_at=NOW()")
-        .bind(app.connection)
-        .bind(user.id)
-        .bind(sealed)
-        .bind(&options)
-        .execute(&connections.pool)
-        .await
-    {
-        tracing::warn!("could not save a Globus sign-in: {error}");
-        return (to, "failed");
+    match save(connections, &app, user.id, state, sealed, &options).await {
+        Ok(true) => {}
+        Ok(false) => {
+            // Disconnected, or the app changed, while Globus answered: these tokens
+            // are not kept, so they are revoked.
+            tracing::info!(
+                "a Globus sign-in ended while its code was traded; its tokens are revoked"
+            );
+            let connections = connections.clone();
+            tokio::spawn(async move {
+                connections.globus_revoke(&app, &tokens).await;
+            });
+            return (to, "failed");
+        }
+        Err(error) => {
+            tracing::warn!("could not save a Globus sign-in: {error}");
+            return (to, "failed");
+        }
     }
     // The tokens this trip replaced are of no more use: revoke the ones Globus did not
     // hand back again.
@@ -1121,6 +1162,43 @@ async fn finish(s: &AppState, headers: &HeaderMap, input: CallbackInput) -> (Str
     (to, "connected")
 }
 
+/// Saves a sign-in's tokens in one transaction with the checks that its sign-in row is
+/// still there (a disconnect deletes it) and the app is still the one that issued
+/// them. The app row is held until commit, so a change of app waits for the save and
+/// then finds the new tokens to revoke.
+async fn save(
+    connections: &Connections,
+    app: &App,
+    user: Uuid,
+    state: &str,
+    sealed: Vec<u8>,
+    options: &Value,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = connections.pool.begin().await?;
+    let same_app: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM connections WHERE id=$1 AND kind='globus' AND enabled AND options->>'clientId'=$2 FOR SHARE)")
+        .bind(app.connection)
+        .bind(&app.client_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let still: bool = sqlx::query_scalar("WITH gone AS (DELETE FROM globus_sign_ins WHERE state_hash=$1 AND owner_id=$2 AND taken_at IS NOT NULL RETURNING 1) SELECT EXISTS(SELECT 1 FROM gone)")
+        .bind(digest(state))
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !(same_app && still) {
+        return Ok(false);
+    }
+    sqlx::query("INSERT INTO connection_credentials(connection_id,user_id,token,options) VALUES($1,$2,$3,$4) ON CONFLICT (connection_id,user_id) DO UPDATE SET token=EXCLUDED.token, options=EXCLUDED.options, updated_at=NOW()")
+        .bind(app.connection)
+        .bind(user)
+        .bind(sealed)
+        .bind(options)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Disconnects the person's Globus account: their tokens are revoked at Globus and
 /// deleted. They are deleted even when Globus cannot be reached; the answer says
 /// whether Globus took the revocation.
@@ -1134,16 +1212,18 @@ async fn disconnect(
         .globus_app()
         .await?
         .ok_or_else(|| ApiError::feature_off("Globus is not set up on this server"))?;
+    // Sign-ins go first: one whose code is being traded then saves nothing, and one
+    // that saved already has its tokens found below.
+    sqlx::query("DELETE FROM globus_sign_ins WHERE owner_id=$1")
+        .bind(user.id)
+        .execute(&connections.pool)
+        .await?;
     let revoked = match connections.globus_saved(app.connection, user.id).await {
         Some(tokens) => connections.globus_revoke(&app, &tokens).await,
         None => true,
     };
     sqlx::query("DELETE FROM connection_credentials WHERE connection_id=$1 AND user_id=$2")
         .bind(app.connection)
-        .bind(user.id)
-        .execute(&connections.pool)
-        .await?;
-    sqlx::query("DELETE FROM globus_sign_ins WHERE owner_id=$1")
         .bind(user.id)
         .execute(&connections.pool)
         .await?;

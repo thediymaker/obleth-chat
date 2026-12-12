@@ -106,6 +106,7 @@ fn grant(stand: &mut Globus, code: &str) -> Option<Value> {
         "code-alice-short" => ("alice", true, "alice-transfer-short", 0),
         "code-alice-consent" => ("alice", true, "alice-transfer-consent", 3600),
         "code-bob" => ("bob", true, "bob-transfer-1", 3600),
+        "code-alice-slow" => ("alice", true, "alice-transfer-slow", 3600),
         _ => return None,
     };
     stand.live.insert(transfer.into(), who.into());
@@ -149,6 +150,12 @@ async fn globus(
         parts.method.as_str().to_owned(),
         parts.uri.path().to_owned(),
     );
+    // A slow trade of a sign-in code, for what happens meanwhile.
+    if path == "/v2/oauth2/token"
+        && form(&body).get("code").map(String::as_str) == Some("code-alice-slow")
+    {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
     let mut stand = stand.lock().unwrap();
     stand.requests.push(json!({"method":method,"path":path,"query":query,"authorization":header("authorization"),"body":String::from_utf8_lossy(&body)}));
     let fail = |status: u16, body: Value| {
@@ -1018,6 +1025,58 @@ async fn a_person_connects_their_globus_account_and_disconnects_it(pool: PgPool)
         .await
         .unwrap();
     assert_eq!(left, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_disconnect_while_a_sign_in_comes_back_leaves_the_account_disconnected(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    let ada = person(&f, &admin, "ada").await;
+    let asked = start(&f, &ada, json!({})).await;
+    let query = format!("code=code-alice-slow&state={}", asked["state"]);
+    let coming = {
+        let (app, ada) = (f.app.clone(), ada.clone());
+        tokio::spawn(async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/globus/callback?{query}"))
+                        .header("cookie", &ada.0)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            response.headers()["location"].to_str().unwrap().to_owned()
+        })
+    };
+    // Disconnect while Globus is still trading the code.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (status, gone) = call(&f.app, "DELETE", "/api/globus/account", Value::Null, &ada).await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    let to = coming.await.unwrap();
+    assert!(to.ends_with("globus=failed"), "{to}");
+    let saved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM connection_credentials")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(saved, 0, "the sign-in saved tokens after the disconnect");
+    let (_, seen) = call(&f.app, "GET", "/api/globus", Value::Null, &ada).await;
+    assert_eq!(seen["account"]["state"], "none", "{seen}");
+    // The tokens Globus handed out for the abandoned sign-in are revoked.
+    for _ in 0..50 {
+        if f.stand
+            .lock()
+            .unwrap()
+            .revoked
+            .iter()
+            .any(|t| t.starts_with("alice-transfer-slow"))
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the abandoned sign-in's tokens were not revoked");
 }
 
 #[sqlx::test(migrations = "./migrations")]

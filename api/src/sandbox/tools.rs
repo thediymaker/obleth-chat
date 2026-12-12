@@ -593,6 +593,20 @@ async fn list(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolResult {
     ))
 }
 
+/// Writes standard input to $1, or adds it to the end when $2 is `append`. The new
+/// file is made beside the old one and renamed over it, so a reader never sees half a
+/// file and a failed write leaves the old one as it was; one that would pass 1 MB
+/// (appending included) is refused before the file changes. The file keeps its mode.
+const WRITE: &str = r#"d=$(dirname -- "$1") && mkdir -p -- "$d" || exit 1
+[ -d "$1" ] && { echo "$1 is a folder" >&2; exit 1; }
+t="$d/.$(basename -- "$1").obleth-$$"
+(set -C; : > "$t") 2>/dev/null || { echo "Could not write beside $1" >&2; exit 1; }
+trap 'rm -f -- "$t"' EXIT
+[ -e "$1" ] && chmod --reference="$1" -- "$t" 2>/dev/null
+{ [ "$2" = append ] && [ -f "$1" ] && cat -- "$1"; cat; } > "$t" || exit 1
+[ "$(wc -c < "$t")" -le 1048576 ] || { echo 'Files are limited to 1 MB' >&2; exit 1; }
+mv -f -- "$t" "$1""#;
+
 async fn write(
     sb: &Sandboxes,
     sandbox: &Sandbox,
@@ -604,17 +618,11 @@ async fn write(
     if content.len() > 1024 * 1024 {
         return Err("Files are limited to 1 MB".into());
     }
-    // Appending keeps the whole file under the same limit.
-    let script = if append {
-        "mkdir -p -- \"$(dirname -- \"$1\")\" && cat >> \"$1\" && [ \"$(wc -c < \"$1\")\" -le 1048576 ] || { echo 'Files are limited to 1 MB' >&2; exit 1; }"
-    } else {
-        "mkdir -p -- \"$(dirname -- \"$1\")\" && cat > \"$1\""
-    };
     let (_, err, code) = sh(
         sb,
         sandbox,
-        script,
-        &[&path],
+        WRITE,
+        &[&path, if append { "append" } else { "replace" }],
         Some(content.as_bytes()),
         Duration::from_secs(30),
     )
@@ -1658,6 +1666,58 @@ mod tests {
             replace("x\n  y \nz", "y", "w", false).unwrap(),
             "x\n  w \nz"
         );
+    }
+
+    /// The write script run here as a pod runs it.
+    #[test]
+    fn a_write_replaces_the_file_whole_and_an_append_over_the_limit_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sub/notes.txt");
+        let run = |mode: &str, input: &[u8]| {
+            use std::io::Write;
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", WRITE, "sh"])
+                .arg(&file)
+                .arg(mode)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            child.wait_with_output().unwrap()
+        };
+        assert!(run("replace", b"one\n").status.success());
+        assert!(run("append", b"two\n").status.success());
+        assert_eq!(std::fs::read(&file).unwrap(), b"one\ntwo\n");
+        // The mode stays, as when the file was written in place.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(run("replace", b"three\n").status.success());
+        assert_eq!(std::fs::read(&file).unwrap(), b"three\n");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o750);
+        // Adding past 1 MB is refused and the file is as it was, with nothing beside it.
+        let out = run("append", &vec![b'x'; 1024 * 1024]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Files are limited to 1 MB"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"three\n");
+        let left: Vec<_> = std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["notes.txt"]);
+        // A folder is not written over.
+        std::fs::create_dir(dir.path().join("sub/folder")).unwrap();
+        let folder = dir.path().join("sub/folder");
+        let out = std::process::Command::new("sh")
+            .args(["-c", WRITE, "sh"])
+            .arg(&folder)
+            .arg("replace")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && folder.is_dir());
     }
 
     #[test]

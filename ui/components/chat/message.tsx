@@ -396,6 +396,7 @@ function AnswerContent({ m, index }: { m: ChatMessage; index: number }) {
         text={m.role === "user" ? withoutContext(String(m.content || "")) : m.content}
         className={m.status === "streaming" && String(m.content || "").trim() ? "is-writing" : undefined}
         cite={cite}
+        sharedChat={store.shared ? chatId : undefined}
         onSaveCode={canSave ? async (item) => store.saveFromChat({ ...item, title: item.title || codeTitle(item.body) }, index, await conversationProjectId(client, store.shared ? null : (store.active?.id ?? null))) : undefined}
       />
       {m.finishReason === "length" && String(m.content || "").trim() && (

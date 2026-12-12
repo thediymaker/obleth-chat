@@ -36,7 +36,7 @@ function serve(start: ShareInfo) {
 }
 
 test("choosing A group shares nothing until a group is picked, then shares with that group only", async () => {
-  const { writes } = serve({ scope: "none", groupId: null, groupName: null, ownerName: "me" });
+  const { writes } = serve({ scope: "none", ownerName: "me" });
   const group = await screen.findByRole("radio", { name: /A group/ });
   fireEvent.click(group);
   const picker = await screen.findByLabelText("Group");
@@ -50,7 +50,7 @@ test("choosing A group shares nothing until a group is picked, then shares with 
 });
 
 test("going back to Only you before a group is picked writes nothing", async () => {
-  const { writes, close } = serve({ scope: "none", groupId: null, groupName: null, ownerName: "me" });
+  const { writes, close } = serve({ scope: "none", ownerName: "me" });
   fireEvent.click(await screen.findByRole("radio", { name: /A group/ }));
   await screen.findByLabelText("Group");
   fireEvent.click(screen.getByRole("radio", { name: /Only you/ }));

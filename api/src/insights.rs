@@ -833,8 +833,8 @@ async fn streams_summary(
     .await?;
     // Only the chats a workstream lists: the most tokens first in each.
     let rows: Vec<Labelled> = sqlx::query_as(&format!(
-        "SELECT topic, kind, output, field, turns, tokens, workstream_id, placed FROM (
-           SELECT l.topic, l.kind, l.output, l.field, l.turns, l.tokens, l.workstream_id, l.placed_at IS NOT NULL AS placed, l.labeled_through,
+        "SELECT topic, kind, output, field, turns, tokens, workstream_id FROM (
+           SELECT l.topic, l.kind, l.output, l.field, l.turns, l.tokens, l.workstream_id, l.labeled_through,
              ROW_NUMBER() OVER (PARTITION BY l.workstream_id ORDER BY l.tokens DESC, l.labeled_through DESC) AS n
            FROM conversation_labels l WHERE {IN_SCOPE} AND l.topic IS NOT NULL
          ) listed WHERE n <= {REPORT_ROWS} ORDER BY tokens DESC, labeled_through DESC"
@@ -1172,7 +1172,6 @@ struct Labelled {
     turns: i32,
     tokens: i64,
     workstream_id: Option<Uuid>,
-    placed: bool,
 }
 
 /// Chats in scope counted by workstream, topic line or not, kind and output.
@@ -1846,7 +1845,6 @@ mod tests {
             turns: 2,
             tokens,
             workstream_id: stream,
-            placed: stream.is_some(),
         };
         let rows = vec![
             row(Some("Debugging"), "work", 10, Some(code)),

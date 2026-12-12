@@ -1153,3 +1153,43 @@ async fn renew_never_brings_the_end_date_closer(pool: PgPool) {
         );
     }
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn opening_a_runs_chat_marks_it_seen_and_an_unchanged_poll_writes_nothing(pool: PgPool) {
+    let f = fixture(pool).await;
+    let admin = login(&f.app).await;
+    turn_on(&f, &admin).await;
+    let id = make(&f, &admin, routine("Digest", "Summarise the week", false)).await;
+    let chat = one_run(&f, &admin, &id, false).await;
+    let seen = || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT seen_at IS NOT NULL FROM routine_runs WHERE conversation_id = $1",
+        )
+        .bind(chat)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+    };
+    assert!(!seen().await);
+    let path = format!("/api/conversations/{chat}");
+    let response = f
+        .app
+        .clone()
+        .oneshot(req("GET", &path, Value::Null, &admin))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let tag = response.headers()["etag"].clone();
+    assert!(seen().await, "opening the chat marks the run seen");
+    // A poll that finds the chat as the browser has it is answered without a write.
+    sqlx::query("UPDATE routine_runs SET seen_at = NULL WHERE conversation_id = $1")
+        .bind(chat)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let mut poll = req("GET", &path, Value::Null, &admin);
+    poll.headers_mut().insert("if-none-match", tag);
+    let response = f.app.clone().oneshot(poll).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    assert!(!seen().await);
+}

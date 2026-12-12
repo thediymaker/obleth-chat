@@ -149,6 +149,15 @@ fn arg<'a>(args: &'a Value, key: &str) -> &'a str {
     args.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+/// A text argument the call must carry. Missing, null or not a string is an error back
+/// to the model, so nothing is written from a call that lost it; an empty string is
+/// taken as meant.
+pub(crate) fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key).and_then(Value::as_str).ok_or_else(|| {
+        format!("{key} is missing or is not a string, so nothing was changed. Send {key} as text (an empty string to remove).")
+    })
+}
+
 /// A path relative to the project folder; absolute paths under the project folder
 /// or /workspace are accepted. `..` is refused, so file tools stay in the project.
 fn clean_path(path: &str, slug: &str) -> Result<String, String> {
@@ -436,7 +445,10 @@ pub async fn run(sb: &Sandboxes, sandbox: &Sandbox, name: &str, raw_args: &str) 
             }),
         "write_file" => {
             let append = args.get("append").and_then(Value::as_bool) == Some(true);
-            write(sb, sandbox, arg(&args, "path"), arg(&args, "content"), append).await
+            match required(&args, "content") {
+                Ok(content) => write(sb, sandbox, arg(&args, "path"), content, append).await,
+                Err(error) => Err(error),
+            }
         }
         "edit_file" => edit(sb, sandbox, &args).await,
         "run_command" => command(sb, sandbox, &args).await,
@@ -623,7 +635,7 @@ async fn write(
 }
 
 async fn edit(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolResult {
-    let (old, new) = (arg(args, "old_text"), arg(args, "new_text"));
+    let (old, new) = (required(args, "old_text")?, required(args, "new_text")?);
     if old.is_empty() {
         return Err("old_text must not be empty. To create a file, use write_file.".into());
     }
@@ -1605,6 +1617,18 @@ async fn logs(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_argument_must_be_there_and_be_text() {
+        let args = json!({"content": "", "number": 3, "none": null, "text": "x"});
+        assert_eq!(required(&args, "content"), Ok(""));
+        assert_eq!(required(&args, "text"), Ok("x"));
+        for key in ["number", "none", "missing"] {
+            assert!(required(&args, key)
+                .unwrap_err()
+                .starts_with(&format!("{key} is missing or is not a string")));
+        }
+    }
 
     #[test]
     fn a_folder_without_a_record_is_left_and_only_a_deleted_one_is_removed() {

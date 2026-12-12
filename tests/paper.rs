@@ -1159,6 +1159,62 @@ async fn a_chat_in_the_project_reads_and_changes_a_paper(pool: PgPool) {
     assert!(text.contains("Reefs are very loud.") && text.contains("\\section{Conclusions}"));
 }
 
+/// A tool call that lost its text, or sent it as something else, is refused and
+/// changes nothing; an empty string sent on purpose still removes the words.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_paper_tool_call_without_its_text_changes_nothing(pool: PgPool) {
+    use paper::tools;
+    let ana = person(&pool, "Ana").await;
+    let p = project(&pool, &ana, &[]).await;
+    start(&pool, &ana, p, "article").await;
+    let chat = Uuid::new_v4();
+    let run = |name: &'static str, args: Value| {
+        let (pool, who) = (pool.clone(), ana.who.clone());
+        async move { tools::call(&pool, &who, p, chat, false, name, &args.to_string()).await }
+    };
+    let before = main_of(&pool, p).await;
+    for (name, args) in [
+        (tools::WRITE, json!({"path": "paper/main.tex"})),
+        (
+            tools::WRITE,
+            json!({"path": "paper/main.tex", "content": null}),
+        ),
+        (
+            tools::WRITE,
+            json!({"path": "paper/main.tex", "content": 7}),
+        ),
+        (
+            tools::EDIT,
+            json!({"path": "paper/main.tex", "old_text": "\\section{Introduction}"}),
+        ),
+        (
+            tools::EDIT,
+            json!({"path": "paper/main.tex", "old_text": "\\section{Introduction}", "new_text": null}),
+        ),
+        (
+            tools::EDIT,
+            json!({"path": "paper/main.tex", "new_text": "x"}),
+        ),
+    ] {
+        let called = run(name, args.clone()).await;
+        assert!(!called.ok, "{name} {args}");
+        assert!(
+            called.output.contains("is missing or is not a string"),
+            "{}",
+            called.output
+        );
+    }
+    assert_eq!(main_of(&pool, p).await, before, "nothing was written");
+    let removed = run(
+        tools::EDIT,
+        json!({"path": "paper/main.tex", "old_text": "\\section{Introduction}\n", "new_text": ""}),
+    )
+    .await;
+    assert!(removed.ok, "{}", removed.output);
+    let text = git(&pool, p, &["show", "main:paper/main.tex"]).await;
+    assert!(!text.contains("\\section{Introduction}"));
+}
+
 fn tar_of(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     for (name, data) in files {

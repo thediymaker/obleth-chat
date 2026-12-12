@@ -36,7 +36,7 @@ parser.renderer.rules.link_open = (tokens, index, options, _env, renderer) => {
 // A model-provided image URL must never make an automatic network request. It
 // remains a normal link which the reader can choose to open. The exception is an
 // image Chat stored itself, served from this origin.
-parser.renderer.rules.image = (tokens, index, options, env: Env | undefined, renderer) => {
+parser.renderer.rules.image = (tokens, index, options, env, renderer) => {
   const token = tokens[index]!;
   const label = escape(renderer.renderInlineAsText(token.children || [], options, env) || "Image");
   const source = String(token.attrGet("src") || "");

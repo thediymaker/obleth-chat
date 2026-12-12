@@ -1112,6 +1112,19 @@ impl Sandboxes {
                 None => settle.execute(pool).await?,
             };
         }
+        let mut objects = Vec::new();
+        for kind in ["pods", "persistentvolumeclaims"] {
+            // Browser pods share the labels for network policy but are not workspaces.
+            let items = kube
+                .list(
+                    kind,
+                    "app.kubernetes.io/managed-by=obleth-chat,!obleth.io/browser",
+                )
+                .await?;
+            objects.push((kind, items));
+        }
+        // Read after listing: a record is made before its pod and volume, so one the list
+        // shows is on record here, however new it is.
         let known: Vec<String> = sqlx::query_scalar("SELECT slug FROM sandbox_pods")
             .fetch_all(&mut *tx)
             .await?;
@@ -1125,15 +1138,8 @@ impl Sandboxes {
             .execute(pool)
             .await?;
         let mut listed: Vec<String> = Vec::new();
-        for kind in ["pods", "persistentvolumeclaims"] {
-            for object in kube
-                // Browser pods share the labels for network policy but are not workspaces.
-                .list(
-                    kind,
-                    "app.kubernetes.io/managed-by=obleth-chat,!obleth.io/browser",
-                )
-                .await?
-            {
+        for (kind, items) in objects {
+            for object in items {
                 let labels = object.pointer("/metadata/labels");
                 let slug = labels
                     .and_then(|l| l.get("obleth.io/pod"))

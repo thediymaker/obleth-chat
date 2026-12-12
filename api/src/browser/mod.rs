@@ -711,17 +711,23 @@ impl Browsers {
                 None => settle.execute(pool).await?,
             };
         }
-        let known: Vec<String> = sqlx::query_scalar("SELECT slug FROM browsers")
-            .fetch_all(&mut *tx)
-            .await?;
+        let mut listed = Vec::new();
         for kind in ["pods", "persistentvolumeclaims"] {
-            for object in kube
+            let objects = kube
                 .list(
                     kind,
                     "app.kubernetes.io/managed-by=obleth-chat,obleth.io/browser",
                 )
-                .await?
-            {
+                .await?;
+            listed.push((kind, objects));
+        }
+        // Read after listing: a browser's record is made before its pod and volume, so
+        // one the list shows is on record here, however new it is.
+        let known: Vec<String> = sqlx::query_scalar("SELECT slug FROM browsers")
+            .fetch_all(&mut *tx)
+            .await?;
+        for (kind, objects) in listed {
+            for object in objects {
                 let slug = object
                     .pointer("/metadata/labels/obleth.io~1browser")
                     .and_then(Value::as_str);

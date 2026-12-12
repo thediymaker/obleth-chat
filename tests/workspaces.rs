@@ -48,6 +48,8 @@ struct FakeKube {
     /// Browser profile claims the cluster holds, by the slug on their obleth.io/browser label.
     browser_volumes: Mutex<Vec<String>>,
     seen: Mutex<Vec<String>>,
+    /// A statement run once while the cluster lists pods, as a person acting meanwhile.
+    on_list: Mutex<Option<(PgPool, String)>>,
     /// Answers 500 to everything, as an API server that is down.
     down: std::sync::atomic::AtomicBool,
 }
@@ -162,6 +164,10 @@ async fn serve_kube(kube: Arc<FakeKube>) -> (String, PathBuf) {
         .route(
             "/api/v1/namespaces/nowhere/pods",
             get(|State(kube): State<Arc<FakeKube>>| async move {
+                let meanwhile = kube.on_list.lock().unwrap().take();
+                if let Some((pool, statement)) = meanwhile {
+                    sqlx::query(&statement).execute(&pool).await.unwrap();
+                }
                 Json(json!({"items": *kube.pods.lock().unwrap()}))
             }),
         )
@@ -2252,4 +2258,39 @@ async fn a_failed_stop_after_the_last_chat_is_retried(pool: PgPool) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(record().await, ("stopped".to_owned(), false));
+}
+
+/// A browser whose record is made while the reconciler runs keeps its profile volume:
+/// the records are read after the cluster is listed, never from before.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_browser_made_during_a_pass_keeps_its_profile(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    let owner = Uuid::new_v4();
+    sqlx::query("INSERT INTO users(id,username,display_name) VALUES($1,'browsing','Browsing')")
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    *kube.browser_volumes.lock().unwrap() = vec![SLUG.to_owned()];
+    *kube.on_list.lock().unwrap() = Some((
+        pool.clone(),
+        format!(
+            "INSERT INTO browsers(id,owner_id,slug) VALUES('{}','{owner}','{SLUG}')",
+            Uuid::new_v4()
+        ),
+    ));
+    let browsers = browsers(pool.clone(), kube.clone(), None).await;
+    let passed = reconcile_browsers_until(&browsers, || {
+        kube.seen()
+            .iter()
+            .any(|r| r == "GET /api/v1/namespaces/nowhere/persistentvolumeclaims")
+    })
+    .await;
+    assert!(passed, "{:?}", kube.seen());
+    assert_eq!(
+        *kube.browser_volumes.lock().unwrap(),
+        [SLUG],
+        "{:?}",
+        kube.seen()
+    );
 }

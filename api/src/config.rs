@@ -168,7 +168,7 @@ impl Config {
             gateway_issuer,
             gateway_audience,
             max_streams: env::number("OBLETH_CHAT_MAX_STREAMS", 1..=4096)?.unwrap_or(128),
-            db_connections: env::number("OBLETH_CHAT_DB_CONNECTIONS", 2..=200)?.unwrap_or(20),
+            db_connections: db_connections()?,
             backup_status_dir: env::text("OBLETH_CHAT_BACKUP_STATUS_DIR").map(PathBuf::from),
             metrics_token: env::text("OBLETH_CHAT_METRICS_TOKEN").map(|v| v.trim().to_owned()),
             connections_allow_private: env::flag("OBLETH_CHAT_CONNECTIONS_ALLOW_PRIVATE")?
@@ -195,6 +195,21 @@ impl Config {
             paper_build: PaperBuild::from_env()?,
         })
     }
+}
+
+/// The fewest database connections Chat works with: the wake-up listener keeps one
+/// for as long as it runs, and some background work (workspace reconciling, moving
+/// files to the bucket) holds a transaction while it writes through another, so
+/// two of those at once need four more.
+const MIN_DB_CONNECTIONS: u32 = 5;
+
+/// OBLETH_CHAT_DB_CONNECTIONS, the connections in this replica's pool.
+fn db_connections() -> Result<u32> {
+    let n = env::number("OBLETH_CHAT_DB_CONNECTIONS", 1..=200)?.unwrap_or(20);
+    if n < MIN_DB_CONNECTIONS {
+        bail!("OBLETH_CHAT_DB_CONNECTIONS must be at least {MIN_DB_CONNECTIONS}: Chat keeps one connection for wake-ups and some of its background work holds two at once, so fewer can stall it");
+    }
+    Ok(n)
 }
 
 /// Settings from the environment, read one way everywhere. Blank is the same as
@@ -299,6 +314,19 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(word.starts_with("OBLETH_CHAT_TEST_NUMBER_WORD "), "{word}");
+    }
+
+    #[test]
+    fn a_pool_too_small_for_the_listener_and_background_work_is_refused() {
+        set_var("OBLETH_CHAT_DB_CONNECTIONS", "2");
+        assert_eq!(
+            super::db_connections().unwrap_err().to_string(),
+            "OBLETH_CHAT_DB_CONNECTIONS must be at least 5: Chat keeps one connection for wake-ups and some of its background work holds two at once, so fewer can stall it"
+        );
+        set_var("OBLETH_CHAT_DB_CONNECTIONS", "5");
+        assert_eq!(super::db_connections().unwrap(), 5);
+        set_var("OBLETH_CHAT_DB_CONNECTIONS", "");
+        assert_eq!(super::db_connections().unwrap(), 20);
     }
 
     #[test]

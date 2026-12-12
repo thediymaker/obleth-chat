@@ -45,8 +45,15 @@ impl Nudge {
     }
 }
 
+/// How a reply ends that Auto mode leaves alone until the person writes again.
+fn final_ends() -> Vec<String> {
+    vec![TurnEnd::Stopped.message().into_owned()]
+}
+
 /// Decides whether a chat's last reply needs a nudge. A reply the person stopped
-/// never does, nor one that stopped because they must sign in again.
+/// never does, nor one that stopped because they must sign in again. The
+/// watchdog's query applies the same rules, so chats that need nothing never
+/// fill its batch.
 pub fn nudge_for(
     status: &str,
     error: Option<&str>,
@@ -57,9 +64,11 @@ pub fn nudge_for(
         return None;
     }
     match status {
-        "interrupted" | "error" if error != Some(&TurnEnd::Stopped.message()) => Some(
-            Nudge::Stopped(error.unwrap_or("it was interrupted").to_owned()),
-        ),
+        "interrupted" | "error" if !error.is_some_and(|e| final_ends().iter().any(|f| f == e)) => {
+            Some(Nudge::Stopped(
+                error.unwrap_or("it was interrupted").to_owned(),
+            ))
+        }
         "completed" if content.trim_end().ends_with(PAUSED) => Some(Nudge::Paused),
         "completed" if runs_going => Some(Nudge::RunsGoing),
         _ => None,
@@ -98,23 +107,35 @@ pub async fn tick(s: &AppState) -> Result<(), sqlx::Error> {
         let _ = s.store.recover_expired(owner).await;
     }
     // Each nudge waits longer after the chat last changed: 1, 2, 4, 8, 16, then 30 minutes.
+    // Only chats that need a nudge are picked, so finished ones cannot crowd out
+    // one that stopped.
     let rows = sqlx::query(
-        "SELECT c.id, c.owner_id, c.model, c.settings, c.auto_nudges, c.auto_nudged_at, \
-                m.status, m.error_message, m.content, \
-                jsonb_array_length(COALESCE(m.activity, '[]'::jsonb)) AS steps, \
-                EXISTS(SELECT 1 FROM research r JOIN research_runs x ON x.research_id = r.id \
-                       WHERE r.conversation_id = c.id AND x.status = 'running') AS runs_going \
-         FROM conversations c \
-         JOIN users u ON u.id = c.owner_id AND u.enabled \
-         JOIN messages m ON m.id = c.selected_leaf_id AND m.role = 'assistant' \
-         WHERE c.auto_approve AND c.active_generation IS NULL AND c.auto_nudges < $1 \
-           AND c.updated_at > NOW() - make_interval(hours => $2) \
-           AND GREATEST(c.updated_at, COALESCE(c.auto_nudged_at, c.updated_at)) \
-               < NOW() - make_interval(mins => LEAST(30, power(2, LEAST(c.auto_nudges, 5))::int)) \
-         ORDER BY c.updated_at LIMIT 5",
+        "SELECT * FROM ( \
+           SELECT c.id, c.owner_id, c.model, c.settings, c.auto_nudges, c.auto_nudged_at, c.updated_at, \
+                  m.status, m.error_message, m.content, \
+                  jsonb_array_length(COALESCE(m.activity, '[]'::jsonb)) AS steps, \
+                  EXISTS(SELECT 1 FROM research r JOIN research_runs x ON x.research_id = r.id \
+                         WHERE r.conversation_id = c.id AND x.status = 'running') AS runs_going \
+           FROM conversations c \
+           JOIN users u ON u.id = c.owner_id AND u.enabled \
+           JOIN messages m ON m.id = c.selected_leaf_id AND m.role = 'assistant' \
+           WHERE c.auto_approve AND c.active_generation IS NULL AND c.auto_nudges < $1 \
+             AND c.updated_at > NOW() - make_interval(hours => $2) \
+             AND GREATEST(c.updated_at, COALESCE(c.auto_nudged_at, c.updated_at)) \
+                 < NOW() - make_interval(mins => LEAST(30, power(2, LEAST(c.auto_nudges, 5))::int)) \
+         ) q \
+         WHERE NOT starts_with(COALESCE(q.error_message, ''), $3) \
+           AND CASE WHEN q.status IN ('interrupted', 'error') THEN NOT (COALESCE(q.error_message, '') = ANY($4)) \
+                    WHEN q.status = 'completed' THEN q.runs_going \
+                         OR right(rtrim(q.content, E' \\t\\r\\n'), length($5)) = $5 \
+                    ELSE FALSE END \
+         ORDER BY q.updated_at LIMIT 5",
     )
     .bind(MAX_NUDGES)
     .bind(RECENT_HOURS)
+    .bind(SIGN_IN_AGAIN)
+    .bind(final_ends())
+    .bind(PAUSED)
     .fetch_all(&s.store.pool)
     .await?;
     for row in rows {

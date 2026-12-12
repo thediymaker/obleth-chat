@@ -904,11 +904,16 @@ pub(crate) const FORGOTTEN: &str =
     "status = 'quiet' AND seen_at IS NULL AND conversation_id IS NOT NULL";
 
 /// Deletes the chats of quiet runs that left the history unopened, as Delete in the
-/// chat list does. One whose reply runs again, or that is already gone, is left.
+/// chat list does. One the person took up meanwhile (restored, written in, running)
+/// or that is already gone is left.
 pub(crate) async fn forget_chats(store: &crate::store::Store, chats: &[(Uuid, Uuid)]) {
     for (owner, chat) in chats {
-        if let Err(error) = store.delete(*owner, *chat).await {
-            tracing::debug!(chat = %chat, error = %error.1, "a quiet run's chat was kept");
+        match store.delete_quiet_run_chat(*owner, *chat).await {
+            Ok(true) => {}
+            Ok(false) => tracing::debug!(chat = %chat, "a quiet run's chat was taken up and kept"),
+            Err(error) => {
+                tracing::debug!(chat = %chat, error = %error.1, "a quiet run's chat was kept")
+            }
         }
     }
 }

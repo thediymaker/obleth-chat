@@ -242,6 +242,9 @@ impl Store {
         sqlx::query("UPDATE conversations SET title=COALESCE($3,title),reasoning_effort=$4,settings=$5,archived=COALESCE($6,archived),pinned=COALESCE($7,pinned),updated_at=clock_timestamp() WHERE id=$1 AND owner_id=$2")
             .bind(id).bind(owner).bind(patch.title.as_deref().map(str::trim)).bind(effort).bind(&settings).bind(patch.archived).bind(patch.pinned)
             .execute(&mut *tx).await?;
+        if patch.archived == Some(false) {
+            seen_by_restoring(&mut tx, owner, &[id]).await?;
+        }
         let conversation = read_conversation(&mut tx, owner, id).await?;
         tx.commit().await?;
         Ok(conversation)
@@ -367,6 +370,9 @@ impl Store {
                 .await?;
         } else {
             sqlx::query("UPDATE conversations SET archived=$3,updated_at=clock_timestamp() WHERE owner_id=$1 AND id=ANY($2)").bind(owner).bind(ids).bind(action=="archive").execute(&mut *tx).await?;
+            if action == "unarchive" {
+                seen_by_restoring(&mut tx, owner, ids).await?;
+            }
         }
         tx.commit().await?;
         Ok(())
@@ -680,5 +686,20 @@ fn validate_ids(ids: &[Uuid]) -> Result<(), ApiError> {
     {
         return Err(ApiError::bad("Select 1–50 distinct conversations"));
     }
+    Ok(())
+}
+
+/// A chat a routine's run left that the person restores is theirs now: its run counts
+/// as seen, so the chat is not deleted with a quiet run.
+async fn seen_by_restoring(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    ids: &[Uuid],
+) -> Result<(), ApiError> {
+    sqlx::query("UPDATE routine_runs SET seen_at = NOW() WHERE conversation_id = ANY($1) AND owner_id = $2 AND status <> 'running' AND seen_at IS NULL")
+        .bind(ids)
+        .bind(owner)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }

@@ -1350,3 +1350,89 @@ async fn a_stop_at_the_time_limit_that_fails_is_tried_again(pool: PgPool) {
         .unwrap();
     assert!(tries >= 2, "the Stop was tried again");
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_quiet_runs_chat_the_person_took_up_is_kept_when_the_routine_goes(pool: PgPool) {
+    let f = fixture(pool).await;
+    let admin = login(&f.app).await;
+    turn_on(&f, &admin).await;
+    let id = make(
+        &f,
+        &admin,
+        routine("New papers", "Look for new papers", true),
+    )
+    .await;
+    let untouched = one_run(&f, &admin, &id, true).await;
+    let restored = one_run(&f, &admin, &id, true).await;
+    let rearchived = one_run(&f, &admin, &id, true).await;
+    let continued = one_run(&f, &admin, &id, true).await;
+    // Restored from the archive in bulk, without opening it.
+    let (status, _) = call(
+        &f.app,
+        "POST",
+        "/api/conversations/bulk",
+        json!({"ids":[restored, rearchived],"action":"unarchive"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // Then archived again: it was taken up all the same.
+    let (status, _) = call(
+        &f.app,
+        "POST",
+        "/api/conversations/bulk",
+        json!({"ids":[rearchived],"action":"archive"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // Written in without being opened, as an MCP client does.
+    *f.script.lock().unwrap() = json!([]);
+    let response = f
+        .app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/api/conversations/{continued}/messages"),
+            json!({"content":"Which of them is newest?","model":"fixture-model"}),
+            &admin,
+        ))
+        .await
+        .unwrap();
+    response.into_body().collect().await.unwrap();
+    for _ in 0..100 {
+        let going: bool = sqlx::query_scalar(
+            "SELECT active_generation IS NOT NULL FROM conversations WHERE id = $1",
+        )
+        .bind(continued)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        if !going {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Archived again, so only what was written in it says it was taken up.
+    sqlx::query("UPDATE conversations SET archived = TRUE WHERE id = $1")
+        .bind(continued)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, _) = call(
+        &f.app,
+        "DELETE",
+        &format!("/api/routines/{id}"),
+        Value::Null,
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(!kept(&f.pool, untouched).await, "nobody took it up");
+    assert!(kept(&f.pool, restored).await, "restored from the archive");
+    assert!(
+        kept(&f.pool, rearchived).await,
+        "restored, then archived again"
+    );
+    assert!(kept(&f.pool, continued).await, "written in");
+}

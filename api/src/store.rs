@@ -354,6 +354,31 @@ impl Store {
         Ok(())
     }
 
+    /// Deletes the chat of a quiet routine run that nobody took up: only while it is
+    /// still archived and holds nothing but the run's own message, rechecked under the
+    /// owner's lock. Returns whether it was deleted.
+    pub async fn delete_quiet_run_chat(&self, owner: Uuid, id: Uuid) -> Result<bool, ApiError> {
+        let mut tx = self.owner_transaction(owner).await?;
+        recover_expired_in(&mut tx, owner).await?;
+        let untouched: bool = sqlx::query_scalar(
+            "SELECT c.archived AND c.active_generation IS NULL
+                    AND (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.role = 'user') <= 1
+                    AND NOT EXISTS (SELECT 1 FROM routine_runs x WHERE x.conversation_id = c.id AND x.seen_at IS NOT NULL)
+             FROM conversations c WHERE c.id = $1 AND c.owner_id = $2 FOR UPDATE",
+        )
+        .bind(id)
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(false);
+        if !untouched {
+            return Ok(false);
+        }
+        delete_in(&mut tx, owner, id).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Its owner left a temporary chat: it is deleted as Delete does. While a reply
     /// still runs, the reply is stopped and the sweep deletes the chat once it ends.
     pub async fn leave_temporary(&self, owner: Uuid, id: Uuid) -> Result<(), ApiError> {
@@ -887,6 +912,12 @@ impl Store {
         .bind(assistant_id)
         .execute(&mut *tx)
         .await?;
+        // A chat a routine's run left that gets a new message is the person's now.
+        sqlx::query("UPDATE routine_runs SET seen_at = NOW() WHERE conversation_id = $1 AND owner_id = $2 AND status <> 'running' AND seen_at IS NULL")
+            .bind(id)
+            .bind(owner)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         // The bytes come after the lock, so a slow bucket never holds the user
         // row. The turn is already recorded, so a read that fails ends it as an

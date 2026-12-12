@@ -523,7 +523,8 @@ pub(super) async fn begin(
         });
     }
     let now = sqlx::query(
-        "SELECT c.status, c.chat_id, c.answer, c.answered_at,
+        "SELECT c.status, c.chat_id, c.answer, c.answered_at, c.answered_by = $2 AS own_answer,
+                (SELECT COALESCE(NULLIF(a.display_name, ''), a.username) FROM users a WHERE a.id = c.answered_by) AS answerer,
                 COALESCE(v.active_generation IS NOT NULL AND v.generation_expires > clock_timestamp(), FALSE) AS live,
                 v.owner_id = $2 AND EXISTS (SELECT 1 FROM routine_runs x
                     WHERE x.card_id = c.id AND x.conversation_id = c.chat_id AND x.id <> $3) AS ours,
@@ -563,8 +564,15 @@ pub(super) async fn begin(
             let fresh = !answer.is_empty()
                 && answer != GO_ON
                 && answered.is_some_and(|a| last.is_none_or(|l| a > l));
+            // Another member's answer is passed on as theirs, never as the owner's.
+            let own: Option<bool> = now.get("own_answer");
+            let answerer: Option<String> = now.get("answerer");
             let content = if fresh {
-                format!("Go on with the card. My answer: {answer}")
+                match (own, answerer) {
+                    (Some(true), _) => format!("Go on with the card. My answer: {answer}"),
+                    (_, Some(who)) => format!("Go on with the card. {who} answered: {answer}"),
+                    _ => format!("Go on with the card. The answer on it: {answer}"),
+                }
             } else {
                 "Go on with the card.".to_owned()
             };

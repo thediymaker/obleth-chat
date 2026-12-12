@@ -1017,7 +1017,7 @@ async fn another_members_answer_stays_on_the_card_in_up_next_and_says_whose_run_
 ) {
     let f = fixture(pool).await;
     let me = login(&f).await;
-    let (project, _) = setup(&f, &me).await;
+    let (project, routine) = setup(&f, &me).await;
     let ben = person(&f.pool, "Ben").await;
     share(&f.pool, project, ben.id).await;
     let (id, _) = asked(&f, &me, project, "Choose the axis").await;
@@ -1029,6 +1029,35 @@ async fn another_members_answer_stays_on_the_card_in_up_next_and_says_whose_run_
     )
     .await;
     assert_eq!(card["answer"], "Linear");
+    // The owner's next slot takes the card, and says whose answer it goes on with.
+    let (status, body) = call(
+        &f.app,
+        "POST",
+        &format!("/api/routines/{routine}/run"),
+        json!({}),
+        &me,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let mut second = None;
+    for _ in 0..100 {
+        if runs_on(&f.pool, id).await == 2 {
+            second = Some(run_of(&f.pool, id).await);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    ended(&f.pool, second.expect("a second run")).await;
+    let request = last_request(&f.seen);
+    let said = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .unwrap()["content"]
+        .clone();
+    assert_eq!(said, "Go on with the card. Ben answered: Linear");
 }
 
 #[sqlx::test(migrations = "./migrations")]

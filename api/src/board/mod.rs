@@ -661,6 +661,8 @@ pub(crate) async fn change_in(
     .ok_or_else(ApiError::not_found)?;
     let from = card.status.clone();
     let mut target: Option<String> = None;
+    // Who answered, when this change asks or answers.
+    let mut answered_by: Option<Option<Uuid>> = None;
     // What happened, for the history: the most telling of what this change did.
     let mut event: Option<(&str, String)> = None;
     if let Some(title) = &change.title {
@@ -735,6 +737,7 @@ pub(crate) async fn change_in(
         card.options = clean_options(change.options.as_deref().unwrap_or_default())?;
         card.answer = String::new();
         card.answered_at = None;
+        answered_by = Some(None);
         if !question.is_empty() {
             target = Some("waiting".into());
             event = Some(("asked", question.clone()));
@@ -755,6 +758,7 @@ pub(crate) async fn change_in(
         }
         card.answer = answer.clone();
         card.answered_at = Some(Utc::now());
+        answered_by = Some(Some(actor.user));
         if card.chat_id.is_some() && card.worker.is_none() {
             card.worker = Some("assistant".into());
             card.worker_id = Some(actor.user);
@@ -812,7 +816,8 @@ pub(crate) async fn change_in(
              started_at = $15, done_at = $16, next_by = COALESCE($17, next_by),
              queued_for = CASE WHEN $18 THEN NULL ELSE queued_for END,
              queued_at = CASE WHEN $18 THEN NULL ELSE queued_at END,
-             queued_hand = queued_hand AND NOT $18, updated_at = NOW()
+             queued_hand = queued_hand AND NOT $18,
+             answered_by = CASE WHEN $19 THEN $20 ELSE answered_by END, updated_at = NOW()
          WHERE id = $1",
     )
     .bind(id)
@@ -833,6 +838,8 @@ pub(crate) async fn change_in(
     .bind(card.done_at)
     .bind(next_by)
     .bind(unqueue)
+    .bind(answered_by.is_some())
+    .bind(answered_by.flatten())
     .execute(&mut *tx)
     .await?;
     if to != from || change.position.is_some() {

@@ -381,9 +381,10 @@ impl Sandboxes {
             return Ok(());
         }
         // Marked stopped first, and only while still empty and unused by a paper build,
-        // so a workspace created or a build begun meanwhile keeps the pod.
+        // so a workspace created or a build begun meanwhile keeps the pod. The stop stays
+        // owed until the cluster took it, for the reconciler to retry.
         let stopped: i64 = sqlx::query_scalar(
-            "WITH p AS (UPDATE sandbox_pods SET status='stopped',pod_ip=NULL WHERE id=$1 \
+            "WITH p AS (UPDATE sandbox_pods SET status='stopped',pod_ip=NULL,stop_owed=TRUE WHERE id=$1 \
              AND NOT EXISTS (SELECT 1 FROM sandboxes WHERE pod_id=$1) \
              AND NOT EXISTS (SELECT 1 FROM paper_builds WHERE owner_id=$2 AND status='running' AND claimed_until>NOW()) \
              RETURNING id) SELECT COUNT(*) FROM p",
@@ -393,8 +394,21 @@ impl Sandboxes {
         .fetch_one(pool)
         .await?;
         if stopped > 0 {
-            self.inner.kube.delete("pods", &pod_name(&slug)).await?;
+            self.stop_emptied(id, &slug).await?;
         }
+        Ok(())
+    }
+
+    /// Finishes stopping a pod no chat has a workspace in any more: removes the folders
+    /// of deleted chats while the pod still runs, then deletes the pod. The stop stays
+    /// owed if the delete fails; a folder not removed stays on the list for the next start.
+    async fn stop_emptied(&self, id: Uuid, slug: &str) -> Result<()> {
+        self.prune(id, slug).await;
+        self.inner.kube.delete("pods", &pod_name(slug)).await?;
+        sqlx::query("UPDATE sandbox_pods SET stop_owed=FALSE WHERE id=$1 AND status='stopped'")
+            .bind(id)
+            .execute(&self.inner.pool)
+            .await?;
         Ok(())
     }
 
@@ -749,7 +763,7 @@ impl Sandboxes {
         let pool = &self.inner.pool;
         match result {
             Ok((ip, created)) => {
-                let _ = sqlx::query("UPDATE sandbox_pods SET status='running',pod_ip=$2,error_message=NULL,last_used_at=NOW() WHERE id=$1")
+                let _ = sqlx::query("UPDATE sandbox_pods SET status='running',pod_ip=$2,error_message=NULL,last_used_at=NOW(),stop_owed=FALSE WHERE id=$1")
                     .bind(pod).bind(&ip).execute(pool).await;
                 if created {
                     self.prune(pod, slug).await;
@@ -812,7 +826,7 @@ impl Sandboxes {
         }
         // A record the retention released meanwhile is not started: its volume is
         // being deleted, and a new one would be deleted with it.
-        let starting = sqlx::query("UPDATE sandbox_pods SET status='starting',error_message=NULL,starting_since=NOW() WHERE id=$1")
+        let starting = sqlx::query("UPDATE sandbox_pods SET status='starting',error_message=NULL,starting_since=NOW(),stop_owed=FALSE WHERE id=$1")
             .bind(pod)
             .execute(&self.inner.pool)
             .await?
@@ -1049,6 +1063,16 @@ impl Sandboxes {
         for (id, slug) in idle_pods {
             kube.delete("pods", &pod_name(&slug)).await?;
             sqlx::query(STOPPED).bind(id).execute(pool).await?;
+        }
+        // Stops of emptied pods whose delete did not go through: still stopped, not started since.
+        let owed: Vec<(Uuid, String)> =
+            sqlx::query_as("SELECT id,slug FROM sandbox_pods WHERE stop_owed AND status='stopped'")
+                .fetch_all(&mut *tx)
+                .await?;
+        for (id, slug) in owed {
+            if let Err(error) = self.stop_emptied(id, &slug).await {
+                tracing::warn!(pod=%id, "could not stop an emptied workspace pod: {error:#}");
+            }
         }
         let idle_servers = sqlx::query_as::<_, Sandbox>(&format!("{SELECT} WHERE p.status='running' AND s.preview_port IS NOT NULL AND s.last_used_at<NOW()-make_interval(secs=>$1)"))
             .bind(SERVER_IDLE.as_secs() as f64).fetch_all(&mut *tx).await?;

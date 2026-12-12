@@ -2203,3 +2203,53 @@ async fn a_set_retention_deletes_a_browser_profile_unused_that_long(pool: PgPool
         .unwrap();
     assert_eq!(records, 0);
 }
+
+/// When the cluster refuses to delete the pod of a person's last deleted chat, the stop
+/// stays owed and the reconciler retries it, instead of the pod running on under a record
+/// that says it stopped.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_failed_stop_after_the_last_chat_is_retried(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    kube.set_pod(Some("127.0.0.1"));
+    let (app, sandboxes) = app_with(pool.clone(), Some(DOMAIN), Some(kube.clone())).await;
+    let admin = login(&app).await;
+    let chat = workspace(&pool, 3000, "running").await;
+    kube.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let response = app
+        .clone()
+        .oneshot(delete_request(
+            &format!("/api/conversations/{chat}"),
+            &admin,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let record = || async {
+        sqlx::query_as::<_, (String, bool)>("SELECT status, stop_owed FROM sandbox_pods")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let pod_delete = format!("DELETE /api/v1/namespaces/nowhere/pods/sbx-{POD_SLUG}");
+    for _ in 0..50 {
+        if kube.seen().contains(&pod_delete) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(kube.seen().contains(&pod_delete), "{:?}", kube.seen());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(record().await, ("stopped".to_owned(), true));
+    assert_eq!(kube.pods.lock().unwrap().len(), 1);
+
+    kube.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    let stopped = reconcile_until(&sandboxes, || kube.pods.lock().unwrap().is_empty()).await;
+    assert!(stopped, "{:?}", kube.seen());
+    for _ in 0..50 {
+        if !record().await.1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(record().await, ("stopped".to_owned(), false));
+}

@@ -25,11 +25,18 @@ async fn chat(pool: &PgPool, owner: Uuid, model: &str, reply: &str) -> (Uuid, Uu
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO messages (id, conversation_id, ordinal, role, content, status, generation_id, settings) VALUES ($1, $2, 1, 'assistant', $3, 'completed', $1, $4)")
+    sqlx::query("INSERT INTO messages (id, conversation_id, ordinal, role, content, status, generation_id, settings, parent_message_id) VALUES ($1, $2, 1, 'assistant', $3, 'completed', $1, $4, $5)")
         .bind(answer)
         .bind(id)
         .bind(reply)
         .bind(json!({"model": model}))
+        .bind(question)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE conversations SET selected_leaf_id = $2 WHERE id = $1")
+        .bind(id)
+        .bind(answer)
         .execute(pool)
         .await
         .unwrap();
@@ -850,6 +857,106 @@ async fn the_owner_checks_readers_of_a_shared_chat_see_and_others_get_nothing() 
         .as_array()
         .unwrap()
         .is_empty());
+    db.close().await;
+}
+
+#[tokio::test]
+async fn readers_of_a_shared_chat_see_only_checks_and_files_of_the_version_shown() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let (ana, bo) = (person(pool, "ana").await, person(pool, "bo").await);
+    let team = group(pool, &[ana, bo]).await;
+    let (chat, question, shown) = chat(pool, ana, "check-model", REPLY).await;
+    sqlx::query(
+        "UPDATE conversations SET share_scope = 'group', share_group_id = $2 WHERE id = $1",
+    )
+    .bind(chat)
+    .bind(team)
+    .execute(pool)
+    .await
+    .unwrap();
+    // A replaced version: an earlier wording of the question, with a file, and its reply.
+    let (earlier, replaced) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO messages (id, conversation_id, ordinal, role, content, status) VALUES ($1, $2, 2, 'user', 'An earlier question', 'completed')")
+        .bind(earlier)
+        .bind(chat)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO messages (id, conversation_id, ordinal, role, content, status, parent_message_id, generation_id) VALUES ($1, $2, 3, 'assistant', 'The replaced reply.', 'completed', $3, $1)")
+        .bind(replaced)
+        .bind(chat)
+        .bind(earlier)
+        .execute(pool)
+        .await
+        .unwrap();
+    attach(
+        pool,
+        ana,
+        earlier,
+        "old.txt",
+        "The old notes say “the knee sits at 96 sequences” here.",
+    )
+    .await;
+    attach(
+        pool,
+        ana,
+        question,
+        "notes.txt",
+        "The notes say “the knee sits at 320 sequences” here.",
+    )
+    .await;
+    for (reply, statement) in [
+        (shown, "Shown reply check"),
+        (replaced, "Replaced reply check"),
+    ] {
+        sqlx::query("INSERT INTO source_checks (id, owner_id, conversation_id, message_id, statement, status, outcome, run_id)
+                     VALUES (gen_random_uuid(), $1, $2, $3, $4, 'done', 'not_found', gen_random_uuid())")
+            .bind(ana)
+            .bind(chat)
+            .bind(reply)
+            .bind(statement)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    let statements = |listed: Value| -> Vec<String> {
+        listed["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["statement"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        statements(list(pool, bo, chat).await.unwrap()),
+        vec!["Shown reply check"]
+    );
+    assert_eq!(statements(list(pool, ana, chat).await.unwrap()).len(), 2);
+    // A check of the shown reply reads only the files before it, not the replaced one's.
+    let (ctx, _) = context(pool).await;
+    let user = identity(ana, "ana");
+    let check = checked(
+        &ctx,
+        &user,
+        chat,
+        shown,
+        "They said \"the knee sits at 96 sequences\".",
+    )
+    .await;
+    assert_eq!(check["outcome"], "quote_missing");
+    assert_eq!(check["result"]["searched"], json!(["notes.txt"]));
+    let check = checked(
+        &ctx,
+        &user,
+        chat,
+        shown,
+        "They said \"the knee sits at 320 sequences\".",
+    )
+    .await;
+    assert_eq!(check["outcome"], "quote_found");
     db.close().await;
 }
 

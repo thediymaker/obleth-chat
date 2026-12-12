@@ -490,6 +490,58 @@ async fn files_live_in_the_bucket_and_follow_their_rows(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_shared_chat_serves_readers_only_the_files_of_the_version_they_see(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = login(&f.plain, "test-admin").await;
+    let (chat, file, _) = chat_with_files(&f.plain, &admin).await;
+    json_call(
+        &f.plain,
+        "POST",
+        "/api/admin/users",
+        json!({"username":"other","password":PASSWORD,"displayName":"Other","role":"user"}),
+        &admin,
+    )
+    .await;
+    json_call(
+        &f.plain,
+        "PUT",
+        &format!("/api/conversations/{chat}/share"),
+        json!({"scope":"signed_in"}),
+        &admin,
+    )
+    .await;
+    let other = login(&f.plain, "other").await;
+    let path = format!("/api/shared/{chat}/attachments/{file}");
+    assert_eq!(
+        call(&f.plain, "GET", &path, Value::Null, &other).await.0,
+        StatusCode::OK
+    );
+    // The owner edits the first message: the file stays only on the replaced version.
+    let edited = Uuid::new_v4();
+    sqlx::query("INSERT INTO messages (id, conversation_id, ordinal, role, content, status) VALUES ($1, $2::uuid, 900, 'user', 'Without the file', 'completed')")
+        .bind(edited)
+        .bind(&chat)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE conversations SET selected_leaf_id = $1 WHERE id = $2::uuid")
+        .bind(edited)
+        .bind(&chat)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&f.plain, "GET", &path, Value::Null, &other).await.0,
+        StatusCode::NOT_FOUND
+    );
+    // The owner still opens every file of their own chat.
+    assert_eq!(
+        call(&f.plain, "GET", &path, Value::Null, &admin).await.0,
+        StatusCode::OK
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn files_kept_in_postgres_move_into_the_bucket(pool: PgPool) {
     let f = fixture(pool.clone()).await;
     let admin = login(&f.plain, "test-admin").await;

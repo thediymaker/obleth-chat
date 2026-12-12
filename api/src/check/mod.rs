@@ -162,8 +162,14 @@ pub async fn list(pool: &PgPool, viewer: Uuid, conversation: Uuid) -> Result<Val
     .fetch_optional(pool)
     .await?
     .ok_or_else(ApiError::not_found)?;
+    // A viewer who is not the owner sees checks only of the replies they are shown.
+    let shown = if owner == viewer {
+        String::new()
+    } else {
+        format!(" AND message_id IN {}", crate::shares::path_ids("$1"))
+    };
     let checks: Vec<Value> = sqlx::query(&format!(
-        "SELECT * FROM (SELECT {COLUMNS} FROM source_checks WHERE conversation_id = $1
+        "SELECT * FROM (SELECT {COLUMNS} FROM source_checks WHERE conversation_id = $1{shown}
                         ORDER BY created_at DESC, id DESC LIMIT $2) newest
          ORDER BY created_at, id"
     ))
@@ -494,9 +500,16 @@ pub(crate) async fn check(ctx: &Context, id: Uuid, run: Uuid) -> Result<Done, St
         .map_err(|e| failed(e.into()))?
         .ok_or("Your account is off")?;
     let searchable = ctx.knowledge.is_some() && ctx.gateway.is_some();
-    let sources = sources::gather(pool, &ctx.files, searchable, owner.id, conversation)
-        .await
-        .map_err(failed)?;
+    let sources = sources::gather(
+        pool,
+        &ctx.files,
+        searchable,
+        owner.id,
+        conversation,
+        message,
+    )
+    .await
+    .map_err(failed)?;
     if sources.is_empty() {
         return Ok(Done {
             outcome: Outcome::NoSources,

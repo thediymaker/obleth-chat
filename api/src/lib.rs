@@ -1157,13 +1157,15 @@ async fn run_generation(
     );
     let knowledge_search = async {
         let k = s.knowledge.as_ref()?;
-        // A notebook chat searches only the documents its owner ticked.
-        let notebook = notebook::restriction(&s.store.pool, user.id, id)
-            .await
-            .unwrap_or_else(|error| {
+        // A notebook chat searches only the documents its owner ticked. When that
+        // cannot be read, nothing is searched: the chat's wider sources are not a stand-in.
+        let notebook = match notebook::restriction(&s.store.pool, user.id, id).await {
+            Ok(notebook) => notebook,
+            Err(error) => {
                 tracing::warn!("could not read a notebook chat's sources: {error}");
-                None
-            });
+                return Some(knowledge::chat::Turn::unread());
+            }
+        };
         let attached = match notebook {
             Some(_) => vec![],
             None => attached_documents(&s, k, &user, id, &turn).await,

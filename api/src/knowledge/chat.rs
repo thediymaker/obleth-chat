@@ -34,6 +34,8 @@ pub struct Turn {
     project: Option<Uuid>,
     /// A notebook chat searches only the documents its owner ticked.
     notebook: Option<Notebook>,
+    /// Which sources the chat keeps to could not be read, so nothing was searched.
+    unread: bool,
 }
 
 /// What a notebook chat's turn keeps to.
@@ -117,6 +119,7 @@ impl Knowledge {
             library,
             project: project.map(|p| p.id),
             notebook: None,
+            unread: false,
         })
     }
 
@@ -171,6 +174,7 @@ impl Knowledge {
                 names: notebook.names,
                 only_sources: notebook.only_sources,
             }),
+            unread: false,
         }
     }
 
@@ -273,6 +277,24 @@ impl Knowledge {
 }
 
 impl Turn {
+    /// The turn of a chat whose notebook sources could not be read: nothing is
+    /// searched, not even the chat's other sources, and the model is told to say so.
+    pub fn unread() -> Turn {
+        Turn {
+            collections: vec![],
+            searches: 0,
+            names: vec![],
+            sources: vec![],
+            queries: vec![],
+            tool: false,
+            saved: false,
+            library: false,
+            project: None,
+            notebook: None,
+            unread: true,
+        }
+    }
+
     /// Whether the model gets search_knowledge.
     pub fn searchable(&self) -> bool {
         let documents = self
@@ -305,6 +327,9 @@ impl Turn {
     /// The system prompt section with the passages found for the message. When
     /// `memory_learns`, a fact about the person is Memory's to keep, not the library's.
     pub fn prompt(&self, memory_learns: bool) -> String {
+        if self.unread {
+            return "# The person's sources\nChat could not read which sources this chat answers from, so no passages of the person's documents are given. Tell the person plainly, first, that their sources could not be read just now and that they can try again. Nothing you write comes from those sources: do not cite any.".to_owned();
+        }
         let mut text = String::new();
         if self.library {
             if memory_learns {
@@ -602,6 +627,7 @@ mod tests {
             library: false,
             project: None,
             notebook: None,
+            unread: false,
         };
         assert_eq!(turn.number(hit(2)), 2);
         assert_eq!(turn.number(hit(1)), 1);
@@ -609,6 +635,15 @@ mod tests {
             .prompt(false)
             .contains("[2] Notes.pdf, page 2, “2 Method › 2.1 Schedule”\ntext 2"));
         assert_eq!(turn.entry()["items"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_turn_whose_notebook_sources_could_not_be_read_searches_nothing_and_says_so() {
+        let turn = Turn::unread();
+        assert!(!turn.searchable() && !turn.has_collections() && !turn.library);
+        let prompt = turn.prompt(false);
+        assert!(prompt.contains("could not read which sources"), "{prompt}");
+        assert!(prompt.contains("Tell the person plainly"), "{prompt}");
     }
 
     #[test]
@@ -624,6 +659,7 @@ mod tests {
             library: true,
             project: None,
             notebook: None,
+            unread: false,
         };
         let description = |learns| {
             save_definition(learns)["function"]["description"]

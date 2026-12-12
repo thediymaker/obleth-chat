@@ -38,8 +38,6 @@ use uuid::Uuid;
 
 /// How often the runner looks at a run it started.
 const WATCH_EVERY: Duration = Duration::from_secs(2);
-/// How long it waits for a stopped turn to end before leaving it to lease recovery.
-const STOP_WAIT: Duration = Duration::from_secs(120);
 /// A run still marked running this long after its time limit lost its replica.
 const ORPHAN_MINUTES: i32 = 10;
 
@@ -756,13 +754,17 @@ pub(super) async fn narrow(
 }
 
 /// Waits for the run's turn to end, stopping it at the run's deadline as Stop does.
-/// Returns whether it was stopped at the time limit.
+/// A Stop that fails is tried again against the same turn on the next look, and the
+/// run keeps its place until the turn has really ended: a turn that was stopped
+/// renews its lease no more, so it ends within the lease. Returns whether it was
+/// stopped at the time limit.
 async fn watch(s: &AppState, owner: Uuid, chat: Uuid, generation: Uuid, run: Uuid) -> bool {
     let pool = &s.store.pool;
-    let mut stopped: Option<tokio::time::Instant> = None;
+    let mut stopped = false;
     loop {
         let state: Result<(bool, bool), _> = sqlx::query_as(
-            "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = $1 AND active_generation = $2),
+            "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = $1 AND active_generation = $2
+                           AND generation_expires > clock_timestamp()),
                     COALESCE((SELECT deadline_at <= NOW() FROM routine_runs WHERE id = $3), TRUE)",
         )
         .bind(chat)
@@ -778,21 +780,20 @@ async fn watch(s: &AppState, owner: Uuid, chat: Uuid, generation: Uuid, run: Uui
                 false
             }
         };
-        if stopped.is_none() && due {
+        if !stopped && due {
             match lifecycle::request_stop(s, owner, chat, generation).await {
-                Ok(()) => tracing::info!(chat = %chat, "a routine's run reached its time limit"),
+                Ok(()) => {
+                    tracing::info!(chat = %chat, "a routine's run reached its time limit");
+                    stopped = true;
+                }
                 Err(error) => {
-                    tracing::warn!(chat = %chat, "routines: could not stop a run: {}", error.1)
+                    tracing::warn!(chat = %chat, "routines: could not stop a run, trying again: {}", error.1)
                 }
             }
-            stopped = Some(tokio::time::Instant::now());
-        }
-        if stopped.is_some_and(|at| at.elapsed() > STOP_WAIT) {
-            break;
         }
         tokio::time::sleep(WATCH_EVERY).await;
     }
-    stopped.is_some()
+    stopped
 }
 
 /// Records how a run whose turn has ended went, from its chat.

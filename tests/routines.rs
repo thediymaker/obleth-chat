@@ -1293,3 +1293,60 @@ async fn in_a_run_a_change_that_may_destroy_waits_whatever_the_chat_allows(pool:
         ["submit_job", "submit_job", "submit_job"]
     );
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_stop_at_the_time_limit_that_fails_is_tried_again(pool: PgPool) {
+    let f = fixture(pool).await;
+    let admin = login(&f.app).await;
+    turn_on(&f, &admin).await;
+    // The first Stop fails, as a passing database error would.
+    sqlx::query("CREATE SEQUENCE stop_tries")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE FUNCTION fail_first_stop() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF NEW.generation_cancel_requested AND NOT OLD.generation_cancel_requested THEN
+             IF nextval('stop_tries') = 1 THEN
+               RAISE EXCEPTION 'the database went away for a moment';
+             END IF;
+           END IF;
+           RETURN NEW;
+         END $$",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_first_stop BEFORE UPDATE ON conversations
+         FOR EACH ROW EXECUTE FUNCTION fail_first_stop()",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let id = make(
+        &f,
+        &admin,
+        routine("Slow", "Think slowly about the queue", false),
+    )
+    .await;
+    let run = run_now(&f, &admin, &id).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    sqlx::query("UPDATE routine_runs SET deadline_at = NOW() WHERE id = $1")
+        .bind(run)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    // The model would answer after a minute; the Stop tried again ends it well before.
+    let (status, summary, _) = ended(&f.pool, run).await;
+    assert_eq!(
+        (status.as_str(), summary.as_str()),
+        ("stopped", "Stopped at the time limit (10 minutes)")
+    );
+    let tries: i64 = sqlx::query_scalar("SELECT last_value FROM stop_tries")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(tries >= 2, "the Stop was tried again");
+}

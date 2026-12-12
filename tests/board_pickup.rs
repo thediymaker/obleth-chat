@@ -1227,3 +1227,71 @@ async fn a_card_another_persons_pickup_run_works_now_is_not_handed_over(pool: Pg
         .unwrap();
     ended(&f.pool, run).await;
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_answered_card_goes_on_with_the_pickups_settings_as_they_are_now(pool: PgPool) {
+    let f = fixture(pool).await;
+    let me = login(&f).await;
+    let (project, routine) = setup(&f, &me).await;
+    let routine: Uuid = routine.parse().unwrap();
+    let (id, chat) = asked(&f, &me, project, "Choose the axis").await;
+    // The chat the run asked in has the browser, a collection and a connection on.
+    let (collection, connection) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO knowledge_collections (id, owner_id, name) VALUES ($1, $2, 'Papers')")
+        .bind(collection)
+        .bind(me.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO connections (id, owner_id, name, url) VALUES ($1, $2, 'Cluster', 'https://cluster.invalid/mcp')")
+        .bind(connection)
+        .bind(me.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO conversation_collections (conversation_id, collection_id) VALUES ($1, $2)",
+    )
+    .bind(chat)
+    .bind(collection)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE conversations SET browser = TRUE WHERE id = $1")
+        .bind(chat)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    // Before the answer, the person turns the browser off for the pickup, drops the
+    // collection and turns the connection off.
+    sqlx::query("UPDATE routines SET browser = FALSE, collection_ids = '{}', connections_off = ARRAY[$2]::uuid[] WHERE id = $1")
+        .bind(routine)
+        .bind(connection)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    answer(&f, &me, project, id, "Log").await;
+    let mut second = None;
+    for _ in 0..100 {
+        let run = run_of(&f.pool, id).await;
+        if runs_on(&f.pool, id).await == 2 {
+            second = Some(run);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (_, _, again) = ended(&f.pool, second.expect("a second run")).await;
+    assert_eq!(again, Some(chat), "it went on in the same chat");
+    let (browser, collections, off): (bool, i64, i64) = sqlx::query_as(
+        "SELECT browser,
+                (SELECT COUNT(*) FROM conversation_collections WHERE conversation_id = c.id),
+                (SELECT COUNT(*) FROM conversation_connections_off WHERE conversation_id = c.id AND connection_id = $2)
+         FROM conversations c WHERE id = $1",
+    )
+    .bind(chat)
+    .bind(connection)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!((browser, collections, off), (false, 0, 1));
+}

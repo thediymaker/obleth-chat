@@ -698,6 +698,49 @@ pub(super) async fn prepare(
     Ok(())
 }
 
+/// Narrows an earlier run's chat, which a run goes on in, to what the routine allows
+/// now: the browser off when the routine has it off, the connections it does not
+/// use off, and only collections it still searches. What the chat itself has off
+/// stays off. The workspace follows the run itself (`Run::workspace`).
+pub(super) async fn narrow(
+    s: &AppState,
+    user: &crate::auth::Identity,
+    chat: Uuid,
+    st: &Starting,
+) -> Result<(), ApiError> {
+    let pool = &s.store.pool;
+    if !st.browser {
+        sqlx::query("UPDATE conversations SET browser = FALSE WHERE id = $1 AND owner_id = $2")
+            .bind(chat)
+            .bind(user.id)
+            .execute(pool)
+            .await?;
+    }
+    sqlx::query(
+        "DELETE FROM conversation_collections cc USING conversations c
+         WHERE cc.conversation_id = c.id AND c.id = $1 AND c.owner_id = $2
+           AND NOT (cc.collection_id = ANY($3))",
+    )
+    .bind(chat)
+    .bind(user.id)
+    .bind(&st.collections)
+    .execute(pool)
+    .await?;
+    if !st.connections_off.is_empty() {
+        sqlx::query(
+            "INSERT INTO conversation_connections_off (conversation_id, connection_id)
+             SELECT $1, id FROM connections WHERE id = ANY($3) AND (owner_id = $2 OR owner_id IS NULL)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(chat)
+        .bind(user.id)
+        .bind(&st.connections_off)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Waits for the run's turn to end, stopping it at the run's deadline as Stop does.
 /// Returns whether it was stopped at the time limit.
 async fn watch(s: &AppState, owner: Uuid, chat: Uuid, generation: Uuid, run: Uuid) -> bool {

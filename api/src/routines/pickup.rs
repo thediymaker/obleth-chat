@@ -591,8 +591,11 @@ pub(super) async fn begin(
         .execute(pool)
         .await?;
     let started = async {
-        if earlier.is_none() {
-            run::prepare(s, &user, chat, st).await?;
+        // A new chat gets the routine's settings; an earlier one is narrowed to
+        // what the routine allows now, which may have changed since it asked.
+        match earlier {
+            None => run::prepare(s, &user, chat, st).await?,
+            Some(_) => run::narrow(s, &user, chat, st).await?,
         }
         link(pool, st, project, card.id, chat).await?;
         let overrides = models::ParameterOverrides {

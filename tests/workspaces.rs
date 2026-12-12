@@ -2330,3 +2330,47 @@ async fn a_set_retention_keeps_a_browser_profile_while_it_starts(pool: PgPool) {
         .unwrap();
     assert_eq!(records, 1);
 }
+
+/// A start turned away for want of storage counts as refused in the usage figures, as
+/// one turned away for want of a slot does, for workspaces and browsers alike.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_start_refused_for_storage_counts_as_refused(pool: PgPool) {
+    let owner = Uuid::new_v4();
+    sqlx::query("INSERT INTO users(id,username,display_name) VALUES($1,'refused','Refused')")
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sandbox_pods(id,owner_id,slug,status) VALUES($1,$2,$3,'starting')")
+        .bind(Uuid::new_v4())
+        .bind(owner)
+        .bind(POD_SLUG)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO browsers(id,owner_id,slug,status) VALUES($1,$2,$3,'starting')")
+        .bind(Uuid::new_v4())
+        .bind(owner)
+        .bind(SLUG)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for table in ["sandbox_pods", "browsers"] {
+        sqlx::query(&format!("UPDATE {table} SET status='error', error_message='There is no storage left for another volume. This will not clear by waiting.'"))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let outcomes: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT kind, outcome FROM workspace_sessions ORDER BY kind")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        outcomes,
+        [
+            ("browser".to_owned(), Some("full".to_owned())),
+            ("workspace".to_owned(), Some("full".to_owned()))
+        ]
+    );
+}

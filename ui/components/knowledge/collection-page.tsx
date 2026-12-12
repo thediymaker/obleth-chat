@@ -21,7 +21,7 @@ import { api } from "@/lib/api";
 import { count, when, bytes as formatBytes } from "@/lib/format";
 import { useSession } from "@/lib/session";
 import { cn } from "@/lib/utils";
-import { ACCEPT, collectionPath, DEFAULT_MAX_FILE, DOCUMENTS_PAGE, fileUrl, knowledgeKeys, refreshKnowledge, scopeLabel, type CollectionDetail, type KnowledgeDocument, type Scope, type SearchResult, uploadDocument, useCollection, useCollections } from "./api";
+import { ACCEPT, collectionPath, DEFAULT_MAX_FILE, DOCUMENTS_PAGE, fileUrl, refreshKnowledge, scopeLabel, type CollectionDetail, type KnowledgeDocument, type Scope, type SearchResult, uploadDocument, useCollection, useCollections } from "./api";
 import { CollectionDialog } from "./collection-dialog";
 
 /** A document's indexing state, as its collection lists it. */

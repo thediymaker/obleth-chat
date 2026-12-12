@@ -12,7 +12,7 @@ import { toast } from "sonner";
 import { usePageChrome } from "@/components/app-shell/chrome";
 import { EmptyState, ErrorBox, FeatureOff, isFeatureOff, isNotFound, Loading, NotFound, Page, PageHeader } from "@/components/app-shell/page";
 import { projectDot } from "@/components/app-shell/sidebar";
-import { DangerButton, DetailRow, FormActions, messageOf, Note, Pill, Section, useConfirm } from "@/components/manage/kit";
+import { DetailRow, FormActions, messageOf, Note, Pill, Section, useConfirm } from "@/components/manage/kit";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Textarea } from "@/components/ui/textarea";

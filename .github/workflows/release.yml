@@ -34,6 +34,12 @@ jobs:
       - name: tag matches Cargo.toml
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          # A release (vX.Y.Z) or a release candidate (vX.Y.Z-rc.N), nothing else:
+          # any other suffix would still publish images and a prerelease.
+          if ! printf '%s\n' "$GITHUB_REF_NAME" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?'; then
+            echo "error: tag $GITHUB_REF_NAME is not vX.Y.Z or vX.Y.Z-rc.N" >&2
+            exit 1
+          fi
           tag="${GITHUB_REF_NAME%%-*}"
           if [ "$tag" != "v$version" ]; then
             echo "error: tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2

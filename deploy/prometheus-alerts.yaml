@@ -31,7 +31,7 @@ groups:
           summary: Obleth Chat is returning server errors
           description: More than five requests and over 5% of requests failed in the recent window.
       - alert: OblethChatGenerationErrors
-        expr: sum(increase(obleth_chat_generations_total{job="obleth-chat",outcome="error"}[10m])) / clamp_min(sum(increase(obleth_chat_generations_total{job="obleth-chat"}[10m])), 1) > 0.2 and sum(increase(obleth_chat_generations_total{job="obleth-chat",outcome="error"}[10m])) > 5
+        expr: sum(increase(obleth_chat_generations_total{job="obleth-chat",outcome="error"}[10m])) / clamp_min(sum(increase(obleth_chat_generations_total{job="obleth-chat",outcome!="interrupted"}[10m])), 1) > 0.2 and sum(increase(obleth_chat_generations_total{job="obleth-chat",outcome="error"}[10m])) > 5
         for: 5m
         labels:
           severity: warning

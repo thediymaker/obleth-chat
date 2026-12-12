@@ -1677,6 +1677,9 @@ async fn run_generation(
             let asked = Instant::now();
             let (mut wrote_first, mut wrote_last): (Option<Instant>, Option<Instant>) =
                 (None, None);
+            // The turn's usage before this request: a step that reports its usage on
+            // more than one chunk replaces its own count rather than adding it again.
+            let before_step = usage.clone();
             let response = loop {
                 match tokio::time::timeout(
                     s.stall,
@@ -1804,7 +1807,7 @@ async fn run_generation(
                     }
                     if let Some(u) = gateway::usage_of(&v) {
                         // Agent steps are separate requests; the turn reports their sum.
-                        let mut clean = match usage.take() {
+                        let mut clean = match before_step.clone() {
                             Some(previous) if steps > 1 => previous,
                             _ => json!({}),
                         };

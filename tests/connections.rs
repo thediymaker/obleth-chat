@@ -348,6 +348,8 @@ async fn chat(
         } else {
             yield Ok(Event::default().data(json!({"choices":[{"delta":{"content":format!("Done: {}", results.join(" | "))}}]}).to_string()));
             yield Ok(Event::default().data(json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":300,"completion_tokens":20,"total_tokens":320}}).to_string()));
+            // Some upstreams report a request's usage again on a later chunk.
+            yield Ok(Event::default().data(json!({"choices":[],"usage":{"prompt_tokens":300,"completion_tokens":20,"total_tokens":320}}).to_string()));
         }
         yield Ok(Event::default().data("[DONE]"));
     };
@@ -1050,7 +1052,8 @@ async fn declined_actions_do_not_run(pool: PgPool) {
     );
     assert!(text.contains("\"status\":\"declined\""));
     assert_eq!(tool_calls(&f.mcp_seen), ["lookup"]);
-    // Two requests: the totals add them up, the context meter reads the last one.
+    // Two requests: the totals add them up once each, however often a request
+    // reports its usage, and the context meter reads the last one.
     let usage: Value = sqlx::query_scalar(
         "SELECT usage FROM messages WHERE conversation_id=$1 AND role='assistant'",
     )

@@ -1627,6 +1627,107 @@ async fn a_build_builds_what_was_there_when_it_was_asked_for(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_running_build_keeps_its_claim_while_it_runs(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let p = project(&pool, &ana, &[]).await;
+    let paper = start(&pool, &ana, p, "article").await;
+    let build::Requested::Started { run } =
+        build::request(&pool, paper.id, ana.who.id).await.unwrap()
+    else {
+        panic!("the build starts");
+    };
+    // A pod slow to start leaves the claim nearly spent; renewing extends it.
+    sqlx::query(
+        "UPDATE paper_builds SET claimed_until = NOW() + INTERVAL '1 second' WHERE run_id = $1",
+    )
+    .bind(run)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(build::renew(&pool, paper.id, ana.who.id, run)
+        .await
+        .unwrap());
+    let left: f64 = sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM claimed_until - NOW())::float8 FROM paper_builds WHERE run_id = $1",
+    )
+    .bind(run)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(left > 100.0, "{left}");
+    // So asking again waits behind it rather than starting a second build.
+    assert_eq!(
+        build::request(&pool, paper.id, ana.who.id).await.unwrap(),
+        build::Requested::Waiting
+    );
+    // A run that is no longer the running one is not renewed.
+    assert!(!build::renew(&pool, paper.id, ana.who.id, Uuid::new_v4())
+        .await
+        .unwrap());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_older_build_of_main_finishing_last_does_not_replace_the_newer_pdf(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let ben = person(&pool, "Ben").await;
+    let p = project(&pool, &ana, &[&ben]).await;
+    let paper = start(&pool, &ana, p, "article").await;
+    let files = Files::new(pool.clone(), None);
+    let pod = FakePod {
+        seen: Arc::default(),
+        gate: Arc::new(tokio::sync::Semaphore::new(10)),
+        exit: "0",
+    };
+    let older = main_of(&pool, p).await;
+    // Ben asks for a build of main as it is.
+    let build::Requested::Started { run: bens } =
+        build::request(&pool, paper.id, ben.who.id).await.unwrap()
+    else {
+        panic!("Ben's build starts");
+    };
+    // Ana saves a change and builds main after it, and hers finishes first.
+    draft(&pool, &paper, &ana, "paper/main.tex", &older, "Newer").await;
+    save(&pool, &ana, &paper, &[]).await;
+    let newer = main_of(&pool, p).await;
+    let build::Requested::Started { run: anas } =
+        build::request(&pool, paper.id, ana.who.id).await.unwrap()
+    else {
+        panic!("Ana's build starts");
+    };
+    let outcome =
+        build::execute_run(&pool, &paper, ana.who.id, anas, PaperBuild::Tectonic, &pod).await;
+    assert_eq!(outcome.main_sha.as_deref(), Some(newer.as_str()));
+    build::finish(&pool, &files, paper.id, ana.who.id, anas, outcome)
+        .await
+        .unwrap();
+    let outcome =
+        build::execute_run(&pool, &paper, ben.who.id, bens, PaperBuild::Tectonic, &pod).await;
+    assert_eq!(outcome.main_sha.as_deref(), Some(older.as_str()));
+    build::finish(&pool, &files, paper.id, ben.who.id, bens, outcome)
+        .await
+        .unwrap();
+    let shown: String = sqlx::query_scalar(
+        "SELECT f.main_sha FROM project_papers pp JOIN paper_pdfs f ON f.id = pp.main_pdf_id WHERE pp.id = $1",
+    )
+    .bind(paper.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        shown, newer,
+        "the older build did not replace the newer PDF"
+    );
+    // Ben still has his own build's PDF.
+    let (status, _, _) = raw_call(
+        &app(&pool).await,
+        &ben,
+        &format!("/api/projects/{p}/papers/{}/pdf?build=mine", paper.id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn comments_keep_their_words_and_their_writers(pool: PgPool) {
     let ana = person(&pool, "Ana").await;
     let ben = person(&pool, "Ben").await;

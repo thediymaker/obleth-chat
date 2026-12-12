@@ -57,8 +57,12 @@ pub const BUILD_SECONDS: u64 = 300;
 pub const MAX_PDF: usize = 32 * 1024 * 1024;
 /// The most a paper's folder may hold to be built.
 const MAX_INPUT: i64 = 64 * 1024 * 1024;
-/// How long a run stays claimed: the build, and time to send and read its files.
-const CLAIM_SECONDS: i64 = BUILD_SECONDS as i64 + 120;
+/// How long a run stays claimed without word from the replica running it. While the
+/// build runs (starting the pod, building, keeping the PDF) the claim is renewed every
+/// RENEW, so only a run whose replica stopped outlives it.
+const CLAIM_SECONDS: i64 = 120;
+/// How often a running build renews its claim.
+const RENEW: Duration = Duration::from_secs(30);
 /// A build folder older than this was left by a build that is over.
 const STALE_MINUTES: u64 = 15;
 /// The end of the log kept with a build.
@@ -767,6 +771,23 @@ async fn begin(
     Ok(run)
 }
 
+/// Extends the claim of run `run` of `paper` for `owner` while it is that build's
+/// running run; false once it is not.
+pub async fn renew(pool: &PgPool, paper: Uuid, owner: Uuid, run: Uuid) -> Result<bool, ApiError> {
+    let renewed = sqlx::query(
+        "UPDATE paper_builds SET claimed_until = NOW() + make_interval(secs => $4)
+         WHERE paper_id = $1 AND owner_id = $2 AND run_id = $3 AND status = 'running'",
+    )
+    .bind(paper)
+    .bind(owner)
+    .bind(run)
+    .bind(CLAIM_SECONDS as f64)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(renewed == 1)
+}
+
 /// Asks for a build of `paper` by `owner`: it starts when none of theirs runs, and
 /// otherwise waits, once for each paper.
 pub async fn request(pool: &PgPool, paper: Uuid, owner: Uuid) -> Result<Requested, ApiError> {
@@ -881,11 +902,25 @@ pub async fn finish(
         .await?;
         kept = Some(pdf_id);
         if !outcome.drafts && outcome.main_sha.is_some() {
-            sqlx::query("UPDATE project_papers SET main_pdf_id = $2 WHERE id = $1")
+            // Two people's builds finish in any order: the paper's row is locked first,
+            // so the check below sees the other's, and a build of an older main than
+            // the published PDF's does not replace it.
+            sqlx::query("SELECT 1 FROM project_papers WHERE id = $1 FOR UPDATE")
                 .bind(paper)
-                .bind(pdf_id)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query(
+                "UPDATE project_papers pp SET main_pdf_id = $2 WHERE pp.id = $1 AND NOT EXISTS (
+                     SELECT 1 FROM paper_pdfs f
+                     JOIN project_code_tips shown ON shown.project_id = pp.project_id AND shown.tip = f.main_sha
+                     JOIN project_code_tips built ON built.project_id = pp.project_id AND built.tip = $3
+                     WHERE f.id = pp.main_pdf_id AND shown.commits > built.commits)",
+            )
+            .bind(paper)
+            .bind(pdf_id)
+            .bind(&outcome.main_sha)
+            .execute(&mut *tx)
+            .await?;
         }
     }
     sqlx::query(
@@ -1009,8 +1044,26 @@ fn spawn(s: AppState, sandboxes: Sandboxes, owner: Uuid, paper: Uuid, run: Uuid)
     tokio::spawn(async move {
         let mut next = Some((paper, run));
         while let Some((paper, run)) = next.take() {
+            // The claim lasts while the build does, however long the pod takes to start.
+            let keep = tokio::spawn({
+                let pool = s.store.pool.clone();
+                async move {
+                    loop {
+                        tokio::time::sleep(RENEW).await;
+                        match renew(&pool, paper, owner, run).await {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(error) => {
+                                tracing::warn!(%paper, "could not renew a paper build's claim: {}", error.1)
+                            }
+                        }
+                    }
+                }
+            });
             let outcome = in_pod(&s, &sandboxes, owner, paper, run).await;
-            match finish(&s.store.pool, &s.store.files, paper, owner, run, outcome).await {
+            let finished = finish(&s.store.pool, &s.store.files, paper, owner, run, outcome).await;
+            keep.abort();
+            match finished {
                 Ok(following) => next = following,
                 Err(error) => {
                     tracing::warn!(%paper, "could not record a paper's build: {}", error.1)

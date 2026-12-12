@@ -976,6 +976,69 @@ async fn a_clash_is_not_saved_until_the_person_chooses(pool: PgPool) {
     assert_eq!(left, 0);
 }
 
+/// Text typed while Save runs stays a draft from the main it began on, so the next
+/// Save combines it with what others saved instead of writing over their change.
+#[sqlx::test(migrations = "./migrations")]
+async fn text_typed_during_a_save_keeps_what_others_saved(pool: PgPool) {
+    let ana = person(&pool, "Ana").await;
+    let ben = person(&pool, "Ben").await;
+    let p = project(&pool, &ana, &[&ben]).await;
+    let paper = start(&pool, &ana, p, "article").await;
+    let base = main_of(&pool, p).await;
+    let original = git(&pool, p, &["show", "main:paper/main.tex"]).await;
+    let mine = original.replace(
+        "\\section{Introduction}",
+        "\\section{Introduction and aims}",
+    );
+    let theirs = original.replace("\\section{Conclusion}", "\\section{Conclusions}");
+    assert!(mine != original && theirs != original);
+    draft(&pool, &paper, &ben, "paper/main.tex", &base, &theirs).await;
+    save(&pool, &ben, &paper, &[]).await;
+    draft(&pool, &paper, &ana, "paper/main.tex", &base, &mine).await;
+
+    // Ana types while her save commits: main moving is the moment.
+    let typed = format!("{mine}% typed while saving\n");
+    sqlx::query(&format!(
+        "CREATE FUNCTION typing() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+           UPDATE paper_drafts SET content = content || '% typed while saving' || chr(10),
+               updated_at = clock_timestamp() WHERE owner_id = '{}';
+           RETURN NEW; END $$",
+        ana.who.id
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER typing AFTER UPDATE ON project_code FOR EACH ROW EXECUTE FUNCTION typing()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let out = save(&pool, &ana, &paper, &[]).await;
+    assert_eq!(out["state"], "saved", "{out}");
+    sqlx::query("DROP TRIGGER typing ON project_code")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let left: (String, String) =
+        sqlx::query_as("SELECT base, content FROM paper_drafts WHERE owner_id = $1")
+            .bind(ana.who.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        left,
+        (base.clone(), typed),
+        "the draft keeps the main it began on"
+    );
+
+    let out = save(&pool, &ana, &paper, &[]).await;
+    assert_eq!(out["state"], "saved", "{out}");
+    let now = git(&pool, p, &["show", "main:paper/main.tex"]).await;
+    assert!(now.contains("\\section{Conclusions}"), "Ben's change stays");
+    assert!(now.contains("Introduction and aims") && now.contains("% typed while saving"));
+}
+
 /// "Keep mine" and "Take theirs" hold only for what the person was shown: when main
 /// moved again, or their draft changed, since the clash was shown, it is shown again.
 #[sqlx::test(migrations = "./migrations")]

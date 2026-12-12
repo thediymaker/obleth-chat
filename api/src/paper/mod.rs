@@ -1325,20 +1325,15 @@ pub async fn save_drafts(
             Written::Moved { main, .. } => main,
             Written::Unchanged { main } => main.unwrap_or_default(),
         };
-        // Drafts typed into while saving stay, now from the new main.
+        // A draft typed into while saving stays, still from the main it began on: its
+        // text has not taken in what this save combined from others, so the next Save
+        // combines it again rather than writing over that.
         for draft in &settled {
             sqlx::query("DELETE FROM paper_drafts WHERE paper_id = $1 AND owner_id = $2 AND path = $3 AND updated_at = $4")
                 .bind(paper.id)
                 .bind(user.id)
                 .bind(&draft.path)
                 .bind(draft.updated_at)
-                .execute(pool)
-                .await?;
-            sqlx::query("UPDATE paper_drafts SET base = $4 WHERE paper_id = $1 AND owner_id = $2 AND path = $3")
-                .bind(paper.id)
-                .bind(user.id)
-                .bind(&draft.path)
-                .bind(&now)
                 .execute(pool)
                 .await?;
         }

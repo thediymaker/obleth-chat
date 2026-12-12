@@ -8,8 +8,17 @@ vi.mock("@/lib/branding-context", () => ({ useBranding: () => ({ assistantName: 
 const calls = vi.hoisted(() => ({ start: vi.fn(), app: vi.fn() }));
 vi.mock("@/components/projects/api", () => ({ conversationProjectId: async () => "p1", moveChatToNewProject: vi.fn(), moveChatToResearchProject: vi.fn() }));
 vi.mock("@/components/paper/api", () => ({ paperKeys: { list: (id: string) => ["papers", id] }, startPaper: calls.start }));
+vi.mock("@/components/devices/devices-page", () => ({
+  AddDeviceDialog: ({ picked, onAdded }: { picked: unknown; onAdded: (item: { name: string }) => void }) =>
+    picked ? (
+      <button type="button" onClick={() => onAdded({ name: "Board" })}>
+        Add device
+      </button>
+    ) : null,
+}));
 vi.mock("./offers", async (original) => ({ ...(await original<typeof import("./offers")>()), startApp: calls.app }));
 import { BrowserCard } from "@/components/browser/browser-card";
+import { DeviceCard } from "@/components/devices/device-card";
 import { ChatStore } from "@/lib/chat/store";
 import type { Message } from "@/lib/chat/types";
 import { ChatStoreProvider } from "./chat-provider";
@@ -165,5 +174,43 @@ describe("an offer's follow-up stays with the chat it started from", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Send it" })).toBeInTheDocument());
     expect(posts()).toEqual([]);
     expect(screen.queryByText(/^Started/)).not.toBeInTheDocument();
+  });
+
+  it("device: an attach finished after the person left sends nothing to chat B and waits on A's card", async () => {
+    const { store, m, posts, requests } = setup("research");
+    const device: Message = { ...m, activity: [{ kind: "device-request", reason: "To read the console.", name: "Board" } as never] };
+    store.active = chatA(device);
+    vi.spyOn(store.devices, "supported").mockReturnValue(true);
+    vi.spyOn(store.devices, "pick").mockResolvedValue({ port: {} } as never);
+    const render = () => {
+      const view = renderWithQueries(
+        <ChatStoreProvider store={store}>
+          <DeviceCard m={device} index={1} isLast streaming={false} />
+        </ChatStoreProvider>,
+      );
+      (store as any).options.queries = view.client;
+      return view;
+    };
+    const view = render();
+    fireEvent.click(screen.getByRole("button", { name: "Attach device" }));
+    const add = await screen.findByRole("button", { name: "Add device" });
+    openB(store);
+    fireEvent.click(add);
+    await settle();
+    expect(posts()).toEqual([]);
+    expect(store.draft).toBe("B typed text, not sent");
+    expect(store.attachments.current()).toEqual([FILE_B]);
+    view.unmount();
+
+    store.route = { page: "chat", id: "A" } as never;
+    store.active = chatA(device);
+    render();
+    fireEvent.click(screen.getByRole("button", { name: "Send it" }));
+    await waitFor(() => expect(posts()).toHaveLength(1));
+    const post = requests.find((r) => r.path.endsWith("/messages"))!;
+    expect(post.path).toContain("/A/");
+    expect(post.body.content).toBe("Board is attached. Go ahead.");
+    expect(post.body.attachmentIds).toEqual([]);
+    expect(store.draft).toBe("B typed text, not sent");
   });
 });

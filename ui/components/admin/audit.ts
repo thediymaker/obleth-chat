@@ -80,8 +80,11 @@ export function auditSentence(e: AuditEvent): Part[] {
     user_sessions_revoked: () => [actor, " signed ", target("a person"), " out everywhere"],
     sign_in_ended: () => [member, ["not_allowed", "claim_missing", "claim_unreadable"].includes(String(m.reason)) ? "’s single sign-on session ended: the provider no longer lists them for Chat" : "’s single sign-on session ended"],
     "sign_in.refused": () => {
-      // Who the provider said it was; an account here when the identity is linked.
-      const who = bold(e.targetName || (m.name ? String(m.name) : "") || (m.email ? String(m.email) : ""), "Someone");
+      // The account when the identity is linked, else who the provider said it was. A
+      // username Chat made up (oidc_…) tells a reader nothing, so the provider's name
+      // stands in for it; the account is still under Details.
+      const account = e.targetName && !e.targetName.startsWith("oidc_") ? e.targetName : "";
+      const who = bold(account || (m.name ? String(m.name) : "") || (m.email ? String(m.email) : "") || e.targetName, "Someone");
       const why: Record<string, string> = {
         not_allowed: "the provider does not list them for Chat",
         claim_missing: "the provider sent nothing to check them against",

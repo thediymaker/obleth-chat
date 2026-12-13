@@ -396,7 +396,13 @@ impl PasswordUser {
 impl Auth {
     pub async fn new(pool: PgPool, config: AuthConfig) -> anyhow::Result<Self> {
         let config = config.validated()?;
-        let group_policy = group_policy::GroupPolicy::from_env(config.oidc.is_some())?;
+        let group_policy = Arc::new(group_policy::GroupPolicy::from_env(config.oidc.is_some())?);
+        if let Some(claim) = group_policy.required_claim() {
+            tracing::info!(
+                claim,
+                "single sign-on is limited to the values in OBLETH_CHAT_OIDC_REQUIRED_GROUPS"
+            );
+        }
         let trusted_proxies = parse_trusted_proxies(text("OBLETH_CHAT_TRUSTED_PROXY").as_deref())?;
         group_policy.validate(&pool).await?;
         let oidc = match &config.oidc {
@@ -414,6 +420,7 @@ impl Auth {
                 key.clone(),
                 oidc.clone(),
                 provider.issuer.clone(),
+                group_policy.clone(),
             )),
             _ => None,
         };
@@ -427,7 +434,7 @@ impl Auth {
             grants,
             dummy_password_hash: Arc::new(dummy_password_hash),
             password_slots: Arc::new(Semaphore::new(4)),
-            group_policy: Arc::new(group_policy),
+            group_policy,
             trusted_proxies: Arc::new(trusted_proxies),
         };
         auth.bootstrap().await?;
@@ -476,6 +483,15 @@ impl Auth {
             config.bootstrap_password = None;
         }
         Ok(auth)
+    }
+
+    /// Replaces the group rules, which otherwise come from the environment.
+    #[cfg(test)]
+    fn use_group_policy(&mut self, policy: group_policy::GroupPolicy) {
+        self.group_policy = Arc::new(policy);
+        if let Some(grants) = &mut self.grants {
+            grants.use_policy(self.group_policy.clone());
+        }
     }
 
     pub fn oidc_enabled(&self) -> bool {

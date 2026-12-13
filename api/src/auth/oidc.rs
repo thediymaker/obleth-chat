@@ -1,3 +1,4 @@
+use super::group_policy::Gate;
 use super::*;
 use axum::{extract::Query, response::Redirect};
 use openidconnect::{
@@ -142,6 +143,9 @@ pub(super) struct Refreshed {
     pub access: AccessToken,
     pub refresh: Option<RefreshToken>,
     pub expires_in: Option<Duration>,
+    /// The ID token that came with the refresh, when the provider sent one and it
+    /// validated: who it is about, and the token.
+    pub id_token: Option<(String, String)>,
 }
 
 impl Oidc {
@@ -242,11 +246,30 @@ impl Oidc {
             .await;
         let reached = *http.reached.lock().unwrap();
         match response {
-            Ok(tokens) => Ok(Refreshed {
-                access: tokens.access_token().clone(),
-                refresh: tokens.refresh_token().cloned(),
-                expires_in: tokens.expires_in(),
-            }),
+            Ok(tokens) => {
+                // A refresh may come with a new ID token (OIDC Core 12.2). It has no
+                // nonce; signature, issuer, audience and expiry are checked as at
+                // sign-in. One that does not validate says nothing either way.
+                let id_token = tokens.id_token().and_then(|token| {
+                    let verifier = discovered
+                        .client
+                        .id_token_verifier()
+                        .set_allowed_algs(discovered.algorithms.clone());
+                    match token.claims(&verifier, |_: Option<&Nonce>| Ok(())) {
+                        Ok(claims) => Some((claims.subject().to_string(), token.to_string())),
+                        Err(_) => {
+                            tracing::warn!("a refreshed ID token did not validate; ignored");
+                            None
+                        }
+                    }
+                });
+                Ok(Refreshed {
+                    access: tokens.access_token().clone(),
+                    refresh: tokens.refresh_token().cloned(),
+                    expires_in: tokens.expires_in(),
+                    id_token,
+                })
+            }
             // Only invalid_grant is about this grant. invalid_client and the like
             // say Chat's own client is misconfigured at the provider, which ending
             // people's sign-ins would not fix.
@@ -327,6 +350,10 @@ pub(super) enum SignInError {
     NotCompleted,
     NotProvisioned,
     AccountDisabled,
+    /// The provider does not list this person for Chat (required groups).
+    NotAllowed,
+    /// The provider sent no claim to check the required groups against.
+    ClaimMissing,
     Other,
 }
 
@@ -339,6 +366,8 @@ impl SignInError {
             SignInError::NotCompleted => "not_completed",
             SignInError::NotProvisioned => "not_provisioned",
             SignInError::AccountDisabled => "account_disabled",
+            SignInError::NotAllowed => "not_allowed",
+            SignInError::ClaimMissing => "claim_missing",
             SignInError::Other => "other",
         }
     }
@@ -352,7 +381,28 @@ pub(super) struct SignInFailure {
     code: SignInError,
     error: ApiError,
     return_to: Option<String>,
+    /// Set when the provider signed the person in and Chat turned them away.
+    refusal: Option<Box<Refusal>>,
 }
+
+/// A sign-in the provider completed and Chat refused, for the Activity page: who
+/// the provider said it was, and why Chat said no. Never the token itself.
+#[derive(Clone, Debug)]
+pub(super) struct Refusal {
+    /// `not_allowed`, `claim_missing`, `claim_unreadable`, `not_provisioned` or
+    /// `account_disabled`.
+    reason: &'static str,
+    subject: String,
+    name: Option<String>,
+    email: Option<String>,
+    /// The claim the required-groups rule read, when that rule refused.
+    claim: Option<String>,
+}
+
+/// At most this many refused sign-ins are written to the Activity page in an hour,
+/// and one identity is written once a day for each reason: anyone the provider
+/// signs in can be refused as often as they like.
+const REFUSALS_PER_HOUR: i64 = 100;
 
 impl SignInFailure {
     fn new(code: SignInError, error: ApiError) -> Self {
@@ -360,7 +410,12 @@ impl SignInFailure {
             code,
             error,
             return_to: None,
+            refusal: None,
         }
+    }
+    fn refused(mut self, refusal: Refusal) -> Self {
+        self.refusal = Some(Box::new(refusal));
+        self
     }
     fn returning_to(mut self, path: Option<String>) -> Self {
         self.return_to = path;
@@ -719,6 +774,90 @@ async fn resume_sign_in(
         .map_err(|failure| failure.returning_to(return_to))
 }
 
+/// Records a refused sign-in for administrators, and when the required-groups rule
+/// refuses someone who has an account here, ends that account's single sign-on
+/// sessions with the API tokens made in them: the provider has just said, in a
+/// verified token, that they are not listed. A missing claim counts, since some
+/// providers leave it out for a person in no group. Sessions that began with a
+/// password are another credential and stay.
+async fn note_refusal(auth: &Auth, issuer: &str, refusal: &Refusal) -> Result<(), ApiError> {
+    tracing::info!(reason = refusal.reason, "single sign-on refused a sign-in");
+    let mut tx = auth.pool.begin().await?;
+    // One writer per identity, so two refusals at once leave one entry.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("oidc-refused:{issuer}:{}", refusal.subject))
+        .execute(&mut *tx)
+        .await?;
+    let user: Option<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM oidc_identities WHERE issuer = $1 AND subject = $2",
+    )
+    .bind(issuer)
+    .bind(&refusal.subject)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let mut ended = 0;
+    // Only the rule's refusals name the claim it read.
+    if let (Some(user), true) = (user, refusal.claim.is_some()) {
+        let sessions: Vec<Uuid> = sqlx::query_scalar(
+            "DELETE FROM auth_sessions WHERE user_id = $1 AND single_sign_on RETURNING id",
+        )
+        .bind(user)
+        .fetch_all(&mut *tx)
+        .await?;
+        tokens::revoke_made_in(&mut tx, user, &sessions).await?;
+        ended = sessions.len();
+    }
+    let (recent, hour): (bool, i64) = sqlx::query_as(
+        "SELECT COALESCE(BOOL_OR(metadata->>'issuer' = $2 AND metadata->>'subject' = $3 \
+         AND metadata->>'reason' = $4), FALSE), \
+         COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 hour') \
+         FROM audit_events WHERE action = $1 AND created_at > NOW() - INTERVAL '24 hours'",
+    )
+    .bind(Action::SIGN_IN_REFUSED.name)
+    .bind(issuer)
+    .bind(&refusal.subject)
+    .bind(refusal.reason)
+    .fetch_one(&mut *tx)
+    .await?;
+    // Sign-ins that ended are always written: only real accounts have them.
+    if ended > 0 || (!recent && hour < REFUSALS_PER_HOUR) {
+        let mut details = json!({
+            "reason": refusal.reason,
+            "issuer": issuer,
+            "subject": refusal.subject,
+        });
+        for (key, value) in [
+            ("name", &refusal.name),
+            ("email", &refusal.email),
+            ("claim", &refusal.claim),
+        ] {
+            if let Some(value) = value {
+                details[key] = json!(value);
+            }
+        }
+        if ended > 0 {
+            details["sessionsEnded"] = json!(ended);
+        }
+        audit::record(
+            &mut *tx,
+            None,
+            Action::SIGN_IN_REFUSED,
+            user.map_or_else(Target::site, Target::user),
+            details,
+        )
+        .await?;
+    } else if !recent {
+        tracing::warn!(
+            "more than {REFUSALS_PER_HOUR} refused sign-ins this hour; the Activity page lists no more until it passes"
+        );
+    }
+    tx.commit().await?;
+    if ended > 0 {
+        auth.after_sign_out();
+    }
+    Ok(())
+}
+
 async fn finish_sign_in(
     auth: &Auth,
     provider: &Arc<Oidc>,
@@ -786,13 +925,54 @@ async fn finish_sign_in(
                 return Err(ApiError::unauthorized().into());
             }
         }
-        let mapped_groups = auth
-            .group_policy
-            .groups_from_verified_token(&id_token.to_string())?;
         let subject = claims.subject().as_str();
         if subject.is_empty() || subject.len() > 255 {
             return Err(ApiError::unauthorized().into());
         }
+        let name = claims
+            .name()
+            .and_then(|n| n.get(None))
+            .map(|name| name.as_str())
+            .or_else(|| claims.preferred_username().map(|name| name.as_str()))
+            .unwrap_or("OIDC user");
+        let display_name = validate_display_name(name).unwrap_or_else(|_| "OIDC user".into());
+        // Who the provider said this is, for the Activity entry of a refusal.
+        let refusal = |reason: &'static str| Refusal {
+            reason,
+            subject: subject.to_owned(),
+            name: Some(display_name.clone()).filter(|name| name != "OIDC user"),
+            email: claims
+                .email()
+                .map(|email| email.as_str())
+                .filter(|email| email.len() <= 254 && !email.chars().any(char::is_control))
+                .map(str::to_owned),
+            claim: None,
+        };
+        // Required groups: decided on the verified token alone, before any account
+        // or session exists.
+        let token_claims = auth
+            .group_policy
+            .claims_of_verified_token(&id_token.to_string())?;
+        let gate = auth.group_policy.gate(token_claims.as_ref());
+        if let Some(reason) = gate.refusal() {
+            let (code, message) = match gate {
+                Gate::NotListed => (
+                    SignInError::NotAllowed,
+                    "This single sign-on account is not allowed to use Chat; contact your administrator",
+                ),
+                _ => (
+                    SignInError::ClaimMissing,
+                    "The single sign-on provider did not send what Chat needs to let you in; contact your administrator",
+                ),
+            };
+            return Err(
+                SignInFailure::new(code, ApiError::denied(message)).refused(Refusal {
+                    claim: auth.group_policy.required_claim().map(str::to_owned),
+                    ..refusal(reason)
+                }),
+            );
+        }
+        let mapped_groups = auth.group_policy.mapped_groups(token_claims.as_ref())?;
         // Forwarding the provider's tokens needs a refresh token to keep them current.
         let refresh = match (&auth.grants, tokens.refresh_token()) {
             (Some(_), None) => {
@@ -812,13 +992,6 @@ async fn finish_sign_in(
         if lifetime <= 0 {
             return Err(ApiError::unauthorized().into());
         }
-        let name = claims
-            .name()
-            .and_then(|n| n.get(None))
-            .map(|name| name.as_str())
-            .or_else(|| claims.preferred_username().map(|name| name.as_str()))
-            .unwrap_or("OIDC user");
-        let display_name = validate_display_name(name).unwrap_or_else(|_| "OIDC user".into());
         // With provider usernames on, the provider's username names the account when
         // it is valid and free. The oidc_ prefix stays reserved for the names Chat
         // makes up.
@@ -856,13 +1029,15 @@ async fn finish_sign_in(
                 return Err(SignInFailure::new(
                     SignInError::AccountDisabled,
                     ApiError::denied("This account is disabled"),
-                ))
+                )
+                .refused(refusal("account_disabled")))
             }
             None if !provider.config.allow_signup => {
                 return Err(SignInFailure::new(
                     SignInError::NotProvisioned,
                     ApiError::denied("This single sign-on identity has not been provisioned; contact your administrator"),
-                ))
+                )
+                .refused(refusal("not_provisioned")))
             }
             None => {
                 let id = Uuid::new_v4();
@@ -937,6 +1112,17 @@ async fn finish_sign_in(
         Ok(response)
     }
     .await;
+    // A refusal goes on the Activity page whatever happens next; failing to write
+    // it changes nothing about the sign-in.
+    if let Err(SignInFailure {
+        refusal: Some(refusal),
+        ..
+    }) = &outcome
+    {
+        if let Err(error) = note_refusal(auth, &provider.config.issuer, refusal).await {
+            tracing::warn!("could not record a refused sign-in: {}", error.1);
+        }
+    }
     // The exchange made a grant at the provider (some providers also register a
     // device and tell the person). When this sign-in then failed, revoke its
     // refresh token so no live grant is left behind.

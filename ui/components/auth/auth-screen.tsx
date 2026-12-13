@@ -21,6 +21,8 @@ const SIGN_IN_ERRORS: Record<string, string> = {
   not_completed: "Single sign-on was not completed.",
   not_provisioned: "This single sign-on identity has not been provisioned. Contact your administrator.",
   account_disabled: "This account is disabled.",
+  not_allowed: "This single sign-on account is not allowed to use Chat. Contact your administrator.",
+  claim_missing: "The single sign-on provider did not send what Chat needs to let you in. Contact your administrator.",
   other: "Single sign-on failed. Try again.",
 };
 

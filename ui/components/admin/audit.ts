@@ -78,7 +78,19 @@ export function auditSentence(e: AuditEvent): Part[] {
     session_revoked: () => (m.current ? [actor, " signed out"] : [actor, " signed out one of their sessions"]),
     other_sessions_revoked: () => [actor, " signed out their other sessions"],
     user_sessions_revoked: () => [actor, " signed ", target("a person"), " out everywhere"],
-    sign_in_ended: () => [member, "’s single sign-on session ended"],
+    sign_in_ended: () => [member, ["not_allowed", "claim_missing", "claim_unreadable"].includes(String(m.reason)) ? "’s single sign-on session ended: the provider no longer lists them for Chat" : "’s single sign-on session ended"],
+    "sign_in.refused": () => {
+      // Who the provider said it was; an account here when the identity is linked.
+      const who = bold(e.targetName || (m.name ? String(m.name) : "") || (m.email ? String(m.email) : ""), "Someone");
+      const why: Record<string, string> = {
+        not_allowed: "the provider does not list them for Chat",
+        claim_missing: "the provider sent nothing to check them against",
+        claim_unreadable: "what the provider sent to check them against could not be read",
+        not_provisioned: "no account is linked to them",
+        account_disabled: "their account is turned off",
+      };
+      return [who, ` was refused at single sign-on: ${why[String(m.reason)] || "the sign-in was not allowed"}`];
+    },
     api_token_created: () => trim([actor, " created the access token ", target("")]),
     api_token_revoked: () => [actor, " revoked an access token"],
     group_created: () => trim([actor, " created the group ", target("")]),

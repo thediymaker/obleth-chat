@@ -800,6 +800,8 @@ struct FakeIssuer {
     /// This many refresh requests get an answer Chat can't read, without the
     /// provider using the token.
     garble: Arc<std::sync::atomic::AtomicU64>,
+    /// When set, a refresh also returns an ID token with these claims.
+    refresh_claims: Arc<tokio::sync::Mutex<Option<Value>>>,
 }
 
 impl FakeIssuer {
@@ -826,6 +828,7 @@ impl FakeIssuer {
             refresh_mode: Arc::new(tokio::sync::Mutex::new("ok")),
             refresh_delay: Default::default(),
             garble: Default::default(),
+            refresh_claims: Default::default(),
         };
         let app = Router::new()
             .route("/.well-known/openid-configuration", get(|State(s): State<FakeIssuer>| async move {
@@ -914,6 +917,11 @@ async fn fake_token(
             claims["role"] = json!("admin");
         }
         "bad-groups" => claims["groups"] = json!({"admin":true}),
+        "member" => claims["groups"] = json!(["students", "chat-users"]),
+        "outsider" => claims["groups"] = json!(["students"]),
+        "empty-groups" => claims["groups"] = json!([]),
+        "string-group" => claims["groups"] = json!("chat-users"),
+        name if name.starts_with("idp=") => claims["idp"] = json!(&name["idp=".len()..]),
         "nonce" => claims["nonce"] = json!("wrong-nonce"),
         "audience" => claims["aud"] = json!("another-client"),
         "issuer" => claims["iss"] = json!("https://another-issuer.example"),
@@ -970,6 +978,23 @@ impl FakeIssuer {
         self.live.lock().await.insert(refresh.clone());
         json!({"access_token":access,"token_type":"Bearer","expires_in":600,"refresh_token":refresh})
     }
+
+    /// What a successful refresh answers: new tokens, with an ID token when
+    /// `refresh_claims` is set.
+    async fn refreshed(&self) -> Value {
+        let mut body = self.issue().await;
+        if let Some(extra) = self.refresh_claims.lock().await.clone() {
+            let now = Utc::now().timestamp();
+            let mut claims = json!({"iss":self.origin,"aud":"chat","iat":now,"exp":now+600});
+            for (key, value) in extra.as_object().unwrap() {
+                claims[key] = value.clone();
+            }
+            let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+            header.kid = Some("test-key".into());
+            body["id_token"] = json!(jsonwebtoken::encode(&header, &claims, &self.key).unwrap());
+        }
+        body
+    }
 }
 
 /// Rotates refresh tokens and refuses one presented twice, as providers that detect
@@ -1011,7 +1036,7 @@ async fn fake_refresh(state: FakeIssuer, token: &str) -> Response {
             .into_response();
     }
     if mode == "reuse" && state.live.lock().await.contains(token) {
-        return Json(state.issue().await).into_response();
+        return Json(state.refreshed().await).into_response();
     }
     if mode == "invalid_grant" || !state.live.lock().await.remove(token) {
         return (
@@ -1020,7 +1045,7 @@ async fn fake_refresh(state: FakeIssuer, token: &str) -> Response {
         )
             .into_response();
     }
-    Json(state.issue().await).into_response()
+    Json(state.refreshed().await).into_response()
 }
 
 async fn fake_revoke(
@@ -4721,6 +4746,474 @@ async fn auto_mode_stops_when_its_owner_has_no_grant_left() {
         .unwrap();
     assert_eq!(sessions, 0);
     gateway_task.abort();
+    task.abort();
+    db.close().await;
+}
+
+fn requiring(claim: Option<&str>, values: &str) -> group_policy::GroupPolicy {
+    group_policy::GroupPolicy::parse(None, None, None, true)
+        .unwrap()
+        .requiring(claim, Some(values), true)
+        .unwrap()
+}
+
+/// The refused sign-ins on the Activity page, oldest first, each with the kind of
+/// thing it is about.
+async fn refusals(pool: &PgPool) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT metadata || jsonb_build_object('targetType', target_type) FROM audit_events \
+         WHERE action = 'sign_in.refused' ORDER BY created_at",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// Finishes a sign-in at the provider and returns the session cookie.
+async fn oidc_cookie(app: &Router, issuer: &FakeIssuer, mode: &str, subject: &str) -> String {
+    let (browser, path) = issuer.flow(app, mode, subject).await;
+    let (status, headers, _) =
+        call(app, "GET", &path, None, Some(&browser), None, Value::Null).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{mode}");
+    response_cookie(&headers)
+}
+
+/// Where a browser lands after a sign-in the provider completed as `mode`.
+async fn oidc_lands(app: &Router, issuer: &FakeIssuer, mode: &str, subject: &str) -> String {
+    let (browser, path) = issuer.flow(app, mode, subject).await;
+    navigate(app, &path, Some(&browser)).await
+}
+
+/// Required groups: a sign-in whose verified token lists none of them is refused
+/// before any account exists, with the reason on the sign-in screen and one entry
+/// on the Activity page; someone who already has an account loses their single
+/// sign-on sessions and the API tokens made in them, and nothing else.
+#[tokio::test]
+async fn required_groups_refuse_sign_ins_end_linked_sessions_and_are_recorded() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let (issuer, task) = FakeIssuer::start().await;
+    let mut cfg = config();
+    cfg.oidc = Some(OidcConfig {
+        issuer: issuer.origin.clone(),
+        client_id: "chat".into(),
+        client_secret: "secret".into(),
+        allow_signup: true,
+        provider_usernames: false,
+        scopes: parse_scopes(DEFAULT_OIDC_SCOPES).unwrap(),
+    });
+    let mut auth = Auth::new(db.pool.clone(), cfg).await.unwrap();
+    auth.use_group_policy(requiring(None, r#"["chat-users"]"#));
+    let app = auth.router();
+
+    // In a required group, as a list or as the claim's only value: an account.
+    let member = oidc_cookie(&app, &issuer, "member", "m1").await;
+    assert_eq!(
+        authenticated(&app, &member).await,
+        (StatusCode::OK, json!(true))
+    );
+    oidc_user(&app, &issuer, "string-group", "m2").await;
+    assert!(refusals(&db.pool).await.is_empty());
+
+    // In other groups only: refused, and no account is made.
+    assert_eq!(
+        oidc_lands(&app, &issuer, "outsider", "o1").await,
+        "/?signin_error=not_allowed"
+    );
+    let (browser, path) = issuer.flow(&app, "outsider", "o1").await;
+    let (status, _, body) = call(&app, "GET", &path, None, Some(&browser), None, Value::Null).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not allowed to use Chat"),
+        "{body}"
+    );
+    let accounts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM oidc_identities WHERE subject = 'o1'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(accounts, 0);
+    // Refused twice, written once, with who the provider said it was and no token.
+    let rows = refusals(&db.pool).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0],
+        json!({"reason":"not_allowed","issuer":issuer.origin,"subject":"o1","name":"OIDC Student",
+               "email":"admin@example.com","claim":"groups","targetType":"site"})
+    );
+
+    // An empty list is in no group; a claim that is missing or is not a list of
+    // names says so, so a provider that stopped sending it is easy to tell apart.
+    assert_eq!(
+        oidc_lands(&app, &issuer, "empty-groups", "o2").await,
+        "/?signin_error=not_allowed"
+    );
+    assert_eq!(
+        oidc_lands(&app, &issuer, "valid", "o3").await,
+        "/?signin_error=claim_missing"
+    );
+    assert_eq!(
+        oidc_lands(&app, &issuer, "bad-groups", "o4").await,
+        "/?signin_error=claim_missing"
+    );
+    let reasons: Vec<String> = refusals(&db.pool)
+        .await
+        .iter()
+        .map(|row| {
+            format!(
+                "{}:{}",
+                row["subject"].as_str().unwrap(),
+                row["reason"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            "o1:not_allowed",
+            "o2:not_allowed",
+            "o3:claim_missing",
+            "o4:claim_unreadable"
+        ]
+    );
+
+    // Someone with an account who left the group: refused, and the sign-in they
+    // still had ends with the API token made in it.
+    let (_, _, session) = call(
+        &app,
+        "GET",
+        "/api/session",
+        None,
+        Some(&member),
+        None,
+        Value::Null,
+    )
+    .await;
+    let (status, _, made) = call(
+        &app,
+        "POST",
+        "/api/auth/tokens",
+        Some(ORIGIN),
+        Some(&member),
+        session["csrfToken"].as_str(),
+        json!({"name":"laptop","days":1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(
+        oidc_lands(&app, &issuer, "outsider", "m1").await,
+        "/?signin_error=not_allowed"
+    );
+    assert_eq!(
+        authenticated(&app, &member).await,
+        (StatusCode::OK, json!(false))
+    );
+    let live_tokens: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE revoked_at IS NULL")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(live_tokens, 0);
+    let rows = refusals(&db.pool).await;
+    let last = rows.last().unwrap();
+    assert_eq!(
+        (
+            &last["subject"],
+            &last["sessionsEnded"],
+            &last["targetType"]
+        ),
+        (&json!("m1"), &json!(1), &json!("user"))
+    );
+    // Back in the group, they sign in again without anyone's help.
+    let again = oidc_cookie(&app, &issuer, "member", "m1").await;
+    assert_eq!(
+        authenticated(&app, &again).await,
+        (StatusCode::OK, json!(true))
+    );
+    // A provider that leaves the claim out for someone in no group at all, as
+    // Keycloak does: refused as a missing claim, and that sign-in ends as well.
+    assert_eq!(
+        oidc_lands(&app, &issuer, "valid", "m1").await,
+        "/?signin_error=claim_missing"
+    );
+    assert_eq!(
+        authenticated(&app, &again).await,
+        (StatusCode::OK, json!(false))
+    );
+
+    // An administrator's password is another way in and is left alone: only the
+    // sessions that began with single sign-on end.
+    let (password_cookie, csrf, admin) = sign_in(&app, "admin", PASSWORD).await;
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/admin/oidc-identities",
+        Some(ORIGIN),
+        Some(&password_cookie),
+        Some(&csrf),
+        json!({"userId":admin["id"],"subject":"adm"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sso_cookie = oidc_cookie(&app, &issuer, "member", "adm").await;
+    assert_eq!(
+        authenticated(&app, &sso_cookie).await,
+        (StatusCode::OK, json!(true))
+    );
+    assert_eq!(
+        oidc_lands(&app, &issuer, "outsider", "adm").await,
+        "/?signin_error=not_allowed"
+    );
+    assert_eq!(
+        authenticated(&app, &sso_cookie).await,
+        (StatusCode::OK, json!(false))
+    );
+    assert_eq!(
+        authenticated(&app, &password_cookie).await,
+        (StatusCode::OK, json!(true))
+    );
+
+    // Anyone the provider signs in can be refused as often as they like, so the
+    // Activity page takes only so many an hour.
+    sqlx::query(
+        "INSERT INTO audit_events(id,action,target_type,metadata) \
+         SELECT gen_random_uuid(),'sign_in.refused','site','{}'::jsonb FROM generate_series(1,100)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        oidc_lands(&app, &issuer, "outsider", "o9").await,
+        "/?signin_error=not_allowed"
+    );
+    assert!(!refusals(&db.pool)
+        .await
+        .iter()
+        .any(|row| row["subject"] == "o9"));
+    task.abort();
+    db.close().await;
+}
+
+/// The values can be read from another claim than the group one, such as the
+/// identity provider a federation says the person came through.
+#[tokio::test]
+async fn required_values_can_come_from_another_claim() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let (issuer, task) = FakeIssuer::start().await;
+    let mut cfg = config();
+    cfg.oidc = Some(OidcConfig {
+        issuer: issuer.origin.clone(),
+        client_id: "chat".into(),
+        client_secret: "secret".into(),
+        allow_signup: true,
+        provider_usernames: false,
+        scopes: parse_scopes(DEFAULT_OIDC_SCOPES).unwrap(),
+    });
+    let mut auth = Auth::new(db.pool.clone(), cfg).await.unwrap();
+    auth.use_group_policy(requiring(
+        Some("idp"),
+        r#"["https://idp.example.edu/shibboleth"]"#,
+    ));
+    let app = auth.router();
+    oidc_user(
+        &app,
+        &issuer,
+        "idp=https://idp.example.edu/shibboleth",
+        "ours",
+    )
+    .await;
+    assert_eq!(
+        oidc_lands(&app, &issuer, "idp=https://elsewhere.example/idp", "theirs").await,
+        "/?signin_error=not_allowed"
+    );
+    // Being in a group does not stand in for the claim that is asked for.
+    assert_eq!(
+        oidc_lands(&app, &issuer, "member", "no-idp").await,
+        "/?signin_error=claim_missing"
+    );
+    let rows = refusals(&db.pool).await;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["claim"] == "idp"));
+    task.abort();
+    db.close().await;
+}
+
+/// Without sign-up, an identity no one linked is refused as before, and now the
+/// Activity page says who it was, so an administrator can link them.
+#[tokio::test]
+async fn an_unprovisioned_sign_in_is_recorded_with_its_subject() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let (issuer, task) = FakeIssuer::start().await;
+    let mut cfg = config();
+    cfg.oidc = Some(OidcConfig {
+        issuer: issuer.origin.clone(),
+        client_id: "chat".into(),
+        client_secret: "secret".into(),
+        allow_signup: false,
+        provider_usernames: false,
+        scopes: parse_scopes(DEFAULT_OIDC_SCOPES).unwrap(),
+    });
+    let auth = Auth::new(db.pool.clone(), cfg).await.unwrap();
+    let app = auth.router();
+    assert_eq!(
+        oidc_lands(&app, &issuer, "valid", "new-person").await,
+        "/?signin_error=not_provisioned"
+    );
+    assert_eq!(
+        refusals(&db.pool).await,
+        [
+            json!({"reason":"not_provisioned","issuer":issuer.origin,"subject":"new-person",
+                "name":"OIDC Student","email":"admin@example.com","targetType":"site"})
+        ]
+    );
+    // An administrator finds them there by name, email or subject.
+    let (cookie, _, _) = sign_in(&app, "admin", PASSWORD).await;
+    for q in ["new-person", "admin@example.com", "OIDC%20Student"] {
+        let (status, _, body) = call(
+            &app,
+            "GET",
+            &format!("/api/admin/audit?kind=sign_in&q={q}"),
+            None,
+            Some(&cookie),
+            None,
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["events"][0]["action"], "sign_in.refused",
+            "{q}: {body}"
+        );
+    }
+    task.abort();
+    db.close().await;
+}
+
+#[test]
+fn the_required_groups_setting_is_a_list_of_values_and_needs_oidc() {
+    let policy = || group_policy::GroupPolicy::parse(None, Some("memberOf"), None, true).unwrap();
+    // The values are read from the group claim unless another is named.
+    assert_eq!(
+        policy()
+            .requiring(
+                None,
+                Some(r#"["cn=chat,ou=groups,dc=example,dc=edu"]"#),
+                true
+            )
+            .unwrap()
+            .required_claim(),
+        Some("memberOf")
+    );
+    assert_eq!(
+        policy()
+            .requiring(Some("idp"), Some(r#"["a","b"]"#), true)
+            .unwrap()
+            .required_claim(),
+        Some("idp")
+    );
+    assert_eq!(
+        policy()
+            .requiring(None, None, true)
+            .unwrap()
+            .required_claim(),
+        None
+    );
+    for (claim, values, oidc) in [
+        // Not a JSON list of strings, or a list that would refuse everyone.
+        (None, Some("chat-users"), true),
+        (None, Some(r#"{"chat-users":true}"#), true),
+        (None, Some("[1]"), true),
+        (None, Some("[]"), true),
+        (None, Some(r#"[""]"#), true),
+        // A claim with nothing to look for in it, and no provider to ask.
+        (Some("idp"), None, true),
+        (Some(""), Some(r#"["a"]"#), true),
+        (None, Some(r#"["a"]"#), false),
+    ] {
+        assert!(
+            policy().requiring(claim, values, oidc).is_err(),
+            "{claim:?} {values:?} {oidc}"
+        );
+    }
+}
+
+/// With forwarded tokens a sign-in can last a long time, so the rule is asked
+/// again whenever a refresh brings an ID token: one that no longer lists the
+/// person ends the sign-in and hands the new token back to the provider.
+#[tokio::test]
+async fn a_refresh_that_no_longer_lists_the_person_ends_the_sign_in() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let (issuer, task) = FakeIssuer::start().await;
+    let mut auth = Auth::new(db.pool.clone(), forward_config(&issuer))
+        .await
+        .unwrap();
+    auth.use_group_policy(requiring(None, r#"["chat-users"]"#));
+    let app = auth.router();
+    let cookie = oidc_cookie(&app, &issuer, "member", "student").await;
+    // Still listed, a token about someone else, and a refresh with no ID token at
+    // all: the sign-in goes on.
+    for claims in [
+        Some(json!({"sub":"student","groups":["chat-users"]})),
+        Some(json!({"sub":"another","groups":["students"]})),
+        None,
+    ] {
+        *issuer.refresh_claims.lock().await = claims.clone();
+        expire(&db.pool, "1 minute").await;
+        assert_eq!(
+            authenticated(&app, &cookie).await,
+            (StatusCode::OK, json!(true)),
+            "{claims:?}"
+        );
+    }
+    assert_eq!(issuer.presented.lock().await.len(), 3);
+    // No longer listed.
+    *issuer.refresh_claims.lock().await = Some(json!({"sub":"student","groups":["students"]}));
+    expire(&db.pool, "1 minute").await;
+    assert_eq!(
+        authenticated(&app, &cookie).await,
+        (StatusCode::OK, json!(false))
+    );
+    let (sessions, reason): (i64, String) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM auth_sessions), \
+         (SELECT metadata->>'reason' FROM audit_events WHERE action = 'sign_in_ended')",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!((sessions, reason.as_str()), (0, "not_allowed"));
+    // The token the provider gave with that refresh; checked below, once the
+    // refreshes under way have finished.
+    let newest = issuer.refresh.lock().await.last().cloned().unwrap();
+
+    // A provider that leaves the claim out for someone in no group at all, as
+    // Keycloak does: that ends the sign-in too.
+    *issuer.refresh_claims.lock().await = None;
+    let cookie = oidc_cookie(&app, &issuer, "member", "student").await;
+    *issuer.refresh_claims.lock().await = Some(json!({"sub":"student"}));
+    expire(&db.pool, "1 minute").await;
+    assert_eq!(
+        authenticated(&app, &cookie).await,
+        (StatusCode::OK, json!(false))
+    );
+    let reasons: Vec<String> = sqlx::query_scalar(
+        "SELECT metadata->>'reason' FROM audit_events WHERE action = 'sign_in_ended' ORDER BY created_at",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(reasons, ["not_allowed", "claim_missing"]);
+    auth.grants().unwrap().finish().await;
+    assert!(issuer.revoked.lock().await.contains(&newest));
     task.abort();
     db.close().await;
 }

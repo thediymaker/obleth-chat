@@ -3,6 +3,7 @@
 //! belongs to one browser session and ends with it. Its tokens are sealed with the
 //! installation's secret key, and the access token leaves Chat only in the gateway's
 //! Authorization header.
+use super::group_policy::GroupPolicy;
 use super::oidc::{Oidc, RefreshFailure, Refreshed};
 use super::*;
 use openidconnect::{AccessToken, RefreshToken};
@@ -50,6 +51,8 @@ pub struct Grants {
     key: SecretKey,
     oidc: Arc<Oidc>,
     issuer: String,
+    /// The required-groups rule, asked again whenever a refresh brings an ID token.
+    policy: Arc<GroupPolicy>,
     /// Refreshes under way, which shutdown waits for so a rotated token is saved.
     tasks: TaskTracker,
 }
@@ -145,14 +148,56 @@ fn lifetime(expires_in: Option<Duration>) -> f64 {
 }
 
 impl Grants {
-    pub(super) fn new(pool: PgPool, key: SecretKey, oidc: Arc<Oidc>, issuer: String) -> Self {
+    pub(super) fn new(
+        pool: PgPool,
+        key: SecretKey,
+        oidc: Arc<Oidc>,
+        issuer: String,
+        policy: Arc<GroupPolicy>,
+    ) -> Self {
         Self {
             pool,
             key,
             oidc,
             issuer,
+            policy,
             tasks: TaskTracker::new(),
         }
+    }
+
+    /// Why the required-groups rule ends this sign-in, when a refresh's ID token
+    /// would be refused at sign-in: the claim holds none of the required values, or
+    /// is missing (some providers leave it out for a person in no group) or
+    /// unreadable. Only a token about the grant's own person counts, and a refresh
+    /// that brings no ID token leaves the sign-in as it was.
+    async fn no_longer_allowed(
+        &self,
+        grant: &GrantRow,
+        refreshed: &Refreshed,
+    ) -> Option<&'static str> {
+        let (subject, token) = refreshed.id_token.as_ref()?;
+        let claims = self.policy.claims_of_verified_token(token).ok()?;
+        let reason = self.policy.gate(claims.as_ref()).refusal()?;
+        // The refresh may have rotated the token, which must still be saved or
+        // handed back: a database that fails here decides nothing, and the next
+        // refresh asks again.
+        let own: Option<String> =
+            sqlx::query_scalar("SELECT subject FROM oidc_grants WHERE id = $1")
+                .bind(grant.id)
+                .fetch_optional(&self.pool)
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        "could not check a refreshed sign-in against the required groups: {error}"
+                    )
+                })
+                .ok()?;
+        (own.as_deref() == Some(subject.as_str())).then_some(reason)
+    }
+
+    #[cfg(test)]
+    pub(super) fn use_policy(&mut self, policy: Arc<GroupPolicy>) {
+        self.policy = policy;
     }
 
     /// Starts no new refresh, and sends no more tokens to the provider, from now
@@ -466,8 +511,26 @@ impl Grants {
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         };
-        match result {
-            Ok(refreshed) => {
+        let refused = match &result {
+            Ok(refreshed) => self.no_longer_allowed(&grant, refreshed).await,
+            Err(_) => None,
+        };
+        match (result, refused) {
+            (Ok(refreshed), Some(reason)) => {
+                // The provider answered and no longer lists the person: the sign-in
+                // ends here, and the token the provider just gave goes back to it.
+                let live = refreshed
+                    .refresh
+                    .as_ref()
+                    .map_or(refresh, |token| token.secret().clone());
+                let oidc = self.oidc.clone();
+                self.tasks.spawn(async move { oidc.revoke(&live).await });
+                if self.end(&grant, reason).await? {
+                    return Ok(None);
+                }
+                self.stored(grant.id).await
+            }
+            (Ok(refreshed), None) => {
                 let access = ProviderToken(refreshed.access.secret().clone());
                 let saved = self.save(&grant, &refresh, &refreshed).await;
                 if !matches!(saved, Ok(Saved::Kept)) {
@@ -485,14 +548,14 @@ impl Grants {
                     Saved::Ended => Ok(None),
                 }
             }
-            Err(RefreshFailure::Rejected) => {
+            (Err(RefreshFailure::Rejected), _) => {
                 if self.end(&grant, "refused").await? {
                     return Ok(None);
                 }
                 // Another refresh replaced the token meanwhile, and its result stands.
                 self.stored(grant.id).await
             }
-            Err(RefreshFailure::Unavailable | RefreshFailure::Unanswered) => {
+            (Err(RefreshFailure::Unavailable | RefreshFailure::Unanswered), _) => {
                 // A token the provider may have rotated keeps the time it was first
                 // sent: another replica may settle it while that is recent, and the
                 // grant ends after. Otherwise no one asks the failing provider again

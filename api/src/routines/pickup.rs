@@ -339,7 +339,7 @@ pub fn after_answer(at: &AnswerAt) -> AfterAnswer {
     };
     if !at.theirs {
         return line(format!(
-            "Answered by {}; the run that asked was {}’s. Hand the card to the assistant or take it to go on.",
+            "Answered by {}; the run that asked was {}’s, whose pickup can take the card at its next time. To go on now, hand it over or take it.",
             at.answerer, at.owner
         ));
     }

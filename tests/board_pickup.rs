@@ -1025,7 +1025,7 @@ async fn another_members_answer_stays_on_the_card_in_up_next_and_says_whose_run_
     left_in_up_next(
         &f,
         &card,
-        "Answered by Ben; the run that asked was test-admin’s. Hand the card to the assistant or take it to go on.",
+        "Answered by Ben; the run that asked was test-admin’s, whose pickup can take the card at its next time. To go on now, hand it over or take it.",
     )
     .await;
     assert_eq!(card["answer"], "Linear");

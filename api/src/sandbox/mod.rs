@@ -1361,8 +1361,8 @@ fn volume_fits(quota: &Value, bytes: u64) -> bool {
         && left("persistentvolumeclaims").is_none_or(|left| left >= 1)
 }
 
-/// Creates a workspace or browser pod unless `slots` of Chat's pods already run.
-/// Replicas take turns, so together they never go over.
+/// Creates a workspace or browser pod unless it is already there or `slots` of Chat's
+/// pods already run. Replicas take turns, so together they never go over.
 pub(crate) async fn create_pod(
     pool: &PgPool,
     kube: &Kube,
@@ -1373,20 +1373,37 @@ pub(crate) async fn create_pod(
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('obleth-chat-workspace-slots'))")
         .execute(&mut *tx)
         .await?;
-    let name = pod.pointer("/metadata/name");
-    let running = kube
+    let name = pod.pointer("/metadata/name").unwrap_or(&Value::Null);
+    let pods = kube
         .list("pods", "app.kubernetes.io/managed-by=obleth-chat")
-        .await?
+        .await?;
+    if to_create(&pods, name, slots)? {
+        kube.create("pods", pod).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Whether the pod `name` is still to be created, given Chat's pods: not when it is
+/// already there, and an error when `slots` others run. Several chats of one person
+/// start their pod at once, and the cluster counts each create against the quota
+/// before it finds the name taken, so asking again could fill the quota for a moment
+/// and turn the others away.
+fn to_create(pods: &[Value], name: &Value, slots: usize) -> Result<bool> {
+    if pods
         .iter()
-        .filter(|p| p.pointer("/metadata/name") != name)
-        .filter(|p| !matches!(pod_state(p), PodState::Finished | PodState::Deleting))
+        .any(|pod| pod.pointer("/metadata/name") == Some(name))
+    {
+        return Ok(false);
+    }
+    let running = pods
+        .iter()
+        .filter(|pod| !matches!(pod_state(pod), PodState::Finished | PodState::Deleting))
         .count();
     if running >= slots {
         bail!("{SLOTS_FULL}");
     }
-    kube.create("pods", pod).await?;
-    tx.commit().await?;
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) enum PodState {
@@ -1993,6 +2010,29 @@ mod tests {
         assert_eq!(refusal(pods), Some(Refusal::Slots));
         assert_eq!(refusal(SLOTS_FULL), Some(Refusal::Slots));
         assert_eq!(refusal("the workspace pod exited"), None);
+    }
+
+    #[test]
+    fn a_pod_already_there_is_not_created_again() {
+        let pod = |name: &str, phase: &str| serde_json::json!({"metadata": {"name": name}, "status": {"phase": phase}});
+        let name = serde_json::json!("sbx-a");
+        assert!(to_create(&[], &name, 1).unwrap());
+        // Starting, running or on its way out, the pod is there: a second create
+        // would only be counted against the quota.
+        for phase in ["Pending", "Running", "Failed"] {
+            assert!(!to_create(&[pod("sbx-a", phase)], &name, 1).unwrap());
+        }
+        // Its own pod holds its slot, so a full house does not turn it away.
+        assert!(!to_create(
+            &[pod("sbx-a", "Pending"), pod("sbx-b", "Running")],
+            &name,
+            1
+        )
+        .unwrap());
+        // Others count against the slots unless they have finished.
+        assert!(to_create(&[pod("sbx-b", "Succeeded")], &name, 1).unwrap());
+        let full = to_create(&[pod("sbx-b", "Running")], &name, 1).unwrap_err();
+        assert_eq!(full.to_string(), SLOTS_FULL);
     }
 
     #[test]

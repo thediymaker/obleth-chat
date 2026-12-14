@@ -1,5 +1,5 @@
-import { expect, test } from "vitest";
-import { clipboardFiles, pastesAsFile, pastesAsPicture, promptCount } from "./composer";
+import { describe, expect, it, test } from "vitest";
+import { clipboardFiles, EFFORTS, effortTag, pastesAsFile, pastesAsPicture, promptCount } from "./composer";
 
 const box = (value: string, selectionStart = value.length, selectionEnd = value.length) => ({ value, selectionStart, selectionEnd });
 
@@ -37,4 +37,10 @@ test("a copied picture is the picture even with its address beside it; text that
   expect(pastesAsPicture(clip({ files: [png], text: "Two words" }))).toBe(false);
   expect(pastesAsPicture(clip({ text: "https://example.org/chart.png" }))).toBe(false);
   expect(pastesAsPicture(clip({ files: [new File(["x"], "notes.pdf", { type: "application/pdf" })], text: "https://example.org/notes.pdf" }))).toBe(false);
+});
+
+describe("thinking effort", () => {
+  it("tags only the slowest, most thorough level, with words that say so", () => {
+    expect(EFFORTS.map(effortTag)).toEqual(["", "", "", "Deep thought"]);
+  });
 });

@@ -43,3 +43,21 @@ tests:
             exp_annotations:
               summary: Prometheus finds no Obleth Chat to scrape
               description: No target has the obleth-chat job. Check the scrape configuration and, on Kubernetes, that the pods are running with the app=obleth-chat label.
+  # Replies people stop do not water down the share that fail: 10 errors against
+  # 30 finished replies alerts, however many were stopped.
+  - interval: 1m
+    input_series:
+      - series: 'obleth_chat_generations_total{job="obleth-chat",instance="obleth-chat:8085",outcome="error"}'
+        values: '0+1x30'
+      - series: 'obleth_chat_generations_total{job="obleth-chat",instance="obleth-chat:8085",outcome="completed"}'
+        values: '0+3x30'
+      - series: 'obleth_chat_generations_total{job="obleth-chat",instance="obleth-chat:8085",outcome="interrupted"}'
+        values: '0+6x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: OblethChatGenerationErrors
+        exp_alerts:
+          - exp_labels: { severity: warning, service: obleth-chat }
+            exp_annotations:
+              summary: Obleth Chat generations are failing
+              description: Check Gateway availability, upstream errors, and database writes. User cancellations are excluded.

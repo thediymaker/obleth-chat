@@ -34,6 +34,8 @@ export interface Space {
   linking: boolean;
   waking: boolean;
   wakePolls: number;
+  /** Woken from this page: Chat brings the project's server back, so the preview waits for it. */
+  appStarting: boolean;
   /** A run_in_terminal command waiting for the terminal. */
   command: string | null;
   /** Bumped to start a fresh terminal session. */
@@ -156,7 +158,7 @@ export function createWorkspaceBridge({ api, enabled, changed, showTab, toast = 
     if (!space)
       spaces.set(
         id,
-        (space = { workspace: null, loaded: false, files: null, filesStale: false, filesError: "", loadingFiles: false, file: null, url: "", origin: "", page: "", frame: 0, version: "", linking: false, waking: false, wakePolls: 0, command: null, terminal: 0 }),
+        (space = { workspace: null, loaded: false, files: null, filesStale: false, filesError: "", loadingFiles: false, file: null, url: "", origin: "", page: "", frame: 0, version: "", linking: false, waking: false, wakePolls: 0, appStarting: false, command: null, terminal: 0 }),
       );
     return space;
   };
@@ -201,7 +203,11 @@ export function createWorkspaceBridge({ api, enabled, changed, showTab, toast = 
     const w = space.workspace,
       waking = w.status === "starting";
     if (waking) space.wakePolls = 0;
-    else if (w.status !== "running" || w.previewPort || (space.wakePolls = space.wakePolls + 1) > 20) return;
+    else if (w.status !== "running" || w.previewPort || (space.wakePolls = space.wakePolls + 1) > 20) {
+      // The server is back, or will not come back by itself, or the pod could not start.
+      if (w.status !== "stopped") space.appStarting = false;
+      return;
+    }
     polling = setTimeout(() => void load(id), 2000);
   }
 
@@ -263,6 +269,7 @@ export function createWorkspaceBridge({ api, enabled, changed, showTab, toast = 
     const space = entry(id);
     if (space.waking) return;
     space.waking = true;
+    space.appStarting = true;
     space.url = "";
     space.origin = "";
     changed();
@@ -273,6 +280,7 @@ export function createWorkspaceBridge({ api, enabled, changed, showTab, toast = 
       space.wakePolls = 0;
       watch(id);
     } catch (error) {
+      space.appStarting = false;
       toast((error as Error).message);
     } finally {
       space.waking = false;
@@ -385,12 +393,19 @@ export function createWorkspaceBridge({ api, enabled, changed, showTab, toast = 
         // tool wakes an asleep one.
         if (data.tool === "delegate" && data.workspace && !spaces.get(id)?.workspace) void load(id);
         else if (WORKSPACE_TOOLS.has(data.tool) && space?.workspace?.status === "stopped") void load(id);
+        else if (WORKSPACE_TOOLS.has(data.tool) && data.status !== "running" && space?.workspace?.status === "starting") {
+          // A step ran in the pod, so it runs, whatever the last check said.
+          space.workspace = { ...space.workspace, status: "running" };
+          changed();
+          void load(id);
+        }
         return true;
       }
       if (event.event === "draft") return true;
       if (event.event === "preview") {
         const space = entry(id);
         if (space.workspace) space.workspace = { ...space.workspace, previewPort: event.data?.port, status: "running" };
+        space.appStarting = false;
         showTab(id, "preview");
         void showPreview(id, true);
         changed();

@@ -4,7 +4,7 @@
 // their guides, the chat that answers from them, the Notebook model and the meter.
 
 import { useQuery, type QueryClient } from "@tanstack/react-query";
-import type { KnowledgeDocument } from "@/components/knowledge/api";
+import { CITE, citedNumbers, type KnowledgeDocument } from "@/components/knowledge/api";
 import { api } from "@/lib/api";
 import { ago } from "@/lib/format";
 
@@ -12,6 +12,9 @@ export interface Guide {
   status: "running" | "ready" | "failed";
   summary?: string;
   questions?: string[];
+  /** Why it failed, and a way to try again: only for the document's owner, who is charged for it. */
+  error?: string | null;
+  canRetry?: boolean;
 }
 export interface Source extends KnowledgeDocument {
   ticked: boolean;
@@ -148,6 +151,7 @@ export const addressesOf = (text: string) =>
 export const addPages = (projectId: string, addresses: string[]) => api.request<Notebook>(`${notebookPath(projectId)}/pages`, { method: "POST", body: { addresses } });
 /** Reads a web page source again, keeping it and its tick. */
 export const readAgain = (projectId: string, documentId: string) => api.request<Notebook>(`${notebookPath(projectId)}/sources/${encodeURIComponent(documentId)}/read`, { method: "POST" });
+export const retryGuide = (projectId: string, documentId: string) => api.request<Notebook>(`${notebookPath(projectId)}/sources/${encodeURIComponent(documentId)}/guide`, { method: "POST" });
 export const retryRead = (id: string) => api.request<Notebook>(`/api/notebook/reads/${encodeURIComponent(id)}/retry`, { method: "POST" });
 export const removeRead = (id: string) => api.request(`/api/notebook/reads/${encodeURIComponent(id)}`, { method: "DELETE" });
 /** Adds the page a chat's browser tab shows now to a notebook: the chat's project's, or the one given. */
@@ -177,7 +181,7 @@ export function sourceMeta(d: Source): string {
 
 /** The text of an answer to save as a note, with the sources its [n] cite listed under it. */
 export function noteBody(content: string, items: { n: number; name: string; page?: number | null }[]): string {
-  const cited = new Set([...content.matchAll(/\[(\d{1,2}(?:\s*,\s*\d{1,2})*)\]/g)].flatMap((m) => m[1]!.split(",").map((n) => Number(n.trim()))));
+  const cited = new Set([...content.matchAll(CITE)].flatMap(citedNumbers));
   const lines = items.filter((s) => cited.has(s.n)).map((s) => `[${s.n}] ${s.name}${s.page ? `, page ${s.page}` : ""}`);
   return lines.length ? `${content.trim()}\n\nSources\n${lines.join("\n")}` : content.trim();
 }

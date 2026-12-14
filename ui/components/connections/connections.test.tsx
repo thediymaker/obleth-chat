@@ -114,8 +114,8 @@ test("a new chat keeps its tool choices until it exists, then stores them", asyn
   expect(calls.some((c) => c.method === "PATCH")).toBe(false);
   await applyToolsDraft("chat9");
   expect(calls.filter((c) => c.method === "PATCH")).toEqual([
-    { path: "/api/conversations/chat9/connections", method: "PATCH", body: { auto: true } },
     { path: "/api/conversations/chat9/connections", method: "PATCH", body: { connectionId: "c2", on: false } },
+    { path: "/api/conversations/chat9/connections", method: "PATCH", body: { auto: true } },
   ]);
   startAutoDraft();
   resetToolsDraft();

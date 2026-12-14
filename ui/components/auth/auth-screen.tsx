@@ -21,6 +21,8 @@ const SIGN_IN_ERRORS: Record<string, string> = {
   not_completed: "Single sign-on was not completed.",
   not_provisioned: "This single sign-on identity has not been provisioned. Contact your administrator.",
   account_disabled: "This account is disabled.",
+  not_allowed: "This single sign-on account is not allowed to use Chat. Contact your administrator.",
+  claim_missing: "The single sign-on provider did not send what Chat needs to let you in. Contact your administrator.",
   other: "Single sign-on failed. Try again.",
 };
 
@@ -52,6 +54,8 @@ export function AuthScreen() {
         <Checking />
       ) : session.phase === "error" ? (
         <Failed />
+      ) : session.phase === "signout-failed" ? (
+        <SignOutFailed />
       ) : session.phase === "password-required" ? (
         <RequiredPassword />
       ) : (
@@ -78,6 +82,30 @@ function Failed() {
       {error && <p className="mb-4 text-sm text-muted-foreground">{error}</p>}
       <Button onClick={() => reload()}>
         <RefreshCw /> Try again
+      </Button>
+    </>
+  );
+}
+
+function SignOutFailed() {
+  const { error, signOut } = useSession();
+  const [busy, setBusy] = useState(false);
+  return (
+    <>
+      <AuthIntro title="You are still signed in" text="Signing out didn’t reach the server, so this device is still signed in. Try again before you leave it." />
+      {error && <p className="mb-4 text-sm text-muted-foreground">{error}</p>}
+      <Button
+        disabled={busy}
+        onClick={async () => {
+          setBusy(true);
+          try {
+            await signOut();
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        <RefreshCw /> Try signing out again
       </Button>
     </>
   );

@@ -182,10 +182,13 @@ pub struct Tool {
     pub description: String,
     pub input_schema: Value,
     pub read_only: bool,
+    /// The server says the tool only adds and never destroys or replaces what exists
+    /// (MCP's destructiveHint false). Without that, a change may destroy.
+    pub additive: bool,
 }
 impl Tool {
     pub fn to_json(&self) -> Value {
-        json!({"name":self.name,"title":self.title,"description":self.description,"inputSchema":self.input_schema,"readOnly":self.read_only})
+        json!({"name":self.name,"title":self.title,"description":self.description,"inputSchema":self.input_schema,"readOnly":self.read_only,"additive":self.additive})
     }
     pub fn from_json(value: &Value) -> Option<Self> {
         Some(Self {
@@ -204,6 +207,7 @@ impl Tool {
                 .cloned()
                 .unwrap_or(json!({"type":"object"})),
             read_only: value.get("readOnly").and_then(Value::as_bool) == Some(true),
+            additive: value.get("additive").and_then(Value::as_bool) == Some(true),
         })
     }
 }
@@ -252,6 +256,10 @@ fn parse_tool(value: &Value) -> Option<Tool> {
             .and_then(|a| a.get("readOnlyHint"))
             .and_then(Value::as_bool)
             == Some(true),
+        additive: annotations
+            .and_then(|a| a.get("destructiveHint"))
+            .and_then(Value::as_bool)
+            == Some(false),
     })
 }
 
@@ -309,6 +317,9 @@ pub struct Session {
     version: String,
     next_id: u64,
     pub server_name: Option<String>,
+    /// The server answered a request under this session with 404: it has ended the
+    /// session, and by the MCP spec did not process that request.
+    gone: bool,
 }
 
 impl Session {
@@ -326,6 +337,7 @@ impl Session {
             version: PROTOCOL_VERSION.into(),
             next_id: 1,
             server_name: None,
+            gone: false,
         };
         let result = session
             .request(
@@ -383,6 +395,12 @@ impl Session {
             }
         }
         Ok(tools)
+    }
+
+    /// Whether the server ended this session, so a request it answered 404 was not
+    /// run and may be sent on a new session.
+    pub fn gone(&self) -> bool {
+        self.gone
     }
 
     pub async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value, String> {
@@ -450,6 +468,9 @@ impl Session {
         let request = self.post(&body, timeout);
         self.next_id += 1;
         let response = request.send().await.map_err(|e| describe(&e, &self.url))?;
+        if response.status() == StatusCode::NOT_FOUND && self.session.is_some() {
+            self.gone = true;
+        }
         check_status(&response)?;
         if method == "initialize" {
             self.session = response
@@ -667,6 +688,16 @@ mod tests {
         assert!(parse_tool(&json!({"name":"bad name"})).is_none());
         assert!(parse_tool(&json!({"description":"no name"})).is_none());
         assert_eq!(Tool::from_json(&tool.to_json()), Some(tool));
+        // Only a server that says so makes a change that never destroys.
+        let adds = parse_tool(&json!({"name":"add_note","annotations":{"destructiveHint":false}}))
+            .unwrap();
+        assert!(adds.additive && !adds.read_only);
+        assert_eq!(Tool::from_json(&adds.to_json()), Some(adds));
+        assert!(
+            !parse_tool(&json!({"name":"drop","annotations":{"destructiveHint":true}}))
+                .unwrap()
+                .additive
+        );
     }
 
     #[test]

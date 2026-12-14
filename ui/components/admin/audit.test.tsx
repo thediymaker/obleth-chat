@@ -18,6 +18,16 @@ test("each event reads as one sentence, with names in bold", () => {
   expect(sentenceText(auditSentence(e("models.short_list", { metadata: { models: ["a", "b"] } })))).toBe("Ana set the short list of models to 2");
   expect(sentenceText(auditSentence(e("app.published", { metadata: { name: "Grader", version: 3 } })))).toBe("Ana published the app “Grader” as v3");
   expect(sentenceText(auditSentence(e("app.deleted", { metadata: {} })))).toBe("Ana deleted the app");
+  expect(sentenceText(auditSentence(e("sign_in_ended", { actorName: null, memberName: "Cy", metadata: { reason: "refused" } })))).toBe("Cy’s single sign-on session ended");
+  expect(sentenceText(auditSentence(e("sign_in_ended", { actorName: null, memberName: "Cy", metadata: { reason: "claim_missing" } })))).toBe("Cy’s single sign-on session ended: the provider no longer lists them for Chat");
+  // A refused sign-in names who the provider said it was, or the account when there is one.
+  expect(sentenceText(auditSentence(e("sign_in.refused", { actorName: null, targetName: null, metadata: { reason: "not_allowed", name: "Dee Lopez", subject: "s1" } })))).toBe("Dee Lopez was refused at single sign-on: the provider does not list them for Chat");
+  expect(sentenceText(auditSentence(e("sign_in.refused", { actorName: null, metadata: { reason: "account_disabled", name: "Robert" } })))).toBe("Bo was refused at single sign-on: their account is turned off");
+  expect(sentenceText(auditSentence(e("sign_in.refused", { actorName: null, targetName: null, metadata: { reason: "not_provisioned", email: "dee@example.edu" } })))).toBe("dee@example.edu was refused at single sign-on: no account is linked to them");
+  // An account username Chat made up gives way to the provider's name, and stays when there is nothing else.
+  expect(sentenceText(auditSentence(e("sign_in.refused", { actorName: null, targetName: "oidc_41903c32a4794e4f9e8ae138fce6b181", metadata: { reason: "not_allowed", name: "Erin Test", email: "erin@example.edu" } })))).toBe("Erin Test was refused at single sign-on: the provider does not list them for Chat");
+  expect(sentenceText(auditSentence(e("sign_in.refused", { actorName: null, targetName: "oidc_41903c32a4794e4f9e8ae138fce6b181", metadata: { reason: "claim_missing" } })))).toBe("oidc_41903c32a4794e4f9e8ae138fce6b181 was refused at single sign-on: the provider sent nothing to check them against");
+  expect(sentenceText(auditSentence(e("sign_in.refused", { actorName: null, targetName: null, metadata: { reason: "claim_missing" } })))).toBe("Someone was refused at single sign-on: the provider sent nothing to check them against");
   expect(sentenceText(auditSentence(e("workspaces.stop", { metadata: { kind: "browser" } })))).toBe("Ana stopped Bo’s browser");
   expect(sentenceText(auditSentence(e("retention.cleanup", { actorName: null, metadata: { conversations: 2, auditEvents: 1, at: "x" } })))).toBe("Automatic cleanup removed 2 inactive chats, 1 old activity entry");
   expect(sentenceText(auditSentence(e("retention.cleanup", { metadata: {} })))).toBe("Automatic cleanup ran");
@@ -28,6 +38,9 @@ test("each event reads as one sentence, with names in bold", () => {
   expect(sentenceText(auditSentence(e("memory.update", { metadata: { enabled: false } })))).toBe("Ana turned memory off");
   expect(sentenceText(auditSentence(e("notebook.update", { metadata: { model: "long-window" } })))).toBe("Ana named the Notebook model long-window");
   expect(sentenceText(auditSentence(e("notebook.update", { metadata: { model: null } })))).toBe("Ana turned the Notebook model off");
+  expect(sentenceText(auditSentence(e("source_check.update", { metadata: { enabled: true, model: "judge", dailyLimit: 200 } })))).toBe("Ana set source checks to use judge");
+  expect(sentenceText(auditSentence(e("source_check.update", { metadata: { enabled: true, model: null, dailyLimit: 50 } })))).toBe("Ana changed the source check settings");
+  expect(sentenceText(auditSentence(e("source_check.update", { metadata: { enabled: false, model: "judge" } })))).toBe("Ana turned source checks off");
   expect(sentenceText(auditSentence(e("feedback.button", { metadata: { mode: "sidebar" } })))).toBe("Ana put the Feedback button in the sidebar");
   expect(sentenceText(auditSentence(e("something_new")))).toBe("Ana · Something New");
 });

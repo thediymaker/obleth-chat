@@ -108,8 +108,9 @@ describe("the Build view over the preview", () => {
   const ORIGIN = "https://abc.preview.example.org";
   const checkpoint = (n: number) => ({ id: `checkpoint-${n}`, kind: "checkpoint", sha: `${n}`.repeat(8), summary: `Checkpoint ${n}`, stat: `${n} files changed` });
   const open = async () => {
-    const store = fakeStore() as ReturnType<typeof fakeStore> & { draft: string; shared: unknown };
+    const store = fakeStore() as ReturnType<typeof fakeStore> & { draft: string; shared: unknown; picked: { selector: string }[] };
     store.draft = "";
+    store.picked = [];
     store.active.messages = [
       { id: "m1", role: "assistant", createdAt: "2026-11-21T10:00:00Z", activity: [checkpoint(1), checkpoint(2)] },
       { id: "m2", role: "assistant", createdAt: "2026-11-21T10:05:00Z", activity: [checkpoint(3)] },
@@ -145,7 +146,8 @@ describe("the Build view over the preview", () => {
     store.draft = "make it bigger";
     const drawn = store.getVersion();
     say({ source: "obleth-preview", type: "picked", element: { tag: "button", selector: "#hero > button.cta", text: "Sign up", path: "/", width: 120, height: 40 } });
-    expect(store.draft).toBe("In the preview, the `button` “Sign up” (`#hero > button.cta`): make it bigger");
+    expect(store.draft).toBe("In the preview, the “Sign up” button: make it bigger");
+    expect(store.picked.map((el) => el.selector)).toEqual(["#hero > button.cta"]);
     // The message box is told, so it shows what was put in it.
     expect(store.getVersion()).toBeGreaterThan(drawn);
     expect(await screen.findByRole("button", { name: /Point/ })).toHaveAttribute("aria-pressed", "false");

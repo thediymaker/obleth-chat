@@ -149,6 +149,15 @@ fn arg<'a>(args: &'a Value, key: &str) -> &'a str {
     args.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+/// A text argument the call must carry. Missing, null or not a string is an error back
+/// to the model, so nothing is written from a call that lost it; an empty string is
+/// taken as meant.
+pub(crate) fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key).and_then(Value::as_str).ok_or_else(|| {
+        format!("{key} is missing or is not a string, so nothing was changed. Send {key} as text (an empty string to remove).")
+    })
+}
+
 /// A path relative to the project folder; absolute paths under the project folder
 /// or /workspace are accepted. `..` is refused, so file tools stay in the project.
 fn clean_path(path: &str, slug: &str) -> Result<String, String> {
@@ -436,7 +445,10 @@ pub async fn run(sb: &Sandboxes, sandbox: &Sandbox, name: &str, raw_args: &str) 
             }),
         "write_file" => {
             let append = args.get("append").and_then(Value::as_bool) == Some(true);
-            write(sb, sandbox, arg(&args, "path"), arg(&args, "content"), append).await
+            match required(&args, "content") {
+                Ok(content) => write(sb, sandbox, arg(&args, "path"), content, append).await,
+                Err(error) => Err(error),
+            }
         }
         "edit_file" => edit(sb, sandbox, &args).await,
         "run_command" => command(sb, sandbox, &args).await,
@@ -581,6 +593,26 @@ async fn list(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolResult {
     ))
 }
 
+/// Writes standard input to $1, or adds it to the end when $2 is `append`. The new
+/// file is made beside the old one and renamed over it, so a reader never sees half a
+/// file and a failed write leaves the old one as it was; one that would pass 1 MB
+/// (appending included) is refused before the file changes. The file keeps its mode,
+/// and a link stays a link: the file it leads to is the one replaced.
+const WRITE: &str = r#"d=$(dirname -- "$1") && mkdir -p -- "$d" || exit 1
+f=$1
+if [ -L "$f" ]; then
+  f=$(readlink -f -- "$1") && [ -n "$f" ] || { echo "Could not follow the link $1" >&2; exit 1; }
+  d=$(dirname -- "$f")
+fi
+[ -d "$f" ] && { echo "$1 is a folder" >&2; exit 1; }
+t="$d/.$(basename -- "$f").obleth-$$"
+(set -C; : > "$t") 2>/dev/null || { echo "Could not write beside $1" >&2; exit 1; }
+trap 'rm -f -- "$t"' EXIT
+[ -e "$f" ] && chmod --reference="$f" -- "$t" 2>/dev/null
+{ [ "$2" = append ] && [ -f "$f" ] && cat -- "$f"; cat; } > "$t" || exit 1
+[ "$(wc -c < "$t")" -le 1048576 ] || { echo 'Files are limited to 1 MB' >&2; exit 1; }
+mv -f -- "$t" "$f""#;
+
 async fn write(
     sb: &Sandboxes,
     sandbox: &Sandbox,
@@ -592,17 +624,11 @@ async fn write(
     if content.len() > 1024 * 1024 {
         return Err("Files are limited to 1 MB".into());
     }
-    // Appending keeps the whole file under the same limit.
-    let script = if append {
-        "mkdir -p -- \"$(dirname -- \"$1\")\" && cat >> \"$1\" && [ \"$(wc -c < \"$1\")\" -le 1048576 ] || { echo 'Files are limited to 1 MB' >&2; exit 1; }"
-    } else {
-        "mkdir -p -- \"$(dirname -- \"$1\")\" && cat > \"$1\""
-    };
     let (_, err, code) = sh(
         sb,
         sandbox,
-        script,
-        &[&path],
+        WRITE,
+        &[&path, if append { "append" } else { "replace" }],
         Some(content.as_bytes()),
         Duration::from_secs(30),
     )
@@ -623,7 +649,7 @@ async fn write(
 }
 
 async fn edit(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolResult {
-    let (old, new) = (arg(args, "old_text"), arg(args, "new_text"));
+    let (old, new) = (required(args, "old_text")?, required(args, "new_text")?);
     if old.is_empty() {
         return Err("old_text must not be empty. To create a file, use write_file.".into());
     }
@@ -650,7 +676,12 @@ async fn edit(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolResult {
 }
 
 /// Shows a window of a file with line numbers, as much as fits in one tool result.
-fn numbered(text: &str, offset: usize, limit: usize, truncated: bool) -> (String, String) {
+pub(crate) fn numbered(
+    text: &str,
+    offset: usize,
+    limit: usize,
+    truncated: bool,
+) -> (String, String) {
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
     if total == 0 {
@@ -698,7 +729,24 @@ fn numbered(text: &str, offset: usize, limit: usize, truncated: bool) -> (String
 /// Replaces old with new: an exact match first, then a match that ignores the
 /// line-number prefixes read_file adds, then one that ignores indentation and
 /// trailing spaces line by line. Unless all is set the match must be unique.
-fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<String, String> {
+/// The largest text an edit may make: the file limit.
+const MAX_EDITED: usize = 1024 * 1024;
+
+/// Refuses an edit whose result, `text` with `n` passages of `removed` bytes in all
+/// replaced by `new`, would pass the file limit. Worked out before the result is
+/// built, so a short pattern replaced everywhere cannot allocate gigabytes.
+fn fits(text: &str, n: usize, removed: usize, new: &str) -> Result<(), String> {
+    let size = (text.len() - removed).saturating_add(n.saturating_mul(new.len()));
+    if size > MAX_EDITED {
+        return Err(format!(
+            "The edited file would be {} bytes, over the 1 MB limit, so nothing was changed.",
+            size
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<String, String> {
     let unique = |count: usize| -> Result<(), String> {
         match count {
             0 => Err(String::new()),
@@ -710,11 +758,13 @@ fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<String, String
     let exact = text.matches(old).count();
     match unique(exact) {
         Ok(()) => {
+            let n = if all { exact } else { 1 };
+            fits(text, n, n * old.len(), new)?;
             return Ok(if all {
                 text.replace(old, new)
             } else {
                 text.replacen(old, new, 1)
-            })
+            });
         }
         Err(error) if !error.is_empty() => return Err(error),
         Err(_) => {}
@@ -742,11 +792,24 @@ fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<String, String
             let end = starts[i + wanted.len() - 1] + lines[i + wanted.len() - 1].len();
             (starts[i], end)
         })
-        .collect();
+        // Matches that overlap an earlier one are not matches of their own, as with
+        // an exact replace: they are taken left to right.
+        .fold(
+            Vec::new(),
+            |mut taken: Vec<(usize, usize)>, (start, end)| {
+                if taken.last().is_none_or(|&(_, last)| start > last) {
+                    taken.push((start, end));
+                }
+                taken
+            },
+        );
     unique(spans.len()).map_err(|error| if error.is_empty() { not_found() } else { error })?;
     let new = new.trim_matches('\n');
+    let chosen = if all { spans.len() } else { 1 };
+    let removed = spans.iter().rev().take(chosen).map(|(s, e)| e - s).sum();
+    fits(text, chosen, removed, new)?;
     let mut out = text.to_owned();
-    for &(start, end) in spans.iter().rev().take(if all { usize::MAX } else { 1 }) {
+    for &(start, end) in spans.iter().rev().take(chosen) {
         out.replace_range(start..end, new);
     }
     Ok(out)
@@ -1352,15 +1415,42 @@ const CHECKPOINTS: &str = "export GIT_DIR=/workspace/.obleth-checkpoints/$OBLETH
     grep -qx '/uploads/' \"$GIT_DIR/info/exclude\" || echo '/uploads/' >> \"$GIT_DIR/info/exclude\"; \
     git() { command git -c user.name=obleth -c user.email=checkpoints@obleth.invalid -c core.quotepath=off \"$@\"; }";
 
+/// Prints `starter` while the project's page is still the starter's own (Vite's
+/// src/App.tsx or Next.js's app/page.tsx as in `templates`), so a checkpoint of it shows
+/// the empty starter page, else `own`.
+fn starter_page(templates: &str) -> String {
+    format!(
+        "s=own; for f in src/App.tsx:vite/src/App.tsx app/page.tsx:nextjs/app/page.tsx; do \
+         p=${{f%%:*}}; [ -f \"$p\" ] && cmp -s \"$p\" \"{templates}/${{f#*:}}\" && s=starter; done; echo $s"
+    )
+}
+
+/// A saved checkpoint: its id, git's one-line summary of the change, and whether the
+/// project's page was still the starter's.
+pub struct Saved {
+    pub sha: String,
+    pub stat: String,
+    pub starter: bool,
+}
+
+fn saved(out: &str) -> Option<Saved> {
+    let mut lines = out.lines();
+    let starter = lines.next()?.trim() == "starter";
+    let sha = lines.next()?.trim().to_owned();
+    let stat = lines
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_owned();
+    Some(Saved { sha, stat, starter })
+}
+
 /// Saves the project as it is now. None when nothing changed since the last one.
-pub async fn checkpoint(
-    sb: &Sandboxes,
-    sandbox: &Sandbox,
-    label: &str,
-) -> Option<(String, String)> {
+pub async fn checkpoint(sb: &Sandboxes, sandbox: &Sandbox, label: &str) -> Option<Saved> {
     let script = format!(
-        "{CHECKPOINTS}\ngit add -A >/dev/null 2>&1 && git commit -q -m \"$1\" >/dev/null 2>&1 || exit 3\n\
-         git rev-parse --short=12 HEAD && git show --shortstat --format= HEAD"
+        "{CHECKPOINTS}\ngit add -A >/dev/null 2>&1 && git commit -q -m \"$1\" >/dev/null 2>&1 || exit 3\n{}\n\
+         git rev-parse --short=12 HEAD && git show --shortstat --format= HEAD",
+        starter_page("/opt/templates")
     );
     match sh(
         sb,
@@ -1372,16 +1462,7 @@ pub async fn checkpoint(
     )
     .await
     {
-        Ok((out, _, Some(0))) => {
-            let mut lines = out.lines();
-            let sha = lines.next()?.trim().to_owned();
-            let stat = lines
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("")
-                .to_owned();
-            Some((sha, stat))
-        }
+        Ok((out, _, Some(0))) => saved(&out),
         _ => None,
     }
 }
@@ -1439,11 +1520,17 @@ pub async fn stop_server(sb: &Sandboxes, sandbox: &Sandbox) {
     }
 }
 
-/// Stops the servers and removes the folders of projects whose chats were deleted in
-/// this sandbox's pod. Deleting a chat drops its workspace record with it, but a server
-/// it started keeps running and holds the port Chat gives the next new workspace. The
-/// pod is listed before the records are read, so a project created meanwhile is never
-/// taken for a deleted one: its record exists before its folder or server does.
+/// Removes the folders and checkpoints named, from the volume's root.
+pub(crate) const REMOVE_FOLDERS: &str =
+    "cd /workspace && for s in \"$@\"; do rm -rf -- \"$s\" \".obleth-checkpoints/$s.git\"; done";
+
+/// Stops the servers of projects that have no record in this sandbox's pod, and removes
+/// the folders of those whose record Chat deleted. Deleting a chat drops its workspace
+/// record with it, but a server it started keeps running and holds the port Chat gives
+/// the next new workspace. The pod is listed before the records are read, so a project
+/// created meanwhile is never taken for a deleted one: its record exists before its
+/// folder or server does. A folder that has no record and was never deleted through
+/// Chat, as after restoring an older database backup, stays.
 pub async fn forget_deleted(sb: &Sandboxes, sandbox: &Sandbox) {
     const LIST: &str = "cd /tmp && for f in obleth-*.pid; do [ -e \"$f\" ] && s=${f#obleth-} && echo \"${s%.pid}\"; done; \
         cd /workspace && for d in */; do [ -d \"$d\" ] && echo \"${d%/}\"; done; true";
@@ -1463,38 +1550,76 @@ pub async fn forget_deleted(sb: &Sandboxes, sandbox: &Sandbox) {
             return;
         }
     };
-    let known = match sb.slugs(sandbox.pod_id).await {
-        Ok(known) => known,
+    let records = async {
+        let known = sb.slugs(sandbox.pod_id).await?;
+        let released = sb.released_folders(sandbox.pod_id).await?;
+        anyhow::Ok((known, released))
+    };
+    let (known, released) = match records.await {
+        Ok(records) => records,
         Err(error) => {
             tracing::warn!("could not read a workspace's projects: {error:#}");
             return;
         }
     };
-    let mut gone: Vec<&str> = listed
-        .lines()
-        .filter(|s| is_slug(s) && !known.iter().any(|k| k == s))
-        .collect();
-    gone.sort_unstable();
-    gone.dedup();
-    if gone.is_empty() {
+    let (stop, remove) = deleted_projects(&listed, &known, &released);
+    if stop.is_empty() {
         return;
     }
     let [pid, port, kind, log] = [SERVER_PID, SERVER_PORT, SERVER_KIND, SERVER_LOG]
         .map(|path| path.replace("$OBLETH_SLUG", "$s"));
+    // The first argument lists the folders to remove; every project named after it has
+    // its server stopped.
     let script = format!(
-        "for s in \"$@\"; do pid=$(cat {pid} 2>/dev/null); [ -n \"$pid\" ] && kill -TERM -\"$pid\" 2>/dev/null; \
-         rm -f {pid} {port} {kind} {log}; rm -rf -- \"/workspace/$s\" \"/workspace/.obleth-checkpoints/$s.git\"; done"
+        "rem=\" $1 \"; shift; for s in \"$@\"; do pid=$(cat {pid} 2>/dev/null); [ -n \"$pid\" ] && kill -TERM -\"$pid\" 2>/dev/null; \
+         rm -f {pid} {port} {kind} {log}; case \"$rem\" in *\" $s \"*) rm -rf -- \"/workspace/$s\" \"/workspace/.obleth-checkpoints/$s.git\";; esac; done"
     );
-    let mut argv = vec!["sh", "-c", script.as_str(), "sh"];
-    argv.extend(gone.iter().copied());
+    let removing = remove.join(" ");
+    let mut argv = vec!["sh", "-c", script.as_str(), "sh", removing.as_str()];
+    argv.extend(stop.iter().map(String::as_str));
     match tokio::time::timeout(Duration::from_secs(60), sb.exec(sandbox, &argv, None)).await {
-        Ok(Ok(_)) => tracing::info!(
-            count = gone.len(),
-            "removed projects of deleted chats from a workspace"
-        ),
+        Ok(Ok(output)) if output.exit_code == Some(0) => {
+            sb.folders_removed(sandbox.pod_id, &remove).await;
+            tracing::info!(
+                stopped = stop.len(),
+                removed = remove.len(),
+                "cleared projects of deleted chats from a workspace"
+            );
+        }
+        Ok(Ok(_)) => tracing::warn!("could not remove projects of deleted chats"),
         Ok(Err(error)) => tracing::warn!("could not remove projects of deleted chats: {error:#}"),
         Err(_) => tracing::warn!("removing projects of deleted chats did not finish in time"),
     }
+}
+
+/// What to clear from a pod, given what it lists (server pid files and folders), the
+/// projects that have a record and the ones whose record Chat deleted: the projects
+/// whose server to stop, and those of them whose folder to remove. A server is stopped
+/// for every project without a record, because it holds a port. A folder is removed
+/// only when Chat deleted its record, listed or not, so its checkpoints go too.
+fn deleted_projects(
+    listed: &str,
+    known: &[String],
+    released: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let unknown = |slug: &&str| is_slug(slug) && !known.iter().any(|k| k == slug);
+    let mut remove: Vec<String> = released
+        .iter()
+        .map(String::as_str)
+        .filter(unknown)
+        .map(str::to_owned)
+        .collect();
+    remove.sort_unstable();
+    remove.dedup();
+    let mut stop: Vec<String> = listed
+        .lines()
+        .filter(unknown)
+        .map(str::to_owned)
+        .chain(remove.iter().cloned())
+        .collect();
+    stop.sort_unstable();
+    stop.dedup();
+    (stop, remove)
 }
 
 /// A project folder's name as Chat makes them: 16 lowercase letters and digits.
@@ -1540,6 +1665,152 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replace_all_refuses_a_result_over_the_limit_before_making_it() {
+        // A megabyte of one letter, each made into a few kilobytes, would be gigabytes.
+        let text = "a".repeat(1024 * 1024 - 1);
+        let new = "b".repeat(4096);
+        let error = replace(&text, "a", &new, true).unwrap_err();
+        assert!(error.contains("over the 1 MB limit"), "{error}");
+        // Line by line the same holds.
+        let lines = "x\n".repeat(1000);
+        let error = replace(&lines, "  x  ", &"y".repeat(2000), true).unwrap_err();
+        assert!(error.contains("over the 1 MB limit"), "{error}");
+        // Within the limit it is made as before, growing or shrinking.
+        assert_eq!(replace("a-a-a", "a", "bb", true).unwrap(), "bb-bb-bb");
+        assert_eq!(replace("a-a-a", "-", "", true).unwrap(), "aaa");
+        assert_eq!(
+            replace("x\n  y \nz", "y", "w", false).unwrap(),
+            "x\n  w \nz"
+        );
+    }
+
+    /// The write script run here as a pod runs it.
+    #[test]
+    fn a_write_replaces_the_file_whole_and_an_append_over_the_limit_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sub/notes.txt");
+        let run = |mode: &str, input: &[u8]| {
+            use std::io::Write;
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", WRITE, "sh"])
+                .arg(&file)
+                .arg(mode)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            child.wait_with_output().unwrap()
+        };
+        assert!(run("replace", b"one\n").status.success());
+        assert!(run("append", b"two\n").status.success());
+        assert_eq!(std::fs::read(&file).unwrap(), b"one\ntwo\n");
+        // The mode stays, as when the file was written in place.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(run("replace", b"three\n").status.success());
+        assert_eq!(std::fs::read(&file).unwrap(), b"three\n");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o750);
+        // Adding past 1 MB is refused and the file is as it was, with nothing beside it.
+        let out = run("append", &vec![b'x'; 1024 * 1024]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Files are limited to 1 MB"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"three\n");
+        let left: Vec<_> = std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["notes.txt"]);
+        // Through a link, the file it leads to changes and the link stays.
+        let target = dir.path().join("sub/target.txt");
+        std::fs::write(&target, "old\n").unwrap();
+        std::os::unix::fs::symlink("target.txt", dir.path().join("sub/link.txt")).unwrap();
+        let link = dir.path().join("sub/link.txt");
+        let through = |mode: &str, input: &[u8]| {
+            use std::io::Write;
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", WRITE, "sh"])
+                .arg(&link)
+                .arg(mode)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            child.wait().unwrap()
+        };
+        assert!(through("replace", b"new\n").success());
+        assert!(through("append", b"more\n").success());
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new\nmore\n");
+        // A folder is not written over.
+        std::fs::create_dir(dir.path().join("sub/folder")).unwrap();
+        let folder = dir.path().join("sub/folder");
+        let out = std::process::Command::new("sh")
+            .args(["-c", WRITE, "sh"])
+            .arg(&folder)
+            .arg("replace")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && folder.is_dir());
+    }
+
+    #[test]
+    fn replace_all_line_by_line_takes_matches_that_do_not_overlap() {
+        // Indented, so only the line-by-line match finds it; the second "a a" overlaps
+        // the first and is not replaced on its own.
+        assert_eq!(
+            replace("a\na\na\n", "  a\n  a", "b", true).unwrap(),
+            "b\na\n"
+        );
+        assert_eq!(
+            replace("a\na\na\na\n", "  a\n  a", "b", true).unwrap(),
+            "b\nb\n"
+        );
+        // One match among overlapping ones is unique, as an exact replace counts it.
+        assert_eq!(
+            replace("x\na\na\na\n", "  a\n  a", "b", false).unwrap(),
+            "x\nb\na\n"
+        );
+    }
+
+    #[test]
+    fn a_text_argument_must_be_there_and_be_text() {
+        let args = json!({"content": "", "number": 3, "none": null, "text": "x"});
+        assert_eq!(required(&args, "content"), Ok(""));
+        assert_eq!(required(&args, "text"), Ok("x"));
+        for key in ["number", "none", "missing"] {
+            assert!(required(&args, key)
+                .unwrap_err()
+                .starts_with(&format!("{key} is missing or is not a string")));
+        }
+    }
+
+    #[test]
+    fn a_folder_without_a_record_is_left_and_only_a_deleted_one_is_removed() {
+        let known = vec!["aaaaaaaaaaaaaaaa".to_owned()];
+        let released = vec!["cccccccccccccccc".to_owned(), "dddddddddddddddd".to_owned()];
+        // The pod lists a server and a folder for b, which has no record and was never
+        // deleted through Chat (a restored backup does not know it), and a folder for c.
+        let listed =
+            "bbbbbbbbbbbbbbbb\naaaaaaaaaaaaaaaa\nbbbbbbbbbbbbbbbb\ncccccccccccccccc\nnotes\n";
+        let (stop, remove) = deleted_projects(listed, &known, &released);
+        assert_eq!(remove, ["cccccccccccccccc", "dddddddddddddddd"]);
+        assert_eq!(
+            stop,
+            ["bbbbbbbbbbbbbbbb", "cccccccccccccccc", "dddddddddddddddd"]
+        );
+        // A project that has a record is never touched, even if a stale row names it.
+        let (stop, remove) = deleted_projects("aaaaaaaaaaaaaaaa\n", &known, &known);
+        assert!(stop.is_empty() && remove.is_empty());
+    }
+
+    #[test]
     fn edits_map_to_the_page_they_affect() {
         assert_eq!(route_for("app/page.tsx"), "/");
         assert_eq!(route_for("/workspace/app/about/page.tsx"), "/about");
@@ -1579,6 +1850,52 @@ mod tests {
         assert_eq!(tool_as_command("server_logs").unwrap().0, "server_logs");
         assert!(tool_as_command("start_servers.sh").is_none());
         assert!(tool_as_command("cargo build && ./start_server").is_none());
+    }
+
+    /// A checkpoint taken while the page is still the starter's says so; one with the
+    /// page changed, or with no starter page at all, does not.
+    #[test]
+    fn a_checkpoint_of_the_untouched_starter_page_is_marked() {
+        let root = std::env::temp_dir().join(format!("obleth-starter-{}", uuid::Uuid::new_v4()));
+        let templates = root.join("templates");
+        let project = root.join("project");
+        std::fs::create_dir_all(templates.join("vite/src")).unwrap();
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        let starter = "export default function App() { return <h1>Edit src/App.tsx</h1> }\n";
+        std::fs::write(templates.join("vite/src/App.tsx"), starter).unwrap();
+        let check = || {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(starter_page(templates.to_str().unwrap()))
+                .current_dir(&project)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        assert_eq!(check(), "own");
+        std::fs::write(project.join("src/App.tsx"), starter).unwrap();
+        std::fs::write(project.join("data.csv"), "day,temp\n1,30\n").unwrap();
+        assert_eq!(check(), "starter");
+        std::fs::write(
+            project.join("src/App.tsx"),
+            "export default () => <main/>\n",
+        )
+        .unwrap();
+        assert_eq!(check(), "own");
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let marked =
+            saved("starter\nabc123def456\n\n 17 files changed, 2327 insertions(+)\n").unwrap();
+        assert_eq!(
+            (marked.sha.as_str(), marked.starter),
+            ("abc123def456", true)
+        );
+        assert_eq!(marked.stat, "17 files changed, 2327 insertions(+)");
+        assert!(
+            !saved("own\nabc123def456\n 1 file changed\n")
+                .unwrap()
+                .starter
+        );
     }
 
     #[test]

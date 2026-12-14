@@ -28,6 +28,8 @@ test("long pasted text is attached as a file whose chip can show it", async () =
   const query = new URLSearchParams(path.split("?")[1]);
   expect(query.get("name")).toMatch(/^Pasted text \d\d\.\d\d\.\d\d\.txt$/);
   expect(query.get("type")).toBe("text/plain");
+  // Marked as pasted, so a temporary chat it goes into can take it along when deleted.
+  expect(query.get("pasted")).toBe("1");
   expect(options.contentType).toBe("application/octet-stream");
   expect(await options.raw.text()).toBe(text);
   expect(attachments.pastedText("a1")).toBe(text);
@@ -72,11 +74,14 @@ test("a document chip names its type and parts, and says when Chat searches it",
 });
 
 test("any file can be attached, and an archive chip says how many files it holds", async () => {
+  const paths: string[] = [];
   const attachments = createAttachments({
-    api: { request: async (_path, options) => (options ? { id: "z1", name: "site.zip", size: 1.8 * 1024 * 1024, kind: "file", parts: 14 } : { attachments: [], limits: { maxFileBytes: 50 * 1024 * 1024 } }) },
+    api: { request: async (path, options) => { if (options) paths.push(path); return options ? { id: "z1", name: "site.zip", size: 1.8 * 1024 * 1024, kind: "file", parts: 14 } : { attachments: [], limits: { maxFileBytes: 50 * 1024 * 1024 } }; } },
     toast: (m) => { throw new Error(m); }, streaming: () => false,
   });
   await attachments.add([new File(["zip"], "site.zip", { type: "application/zip" })]);
+  // A file the person picked is not marked as pasted.
+  expect(new URLSearchParams(paths[0]!.split("?")[1]).get("pasted")).toBeNull();
   expect(describeFile(attachments.current()[0]!)).toEqual({ glyph: "archive", detail: "ZIP · 14 files · 1.8 MB", note: "" });
   expect(describeFile({ name: "code.tar.gz", kind: "file", size: 2048, parts: 1 }).detail).toBe("TAR.GZ · 1 file · 2.0 KB");
   expect(describeFile({ name: "code.tar.gz", kind: "file", size: 2048 }).glyph).toBe("archive");

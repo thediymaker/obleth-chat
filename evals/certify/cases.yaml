@@ -19,7 +19,7 @@
 #                "a|b" is met by either)
 #     no_calls:  tools that must not be called; "any" means no tool at all
 #     card:      the card the reply ends with: question, workspace, research, app,
-#                project, browser-request, approval, or none
+#                project, paper, browser-request, approval, or none
 #     contains / not_contains: case-insensitive text checks on the reply
 #     judge:     the rubric for the judge model
 #

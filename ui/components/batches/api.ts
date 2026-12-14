@@ -84,8 +84,10 @@ export function useBatches() {
     refetchInterval: 3_000,
   });
   const progress = new Map((active.data?.batches ?? []).map((b) => [b.id, b]));
+  // A batch the list already shows as ended stays ended: the active poll stops once
+  // nothing is active, and its last answer would otherwise show it in progress.
   const data = listed.length
-    ? { available: listed[0]!.available, batches: batches.map((b) => progress.get(b.id) ?? b), more: !!pages.hasNextPage }
+    ? { available: listed[0]!.available, batches: batches.map((b) => (isActive(b) ? (progress.get(b.id) ?? b) : b)), more: !!pages.hasNextPage }
     : undefined;
   return { ...pages, data, dataUpdatedAt: Math.max(pages.dataUpdatedAt, active.dataUpdatedAt) };
 }

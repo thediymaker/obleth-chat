@@ -9,6 +9,7 @@ pub mod history;
 pub mod import;
 pub mod repo;
 pub mod workspace;
+pub mod write;
 
 use crate::{auth::Identity, error::ApiError, sandbox::Sandbox, sandbox::Sandboxes, AppState};
 use axum::{
@@ -131,7 +132,7 @@ async fn chat(s: &AppState, headers: &HeaderMap, id: Uuid) -> Result<Chat, ApiEr
 }
 
 /// A commit message's links back to the chat and its latest reply.
-async fn trailers(pool: &PgPool, chat: Uuid) -> String {
+pub(crate) async fn trailers(pool: &PgPool, chat: Uuid) -> String {
     let turn: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM messages WHERE conversation_id = $1 AND role = 'assistant' ORDER BY created_at DESC LIMIT 1",
     )

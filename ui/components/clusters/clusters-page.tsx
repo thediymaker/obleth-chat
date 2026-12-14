@@ -12,7 +12,7 @@ import { usePageChrome } from "@/components/app-shell/chrome";
 import { EmptyState, ErrorBox, Eyebrow, isFeatureOff, Loading, Page, PageHeader } from "@/components/app-shell/page";
 import { useChatStore } from "@/components/chat/chat-provider";
 import { useConnectionManager } from "@/components/connections/connection-dialogs";
-import { type Connection, KINDS, useConnections } from "@/components/connections/connections";
+import { KINDS, useConnections } from "@/components/connections/connections";
 import { DataTable, Meter, Pill, DangerButton } from "@/components/manage/kit";
 import { ComputeOff, ComputeTabs } from "@/components/workspace/compute";
 import { Button } from "@/components/ui/button";

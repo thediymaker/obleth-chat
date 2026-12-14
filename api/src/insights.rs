@@ -14,7 +14,8 @@ use crate::worker::{self, Start};
 use crate::{
     auth::Identity,
     background::{
-        after_thinking, identity_of, json_after_thinking, newest_within, settle, Claims, Failure,
+        after_thinking, identity_of, json_after_thinking, newest_within, settle, think_little,
+        Claims, Failure,
     },
     error::ApiError,
     gateway::{model_name, Gateway},
@@ -555,16 +556,16 @@ async fn describe(
         } else {
             TOPIC_PROMPT
         };
-        let body = json!({
+        let mut body = json!({
             "model": model,
             "temperature": 0,
-            "max_tokens": 120,
             "stream": false,
             "messages": [
                 {"role": "system", "content": prompt},
                 {"role": "user", "content": read.join("\n\n---\n\n")},
             ],
         });
+        think_little(&mut body, None, 120);
         let answer = gateway
             .complete(user, &body, Duration::from_secs(120))
             .await
@@ -818,9 +819,25 @@ async fn streams_summary(
     )
     .fetch_all(pool)
     .await?;
+    // Counted over every chat in scope, as the totals are, so the two agree.
+    let counts: Vec<Counted> = sqlx::query_as(&format!(
+        "SELECT l.workstream_id, l.topic IS NOT NULL AS topic, l.kind, l.output, COUNT(*) AS sessions,
+           COALESCE(SUM(l.tokens), 0)::bigint AS tokens,
+           COUNT(*) FILTER (WHERE l.topic IS NOT NULL AND l.placed_at IS NULL) AS waiting
+         FROM conversation_labels l WHERE {IN_SCOPE}
+         GROUP BY l.workstream_id, l.topic IS NOT NULL, l.kind, l.output"
+    ))
+    .bind(days)
+    .bind(group)
+    .fetch_all(pool)
+    .await?;
+    // Only the chats a workstream lists: the most tokens first in each.
     let rows: Vec<Labelled> = sqlx::query_as(&format!(
-        "SELECT l.topic, l.kind, l.output, l.field, l.turns, l.tokens, l.workstream_id, l.placed_at IS NOT NULL AS placed
-         FROM conversation_labels l WHERE {IN_SCOPE} ORDER BY l.labeled_through DESC LIMIT 20000"
+        "SELECT topic, kind, output, field, turns, tokens, workstream_id FROM (
+           SELECT l.topic, l.kind, l.output, l.field, l.turns, l.tokens, l.workstream_id, l.labeled_through,
+             ROW_NUMBER() OVER (PARTITION BY l.workstream_id ORDER BY l.tokens DESC, l.labeled_through DESC) AS n
+           FROM conversation_labels l WHERE {IN_SCOPE} AND l.topic IS NOT NULL
+         ) listed WHERE n <= {REPORT_ROWS} ORDER BY tokens DESC, labeled_through DESC"
     ))
     .bind(days)
     .bind(group)
@@ -830,14 +847,12 @@ async fn streams_summary(
     let waiting = if stalled.is_some() {
         0
     } else {
-        rows.iter()
-            .filter(|r| r.topic.is_some() && !r.placed)
-            .count()
+        counts.iter().map(|c| c.waiting).sum::<i64>()
     };
     let list = if streams.is_empty() {
         json!([])
     } else {
-        workstreams(&rows, &streams)
+        workstreams(&counts, &rows, &streams)
     };
     Ok(json!({"state": state, "waiting": waiting, "stalled": stalled, "list": list}))
 }
@@ -1157,7 +1172,18 @@ struct Labelled {
     turns: i32,
     tokens: i64,
     workstream_id: Option<Uuid>,
-    placed: bool,
+}
+
+/// Chats in scope counted by workstream, topic line or not, kind and output.
+#[derive(FromRow)]
+struct Counted {
+    workstream_id: Option<Uuid>,
+    topic: bool,
+    kind: String,
+    output: Option<String>,
+    sessions: i64,
+    tokens: i64,
+    waiting: i64,
 }
 
 /// Workstream names and descriptions from a model's answer.
@@ -1390,13 +1416,13 @@ async fn find_workstreams(
             .collect::<Vec<_>>()
             .join("\n"),
     );
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "temperature": 0,
-        "max_tokens": 16000,
         "stream": false,
         "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": content}],
     });
+    think_little(&mut body, None, 16000);
     let answer = gateway
         .complete(user, &body, Duration::from_secs(900))
         .await
@@ -1553,7 +1579,7 @@ async fn place_claimed(
 /// Each workstream with its share of chats and tokens, the kinds of use and outputs in it,
 /// and its topic lines. Chats in no workstream, or still waiting for one, are "Everything
 /// else"; chats without a topic line and no workstream are counted together, never listed.
-fn workstreams(rows: &[Labelled], streams: &[(Uuid, String, String)]) -> Value {
+fn workstreams(counts: &[Counted], rows: &[Labelled], streams: &[(Uuid, String, String)]) -> Value {
     #[derive(Default)]
     struct Bucket<'a> {
         sessions: i64,
@@ -1564,26 +1590,26 @@ fn workstreams(rows: &[Labelled], streams: &[(Uuid, String, String)]) -> Value {
     }
     let other = streams.len();
     let unnamed = other + 1;
+    let bucket = |stream: Option<Uuid>, topic: bool| match (
+        stream.and_then(|id| streams.iter().position(|s| s.0 == id)),
+        topic,
+    ) {
+        (Some(i), _) => i,
+        (None, true) => other,
+        (None, false) => unnamed,
+    };
     let mut buckets: Vec<Bucket> = (0..=unnamed).map(|_| Bucket::default()).collect();
-    for row in rows {
-        let current = row
-            .workstream_id
-            .and_then(|id| streams.iter().position(|s| s.0 == id));
-        let at = match (current, row.topic.is_some()) {
-            (Some(i), _) => i,
-            (None, true) => other,
-            (None, false) => unnamed,
-        };
-        let b = &mut buckets[at];
-        b.sessions += 1;
-        b.tokens += row.tokens;
-        *b.kinds.entry(&row.kind).or_default() += 1;
+    for c in counts {
+        let b = &mut buckets[bucket(c.workstream_id, c.topic)];
+        b.sessions += c.sessions;
+        b.tokens += c.tokens;
+        *b.kinds.entry(&c.kind).or_default() += c.sessions;
         *b.outputs
-            .entry(row.output.as_deref().unwrap_or("unknown"))
-            .or_default() += 1;
-        if row.topic.is_some() {
-            b.rows.push(row);
-        }
+            .entry(c.output.as_deref().unwrap_or("unknown"))
+            .or_default() += c.sessions;
+    }
+    for row in rows.iter().filter(|r| r.topic.is_some()) {
+        buckets[bucket(row.workstream_id, true)].rows.push(row);
     }
     let mut out: Vec<Value> = buckets
         .into_iter()
@@ -1819,7 +1845,6 @@ mod tests {
             turns: 2,
             tokens,
             workstream_id: stream,
-            placed: stream.is_some(),
         };
         let rows = vec![
             row(Some("Debugging"), "work", 10, Some(code)),
@@ -1832,7 +1857,19 @@ mod tests {
             row(None, "personal", 100, None),
         ];
         let streams = vec![(code, "Code".to_string(), "Fixing code".to_string())];
-        let out = workstreams(&rows, &streams);
+        let counts: Vec<Counted> = rows
+            .iter()
+            .map(|r| Counted {
+                workstream_id: r.workstream_id,
+                topic: r.topic.is_some(),
+                kind: r.kind.clone(),
+                output: r.output.clone(),
+                sessions: 1,
+                tokens: r.tokens,
+                waiting: 0,
+            })
+            .collect();
+        let out = workstreams(&counts, &rows, &streams);
         let list = out.as_array().unwrap();
         assert_eq!(list[0]["name"], "Code");
         assert_eq!(list[0]["sessions"], 3);
@@ -1843,6 +1880,50 @@ mod tests {
         assert_eq!(list[2]["name"], "Personal and unlisted chats");
         assert_eq!(list[2]["private"], true);
         assert_eq!(list[2]["rows"].as_array().unwrap().len(), 0);
+    }
+
+    /// Past 20,000 chats in the period, a workstream still counts all of them, as
+    /// the totals do.
+    #[tokio::test]
+    async fn workstream_figures_count_every_chat_in_the_period() {
+        let Some(db) = crate::test_support::Database::new().await else {
+            return;
+        };
+        let owner = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, username, display_name) VALUES ($1, 'ana', 'Ana')")
+            .bind(owner)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let code = Uuid::new_v4();
+        sqlx::query("INSERT INTO workstreams (id, name) VALUES ($1, 'Code')")
+            .bind(code)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        // 20,000 recent chats of one token, and an older one of a million; one
+        // recent chat still waits for its place.
+        sqlx::query(
+            "INSERT INTO conversation_labels (owner_id, labeled_at, labeled_through, kind, output, topic, tokens, workstream_id, placed_at)
+             SELECT $1, NOW(), NOW() - make_interval(secs => n), 'work', 'code', 'Debugging', 1, $2, CASE WHEN n = 1 THEN NULL ELSE NOW() END
+             FROM generate_series(1, 20000) n
+             UNION ALL SELECT $1, NOW(), NOW() - INTERVAL '2 days', 'work', 'code', 'Big run', 1000000, $2, NOW()",
+        )
+        .bind(owner)
+        .bind(code)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let summary = streams_summary(&db.pool, 28, None, None).await.unwrap();
+        let code = &summary["list"][0];
+        assert_eq!(code["name"], "Code");
+        assert_eq!(code["sessions"], 20_001);
+        assert_eq!(code["tokens"], 1_020_000);
+        assert_eq!(code["kinds"]["work"], 20_001);
+        assert_eq!(code["outputs"]["code"], 20_001);
+        assert_eq!(code["rows"].as_array().unwrap().len(), REPORT_ROWS);
+        assert_eq!(code["rows"][0]["topic"], "Big run");
+        assert_eq!(summary["waiting"], 1);
     }
 
     #[test]

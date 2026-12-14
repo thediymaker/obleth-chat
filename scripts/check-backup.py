@@ -90,6 +90,16 @@ def main():
             parser.error(f"{name} is missing from the backup")
         if file_sha256(target / name) != manifest["sha256"].get(name):
             parser.error(f"Checksum failed for {name}")
+    # Whatever else the backup job lists (the secret key, a bucket listing) is checked too.
+    for name in sorted(manifest["sha256"]):
+        if name in ("database.dump", "signing-key.json"):
+            continue
+        if "/" in name or name.startswith("."):
+            parser.error(f"{name} is not a file name the backup can hold")
+        if not (target / name).is_file():
+            parser.error(f"{name} is missing from the backup")
+        if file_sha256(target / name) != manifest["sha256"][name]:
+            parser.error(f"Checksum failed for {name}")
     # Random, fixed-prefix name is generated here; no operator database name is accepted.
     database = "obleth_restore_check_" + uuid.uuid4().hex
     run("createdb", database)
@@ -153,7 +163,30 @@ def main():
         if "retention_policy" in tables and result["retentionPolicy"] != 1:
             raise RuntimeError("Restored database must contain exactly one retention policy row")
         check_message_versions(query, result)
+        # Files kept in object storage: the dump has their rows, the bucket their bytes.
+        keyed = json.loads(query(
+            "SELECT COALESCE(json_agg(table_name),'[]'::json) FROM information_schema.columns "
+            "WHERE table_schema='public' AND column_name='object_key' AND table_name<>'object_trash'"))
+        result["objectsInBucket"] = sum(
+            # Table names come from the restored catalog, quoted as identifiers.
+            int(query(f'SELECT count(*) FROM public."{table}" WHERE object_key IS NOT NULL'))
+            for table in keyed if table.replace("_", "").isalnum())
+        # Tokens people saved are sealed with OBLETH_CHAT_SECRET_KEY_FILE.
+        sealed = {"connection_credentials": "token", "connections": "token", "oidc_grants": "refresh_token"}
+        present = set(json.loads(query(
+            "SELECT COALESCE(json_agg(table_name),'[]'::json) FROM information_schema.columns WHERE table_schema='public' "
+            "AND (table_name, column_name) IN (('connection_credentials','token'),('connections','token'),('oidc_grants','refresh_token'))")))
+        result["sealedSecrets"] = sum(
+            int(query(f"SELECT count(*) FROM public.{table} WHERE {column} IS NOT NULL"))
+            for table, column in sealed.items() if table in present)
         print("Restore verified: " + json.dumps(result, sort_keys=True))
+        # What this check cannot see, said so a drill does not stop at the database.
+        if result["objectsInBucket"]:
+            print(f"Not checked: {result['objectsInBucket']} files are in the object storage bucket, not in this "
+                  "backup. Restore the bucket from the same time and check that those objects are there.")
+        if result["sealedSecrets"] and not any("secret" in name for name in manifest["sha256"]):
+            print(f"Not checked: {result['sealedSecrets']} saved tokens are sealed with OBLETH_CHAT_SECRET_KEY_FILE, "
+                  "which this backup does not hold. Without the key from the same time they cannot be opened.")
     finally:
         run("dropdb", "--if-exists", database)
 

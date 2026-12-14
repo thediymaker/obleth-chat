@@ -132,7 +132,7 @@ async fn fixture(pool: PgPool) -> Fixture {
         preview_scheme: "http".into(),
         chat_origin: ORIGIN.into(),
         idle: Duration::from_secs(3600),
-        retention: Duration::from_secs(86400),
+        retention: Some(Duration::from_secs(86400)),
     };
     let config = BrowserConfig {
         image: "example.invalid/none".into(),
@@ -356,7 +356,7 @@ async fn the_browser_is_offered_handed_over_and_remembered(pool: PgPool) {
         &f.app,
         "POST",
         &format!("/api/conversations/{id}/approvals"),
-        json!({"callId":"call_9","decision":"allow","remember":true}),
+        json!({"callId":"call_9","generationId":approval_generation(&pool, "call_9").await,"decision":"allow","remember":true}),
         &admin,
     )
     .await;
@@ -427,4 +427,13 @@ async fn the_live_view_accepts_the_wake_query(pool: PgPool) {
         let status = f.app.clone().oneshot(request).await.unwrap().status();
         assert_eq!(status, StatusCode::UPGRADE_REQUIRED, "{query}");
     }
+}
+
+/// The reply a step waiting for approval belongs to, as its card names it.
+async fn approval_generation(pool: &PgPool, call: &str) -> String {
+    sqlx::query_scalar("SELECT COALESCE((SELECT generation_id::text FROM tool_approvals WHERE call_id=$1 ORDER BY created_at DESC LIMIT 1), '00000000-0000-0000-0000-000000000000')")
+        .bind(call)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }

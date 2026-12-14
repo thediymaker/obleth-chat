@@ -598,7 +598,7 @@ function RunsCard({ app, runs, onRefresh }: { app: App; runs: AppRun[]; onRefres
               </button>
             ))}
           </div>
-          <p className="text-xs text-muted-foreground">Runs are kept for 7 days.</p>
+          <p className="text-xs text-muted-foreground">The 10 latest runs are listed.</p>
         </>
       ) : (
         <p className="text-sm text-muted-foreground">No runs yet. Try the draft, or call the published app.</p>

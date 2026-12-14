@@ -39,6 +39,22 @@ pub fn router(state: AppState) -> Router {
 pub const SEES: &str = "(c.share_scope = 'signed_in' OR (c.share_scope = 'group' AND c.share_group_id IN (SELECT group_id FROM user_group_members WHERE user_id = $1)))
     AND EXISTS (SELECT 1 FROM users u WHERE u.id = c.owner_id AND u.enabled)";
 
+/// The messages on the selected path of chat `chat` (an SQL parameter such as "$3"), as
+/// an SQL subquery of their ids: all a viewer who is not the owner sees of the chat.
+/// Replaced versions, and whatever hangs off them, stay the owner's.
+pub fn path_ids(chat: &str) -> String {
+    format!(
+        "(WITH RECURSIVE path AS (
+           SELECT pm.id, pm.parent_message_id, 0 AS depth FROM messages pm
+             JOIN conversations pc ON pc.selected_leaf_id = pm.id
+             WHERE pc.id = {chat} AND pm.conversation_id = pc.id
+           UNION ALL SELECT pm.id, pm.parent_message_id, p.depth + 1 FROM messages pm
+             JOIN path p ON pm.id = p.parent_message_id
+             WHERE pm.conversation_id = {chat} AND p.depth < 200
+         ) SELECT id FROM path)"
+    )
+}
+
 /// The owner of a chat `viewer` may read, or not found.
 async fn readable(pool: &PgPool, viewer: Uuid, id: Uuid) -> Result<Uuid, ApiError> {
     sqlx::query_scalar(&format!(
@@ -273,10 +289,16 @@ async fn attachment(
 ) -> Result<Response, ApiError> {
     let user = s.auth.require(&headers, false).await?;
     let owner = readable(&s.store.pool, user.id, id).await?;
+    // A viewer opens only files of the messages they are shown; the owner, any of theirs.
+    let shown = if owner == user.id {
+        String::new()
+    } else {
+        format!(" AND m.id IN {}", path_ids("$3"))
+    };
     let row: Option<crate::attachments::DownloadRow> = sqlx::query_as(
         &format!("SELECT a.name, {}, a.data, a.object_key FROM attachments a
          WHERE a.id = $1 AND a.owner_id = $2
-           AND EXISTS (SELECT 1 FROM message_attachments ma JOIN messages m ON m.id = ma.message_id WHERE ma.attachment_id = a.id AND m.conversation_id = $3)", crate::attachments::SERVED_TYPE),
+           AND EXISTS (SELECT 1 FROM message_attachments ma JOIN messages m ON m.id = ma.message_id WHERE ma.attachment_id = a.id AND m.conversation_id = $3{shown})", crate::attachments::SERVED_TYPE),
     )
     .bind(file)
     .bind(owner)
@@ -289,7 +311,7 @@ async fn attachment(
         .files
         .body(data, key, crate::attachments::MAX_FILE_BYTES)
         .await?;
-    crate::attachments::file_response(&name, &mime, body)
+    crate::attachments::file_response(&name, &mime, true, body)
 }
 
 async fn image(

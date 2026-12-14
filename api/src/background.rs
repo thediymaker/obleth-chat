@@ -2,7 +2,8 @@
 //! and knowledge.
 
 use crate::auth::Identity;
-use serde_json::Value;
+use crate::gateway::ModelMetadata;
+use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -70,6 +71,37 @@ pub async fn settle(
     .execute(pool)
     .await?;
     failure.passed_on()
+}
+
+/// Tokens a background request may spend thinking on top of its answer, for a model
+/// whose thinking cannot be turned off (the gateway serves `none` at its lowest level).
+pub const THINKING_ROOM: i32 = 4_000;
+
+/// Sets a background request to think as little as its model allows: effort `none`,
+/// which the gateway turns into the model's own off switch or its lowest level, and
+/// `answer` tokens plus room for thinking the model does anyway. A model the gateway
+/// says takes no effort gets neither; one Chat knows nothing about gets both. Returns
+/// the `max_tokens` set, for the request's reservation.
+pub fn think_little(body: &mut Value, capabilities: Option<&ModelMetadata>, answer: i32) -> i32 {
+    let thinks = capabilities.is_none_or(|c| c.supports_reasoning != Some(false));
+    let most = if thinks {
+        answer + THINKING_ROOM
+    } else {
+        answer
+    };
+    body["max_tokens"] = json!(most);
+    if thinks {
+        body["reasoning_effort"] = json!("none");
+    }
+    most
+}
+
+/// Whether a completion was cut at its token limit before it wrote any answer: the
+/// model spent the allowance thinking.
+pub fn cut_while_thinking(response: &Value) -> bool {
+    let choice = &response["choices"][0];
+    let content = choice["message"]["content"].as_str().unwrap_or("");
+    choice["finish_reason"] == "length" && after_thinking(content).trim().is_empty()
 }
 
 /// A model's answer after its thinking, when it wrote that inline.

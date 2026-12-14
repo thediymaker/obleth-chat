@@ -94,6 +94,7 @@ actions! {
     OTHER_SESSIONS_REVOKED => "other_sessions_revoked", SignIn;
     USER_SESSIONS_REVOKED => "user_sessions_revoked", SignIn;
     SIGN_IN_ENDED => "sign_in_ended", SignIn;
+    SIGN_IN_REFUSED => "sign_in.refused", SignIn;
     API_TOKEN_CREATED => "api_token_created", SignIn;
     API_TOKEN_REVOKED => "api_token_revoked", SignIn;
     GROUP_CREATED => "group_created", Groups;
@@ -117,6 +118,8 @@ actions! {
     MEMORY_UPDATE => "memory.update", Settings;
     LOG_UPDATE => "log.update", Settings;
     NOTEBOOK_UPDATE => "notebook.update", Settings;
+    SOURCE_CHECK_UPDATE => "source_check.update", Settings;
+    ROUTINES_UPDATE => "routines.update", Settings;
     FEEDBACK_BUTTON => "feedback.button", Settings;
     WORKSPACES_STOP => "workspaces.stop", Settings;
     CONNECTION_CREATE => "connection.create", Connections;

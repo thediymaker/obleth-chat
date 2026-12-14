@@ -14,8 +14,9 @@ metadata:
     pod-security.kubernetes.io/warn: restricted
 ---
 # Chat's only cluster permissions: manage pods and volumes in this namespace, exec
-# into those pods and read their CPU and memory use. No Services, RBAC or other
-# namespaces, and this one holds no Secrets for a pod to mount.
+# into those pods, read their CPU and memory use, and read the quota below so a full
+# one is named before a volume is asked for. No Services, RBAC or other namespaces,
+# and this one holds no Secrets for a pod to mount.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -34,6 +35,9 @@ rules:
   - apiGroups: [metrics.k8s.io]
     resources: [pods]
     verbs: [get, list]
+  - apiGroups: [""]
+    resources: [resourcequotas]
+    verbs: [list]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -56,6 +60,12 @@ metadata:
   namespace: obleth-sandboxes
 spec:
   # Chat also stops at OBLETH_CHAT_SANDBOX_SLOTS (8) of its pods at once.
+  # Storage: each person who ever started a workspace keeps one volume of
+  # OBLETH_CHAT_SANDBOX_STORAGE (10Gi), and each who used the browser one profile of
+  # OBLETH_CHAT_BROWSER_STORAGE (1Gi), both counted here and kept until the account
+  # is deleted or a retention is set. 200Gi holds about 18 people who use both; size
+  # it for yours. Stopped pods free their slot, but not their volume: when storage
+  # is used up, new people cannot start a workspace or browser until it is raised.
   hard:
     pods: "8"
     requests.cpu: "4"

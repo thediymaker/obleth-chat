@@ -182,6 +182,9 @@ pub async fn run_once(pool: &PgPool) -> Result<Option<RunReport>, ApiError> {
     sqlx::query("DELETE FROM oidc_transactions WHERE expires_at <= NOW()")
         .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM globus_sign_ins WHERE expires_at <= NOW()")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM login_throttles WHERE window_start < FLOOR(EXTRACT(EPOCH FROM NOW()) / 60)::BIGINT - $1")
         .bind(crate::auth::FAILING_WINDOWS)
         .execute(&mut *tx)
@@ -222,18 +225,36 @@ pub async fn run_once(pool: &PgPool) -> Result<Option<RunReport>, ApiError> {
 /// Deletes temporary chats that were left or went quiet, every minute; see
 /// Store::sweep_temporary. Replicas may sweep at once: each deletion re-checks under
 /// the owner's lock.
-pub async fn temporary_worker(store: Store, shutdown: CancellationToken) {
+pub async fn temporary_worker(
+    store: Store,
+    sandboxes: Option<crate::sandbox::Sandboxes>,
+    shutdown: CancellationToken,
+) {
     let stop = shutdown.clone();
     worker::every(worker::TEMPORARY_CHATS, Start::Now, shutdown, || async {
         // Each chat goes in its own transaction, so a sweep can stop part way.
         tokio::select! {
             _ = stop.cancelled() => {}
-            result = store.sweep_temporary() => if result.is_err() {
-                tracing::warn!("Temporary chat cleanup failed; it will retry in a minute");
-            }
+            _ = sweep_temporary_once(&store, sandboxes.as_ref()) => {}
         }
     })
     .await
+}
+/// One run of the temporary-chat cleanup: the chats go, then what they ran in their
+/// owners' workspaces is stopped (`Sandboxes::chats_deleted`).
+pub async fn sweep_temporary_once(store: &Store, sandboxes: Option<&crate::sandbox::Sandboxes>) {
+    let Ok(owners) = store.sweep_temporary_owners().await else {
+        tracing::warn!("Temporary chat cleanup failed; it will retry in a minute");
+        return;
+    };
+    // What those chats ran in their owners' workspaces stops, as when a person deletes a chat.
+    let Some(sandboxes) = sandboxes else { return };
+    let owners: std::collections::BTreeSet<Uuid> = owners.into_iter().collect();
+    for owner in owners {
+        if let Err(error) = sandboxes.chats_deleted(owner).await {
+            tracing::warn!(%owner, "could not stop what deleted temporary chats ran: {error:#}");
+        }
+    }
 }
 pub async fn worker(pool: PgPool, shutdown: CancellationToken) {
     let stop = shutdown.clone();

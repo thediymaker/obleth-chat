@@ -20,7 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { DetailRow, FormActions, FormDialog, Pill } from "@/components/manage/kit";
 import { api } from "@/lib/api";
-import { chatToolsKey, chatToolsPath, setToolsDraft, subscribeToolsDraft, toolsDraft } from "@/lib/chat/tools-draft";
+import { chatToolsKey, chatToolsPath, dropHeldTool, heldTools, setToolsDraft, subscribeToolsDraft, toolsDraft, toolsHeldVersion } from "@/lib/chat/tools-draft";
 import { useCapabilities } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { KINDS, kindOf, type Connection } from "./connections";
@@ -37,6 +37,10 @@ export interface ChatTool {
 }
 
 const useDraft = () => useSyncExternalStore(subscribeToolsDraft, toolsDraft, toolsDraft);
+const useHeld = (chatId: string | null) => {
+  useSyncExternalStore(subscribeToolsDraft, toolsHeldVersion, toolsHeldVersion);
+  return heldTools(chatId);
+};
 
 /** The tools of one chat (or of the new chat, with no id), and whether Auto mode is on. */
 export function useChatTools(chatId: string | null) {
@@ -44,6 +48,8 @@ export function useChatTools(chatId: string | null) {
   const enabled = !!capabilities?.features?.connections;
   const autoAllowed = !!capabilities?.features?.autoMode;
   const d = useDraft();
+  // Choices the chat was created with that are not saved yet still count: they are saved first.
+  const held = useHeld(chatId);
   const query = useQuery({
     queryKey: chatToolsKey(chatId),
     enabled,
@@ -62,8 +68,8 @@ export function useChatTools(chatId: string | null) {
     },
   });
   const raw = query.data ?? { list: [], auto: false };
-  const list = chatId ? raw.list : raw.list.map((c) => ({ ...c, on: !d.off.has(c.id) }));
-  const auto = chatId ? raw.auto : d.auto;
+  const list = chatId ? raw.list.map((c) => (held?.off.has(c.id) ? { ...c, on: false } : c)) : raw.list.map((c) => ({ ...c, on: !d.off.has(c.id) }));
+  const auto = chatId ? raw.auto || !!held?.auto : d.auto;
   return { list, auto: auto && autoAllowed, autoAllowed, on: list.filter((c) => c.on).length, total: list.length };
 }
 
@@ -77,6 +83,7 @@ export async function setChatTool(chatId: string | null, connectionId: string, o
     return;
   }
   await api.request(chatToolsPath(chatId), { method: "PATCH", body: { connectionId, on } });
+  dropHeldTool(chatId, { connectionId });
   queries?.setQueryData<{ list: ChatTool[]; auto: boolean }>(chatToolsKey(chatId), (old) => (old ? { ...old, list: old.list.map((c) => (c.id === connectionId ? { ...c, on } : c)) } : old));
 }
 
@@ -101,6 +108,7 @@ export function ToolsChooser({ chatId, open, onOpenChange }: { chatId: string | 
     try {
       if (chatId) {
         await api.request(chatToolsPath(chatId), { method: "PATCH", body: { auto: next } });
+        dropHeldTool(chatId, "auto");
         patch((old) => ({ ...old, auto: next }));
       } else setToolsDraft({ auto: next });
     } catch (e) {
@@ -108,7 +116,7 @@ export function ToolsChooser({ chatId, open, onOpenChange }: { chatId: string | 
     }
   }
   return (
-    <FormDialog open={open} onOpenChange={onOpenChange} title="Tools in this chat" description="The model can use the clusters, devices and MCP servers that are on. Changes apply from the next message.">
+    <FormDialog open={open} onOpenChange={onOpenChange} title="Tools in this chat" description="The model can use the clusters, devices, Globus and MCP servers that are on. Changes apply from the next message.">
       {autoAllowed && (
         <div className="flex items-center gap-3 rounded-md border p-3">
           <Zap className="size-4 shrink-0 text-amber" />
@@ -148,7 +156,7 @@ export function ToolsChooser({ chatId, open, onOpenChange }: { chatId: string | 
           </Button>
         )}
         <Button variant="ghost" size="sm" asChild>
-          <Link href="/settings/mcp">MCP servers</Link>
+          <Link href="/settings/mcp">Connections</Link>
         </Button>
         <Button onClick={() => onOpenChange(false)}>Done</Button>
       </FormActions>

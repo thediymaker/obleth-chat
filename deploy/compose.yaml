@@ -31,7 +31,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.api
-    image: ghcr.io/thediymaker/obleth-chat/chat:v1.10.0
+    image: ghcr.io/thediymaker/obleth-chat/chat:v1.11.0
     depends_on:
       postgres:
         condition: service_healthy
@@ -67,6 +67,8 @@ services:
       OBLETH_CHAT_OIDC_PROVIDER_USERNAMES: ${OBLETH_CHAT_OIDC_PROVIDER_USERNAMES:-}
       OBLETH_CHAT_OIDC_GROUP_CLAIM: ${OBLETH_CHAT_OIDC_GROUP_CLAIM:-}
       OBLETH_CHAT_OIDC_GROUP_MAP: ${OBLETH_CHAT_OIDC_GROUP_MAP:-}
+      OBLETH_CHAT_OIDC_REQUIRED_GROUPS: ${OBLETH_CHAT_OIDC_REQUIRED_GROUPS:-}
+      OBLETH_CHAT_OIDC_REQUIRED_CLAIM: ${OBLETH_CHAT_OIDC_REQUIRED_CLAIM:-}
       OBLETH_CHAT_DEFAULT_GROUP_IDS: ${OBLETH_CHAT_DEFAULT_GROUP_IDS:-}
       OBLETH_CHAT_ADMIN_GATEWAY_URL: ${OBLETH_CHAT_ADMIN_GATEWAY_URL:-}
       OBLETH_CHAT_CONNECTIONS: ${OBLETH_CHAT_CONNECTIONS:-}
@@ -75,6 +77,7 @@ services:
       OBLETH_CHAT_MAX_FILE_MB: ${OBLETH_CHAT_MAX_FILE_MB:-}
       OBLETH_CHAT_FILE_QUOTA_MB: ${OBLETH_CHAT_FILE_QUOTA_MB:-}
       OBLETH_CHAT_MAX_FILES: ${OBLETH_CHAT_MAX_FILES:-}
+      OBLETH_CHAT_UPLOAD_MEMORY_MB: ${OBLETH_CHAT_UPLOAD_MEMORY_MB:-}
       OBLETH_CHAT_KNOWLEDGE_USER_MB: ${OBLETH_CHAT_KNOWLEDGE_USER_MB:-}
       OBLETH_CHAT_EMBEDDING_MODEL: ${OBLETH_CHAT_EMBEDDING_MODEL:-}
       OBLETH_CHAT_S3_ENDPOINT: ${OBLETH_CHAT_S3_ENDPOINT:-}
@@ -109,7 +112,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.ui
-    image: ghcr.io/thediymaker/obleth-chat/chat-ui:v1.10.0
+    image: ghcr.io/thediymaker/obleth-chat/chat-ui:v1.11.0
     environment:
       NODE_OPTIONS: --max-old-space-size=384
     networks:

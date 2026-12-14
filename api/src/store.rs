@@ -354,6 +354,31 @@ impl Store {
         Ok(())
     }
 
+    /// Deletes the chat of a quiet routine run that nobody took up: only while it is
+    /// still archived and holds nothing but the run's own message, rechecked under the
+    /// owner's lock. Returns whether it was deleted.
+    pub async fn delete_quiet_run_chat(&self, owner: Uuid, id: Uuid) -> Result<bool, ApiError> {
+        let mut tx = self.owner_transaction(owner).await?;
+        recover_expired_in(&mut tx, owner).await?;
+        let untouched: bool = sqlx::query_scalar(
+            "SELECT c.archived AND c.active_generation IS NULL
+                    AND (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.role = 'user') <= 1
+                    AND NOT EXISTS (SELECT 1 FROM routine_runs x WHERE x.conversation_id = c.id AND x.seen_at IS NOT NULL)
+             FROM conversations c WHERE c.id = $1 AND c.owner_id = $2 FOR UPDATE",
+        )
+        .bind(id)
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(false);
+        if !untouched {
+            return Ok(false);
+        }
+        delete_in(&mut tx, owner, id).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Its owner left a temporary chat: it is deleted as Delete does. While a reply
     /// still runs, the reply is stopped and the sweep deletes the chat once it ends.
     pub async fn leave_temporary(&self, owner: Uuid, id: Uuid) -> Result<(), ApiError> {
@@ -390,6 +415,12 @@ impl Store {
     /// for TEMPORARY_CHAT_HOURS, at most 100 a run. One whose reply still runs waits for
     /// it to end. Disabled owners' chats go too.
     pub async fn sweep_temporary(&self) -> Result<u64, ApiError> {
+        Ok(self.sweep_temporary_owners().await?.len() as u64)
+    }
+
+    /// `sweep_temporary`, returning the owner of each chat it deleted, so what those
+    /// chats ran can be stopped.
+    pub async fn sweep_temporary_owners(&self) -> Result<Vec<Uuid>, ApiError> {
         const DUE: &str = "temporary AND (left_at IS NOT NULL OR updated_at < NOW() - make_interval(hours => $1))";
         let due: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!(
             "SELECT owner_id, id FROM conversations WHERE {DUE}
@@ -398,7 +429,7 @@ impl Store {
         .bind(TEMPORARY_CHAT_HOURS)
         .fetch_all(&self.pool)
         .await?;
-        let mut deleted = 0;
+        let mut deleted = vec![];
         for (owner, id) in due {
             let mut tx = self.begin_owner(owner, Require::Any).await?;
             recover_expired_in(&mut tx, owner).await?;
@@ -413,7 +444,7 @@ impl Store {
             // A reply that started since is left to finish; the next run tries again.
             if still && delete_in(&mut tx, owner, id).await.is_ok() {
                 tx.commit().await?;
-                deleted += 1;
+                deleted.push(owner);
             }
         }
         Ok(deleted)
@@ -439,6 +470,17 @@ impl Store {
         id: Uuid,
     ) -> Result<Conversation, ApiError> {
         let mut tx = self.owner_transaction(viewer).await?;
+        // Asked again now: a fork can wait its turn, and the share may have ended since.
+        let still: Option<Uuid> = sqlx::query_scalar(&format!(
+            "SELECT c.id FROM conversations c WHERE c.id = $2 AND c.owner_id = $3 AND (c.owner_id = $1 OR {}) FOR SHARE OF c",
+            crate::shares::SEES
+        ))
+        .bind(viewer)
+        .bind(id)
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await?;
+        still.ok_or_else(ApiError::not_found)?;
         let original = read_conversation(&mut tx, owner, id).await?;
         require_conversation_capacity(&mut tx, viewer).await?;
         // A reply still being written is left out; the rest of the chat is copied.
@@ -881,12 +923,27 @@ impl Store {
         .bind(assistant_id)
         .execute(&mut *tx)
         .await?;
+        // A chat a routine's run left that gets a new message is the person's now.
+        sqlx::query("UPDATE routine_runs SET seen_at = NOW() WHERE conversation_id = $1 AND owner_id = $2 AND status <> 'running' AND seen_at IS NULL")
+            .bind(id)
+            .bind(owner)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         // The bytes come after the lock, so a slow bucket never holds the user
-        // row. The turn is already recorded, so a read that fails ends it as an
+        // row; the turn's lease is kept meanwhile, so a slow read does not let it run
+        // out. The turn is already recorded, so a read that fails ends it as an
         // error instead of leaving the response pending.
-        let (files, mut attached) = match attachments::read_turn(&self.files, files, attached).await
-        {
+        let reading = crate::lifecycle::keep_lease(
+            self.pool.clone(),
+            owner,
+            id,
+            generation_id,
+            crate::lifecycle::LEASE_RENEW_INTERVAL,
+        );
+        let read = attachments::read_turn(&self.files, files, attached).await;
+        drop(reading);
+        let (files, mut attached) = match read {
             Ok(read) => read,
             Err(error) => {
                 self.finish_turn_detailed(
@@ -1118,17 +1175,24 @@ async fn recover_expired_in(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
 ) -> Result<u64, ApiError> {
+    // A reply the person stopped is recorded as stopped, so Auto mode leaves it alone.
     let result = sqlx::query(
-        "WITH expired AS (
-           UPDATE conversations SET active_generation = NULL, generation_expires = NULL,generation_cancel_requested=FALSE,
-                  updated_at = clock_timestamp()
+        "WITH old AS (
+           SELECT id, generation_cancel_requested AS stopped FROM conversations
            WHERE owner_id = $1 AND active_generation IS NOT NULL AND generation_expires <= clock_timestamp()
-           RETURNING id
+           FOR UPDATE
+         ), expired AS (
+           UPDATE conversations c SET active_generation = NULL, generation_expires = NULL,generation_cancel_requested=FALSE,
+                  updated_at = clock_timestamp()
+           FROM old WHERE c.id = old.id
+           RETURNING c.id, old.stopped
          )
-         UPDATE messages SET status = 'interrupted', error_message = 'The response was interrupted when its generation lease expired. You can retry it.' FROM expired
+         UPDATE messages SET status = 'interrupted', error_message = CASE WHEN expired.stopped THEN $2
+             ELSE 'The response was interrupted when its generation lease expired. You can retry it.' END FROM expired
          WHERE messages.conversation_id = expired.id AND messages.status = 'pending'",
     )
     .bind(owner)
+    .bind(crate::lifecycle::TurnEnd::Stopped.message().as_ref())
     .execute(&mut **tx)
     .await?;
     crate::operations::recover_in(tx, owner).await?;
@@ -1158,6 +1222,20 @@ async fn delete_in(
         }
         Some(None) => {}
     }
+    // Text pasted into a temporary chat, and attached nowhere else, goes with it.
+    let pasted: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT a.id FROM attachments a
+           JOIN message_attachments ma ON ma.attachment_id = a.id
+           JOIN messages m ON m.id = ma.message_id
+           JOIN conversations c ON c.id = m.conversation_id
+         WHERE c.id = $1 AND c.owner_id = $2 AND c.temporary AND a.owner_id = $2 AND a.pasted
+           AND NOT EXISTS (SELECT 1 FROM message_attachments o JOIN messages om ON om.id = o.message_id
+                           WHERE o.attachment_id = a.id AND om.conversation_id <> $1)",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_all(&mut **tx)
+    .await?;
     let changed = sqlx::query("DELETE FROM conversations WHERE id = $1 AND owner_id = $2")
         .bind(id)
         .bind(owner)
@@ -1165,6 +1243,16 @@ async fn delete_in(
         .await?;
     if changed.rows_affected() == 0 {
         return Err(ApiError::not_found());
+    }
+    if !pasted.is_empty() {
+        sqlx::query(
+            "DELETE FROM attachments a WHERE a.id = ANY($1) AND a.owner_id = $2
+               AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id = a.id)",
+        )
+        .bind(&pasted)
+        .bind(owner)
+        .execute(&mut **tx)
+        .await?;
     }
     Ok(())
 }

@@ -6,7 +6,7 @@ knowledge, the browser, Kubernetes and Slurm connections, files on a Slurm clust
 several turns. Each case runs as a real chat through Chat's MCP endpoint, so a model
 sees the same prompts and tools people get. `cases.yaml` explains the checks.
 
-`cases-people.yaml` is a second set of 106, written the way people actually type:
+`cases-people.yaml` is a second set of 113, written the way people actually type:
 short, vague or missing context. It checks that a model picks the right thing from
 everyday wording, and holds back when no tool or offer fits. Run it with
 `--suite cases-people.yaml`.
@@ -15,7 +15,9 @@ everyday wording, and holds back when no tool or offer fits. Run it with
 
 1. An administrator account with workspaces and the browser allowed.
 2. A project named **Reef Lab** whose collection holds the files in
-   `fixtures/reef-lab/`.
+   `fixtures/reef-lab/`, and on its Paper tab a paper titled **Reef soundscapes**
+   started from the plain article. One case adds a short section to it on every
+   run; remove the paper and start it again when it has grown.
 3. Connections, named as in `config.yaml`:
    - a Kubernetes connection whose default namespace holds Deployment `reef-api`
      (2 replicas, healthy) and Deployment `reef-worker` (1 replica, crash-looping

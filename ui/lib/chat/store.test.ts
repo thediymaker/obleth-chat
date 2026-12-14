@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NOT_MODIFIED, type StreamEvent, type Validator } from "@/lib/api";
 import { ChatStore, routeOf } from "./store";
+import { withPicked } from "./build-view";
 import type { Conversation, Message } from "./types";
 
 type Call = { path: string; method: string; body?: any; validator?: Validator };
@@ -123,6 +124,47 @@ describe("when the session ends", () => {
 });
 
 describe("sending from the home screen", () => {
+  it("sends nothing when the connections switched off for the new chat cannot be saved, and saves them before the retry", async () => {
+    const { api: shared } = await import("@/lib/api");
+    const { clearHeldTools, setToolsDraft, toolsDraft } = await import("./tools-draft");
+    const patches: unknown[] = [];
+    let down = true;
+    const request = vi.spyOn(shared, "request").mockImplementation(async (_path: string, init: any = {}) => {
+      if (init.method === "PATCH") {
+        patches.push(init.body);
+        if (down && init.body.connectionId) throw new HttpError("Service Unavailable", 503);
+      }
+      return {} as never;
+    });
+    try {
+      const { store, calls, toast, stream } = setup({
+        "POST /api/conversations": () => ({ conversation: conversation() }),
+        "POST /api/conversations/c1/messages": () => ({ body: null }),
+        "GET /api/conversations/c1": () => ({ conversation: conversation() }),
+      });
+      setToolsDraft({ auto: true, off: new Set(["conn-1"]) });
+      store.draft = "Hello";
+      await store.send("Hello");
+      await until(() => store.draft === "Hello");
+      expect(calls.some((c) => c.path.endsWith("/messages"))).toBe(false);
+      expect(patches).toEqual([{ connectionId: "conn-1", on: false }]);
+      expect(store.error || toast.mock.calls.join(" ")).toMatch(/could not be saved, so nothing was sent/);
+      // A new draft starts clean; the choices stay with the chat they were made for.
+      expect(toolsDraft()).toEqual({ off: new Set(), auto: false });
+
+      down = false;
+      patches.length = 0;
+      const retry = store.send("Hello");
+      await until(() => calls.some((c) => c.path.endsWith("/messages")));
+      expect(patches).toEqual([{ connectionId: "conn-1", on: false }, { auto: true }]);
+      stream.send("done", { status: "completed" });
+      await retry;
+    } finally {
+      request.mockRestore();
+      clearHeldTools();
+    }
+  });
+
   it("creates the chat, streams the reply and settles on the saved one", async () => {
     const { store, calls, go, chats, stream } = setup({
       "POST /api/conversations": () => ({ conversation: conversation() }),
@@ -353,6 +395,25 @@ describe("an open chat", () => {
     expect(polls()).toBe(3);
   });
 
+  it("shows a changed owner name or audience of a shared chat, and refetches its Source Checks", async () => {
+    vi.useFakeTimers();
+    let owner = "Ana";
+    const t = setup({
+      "GET /api/conversations/s1": () => {
+        throw new HttpError("Not found", 404);
+      },
+      "GET /api/shared/s1": () => ({ conversation: conversation({ id: "s1", messages: done("Theirs") }), share: { scope: "link", ownerName: owner } }),
+    });
+    const invalidateQueries = vi.fn(async () => {});
+    (t.store as any).options.queries = { invalidateQueries };
+    t.store.setRoute(routeOf("/chat/s1"));
+    await vi.waitFor(() => expect(t.store.shared).toBeTruthy());
+    owner = "Ana Lee";
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(t.store.shared!.ownerName).toBe("Ana Lee");
+    expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ["checks", "s1"] });
+  });
+
   it("keeps someone else's shared chat read-only", async () => {
     const t = setup({
       "GET /api/conversations/s1": () => {
@@ -404,6 +465,26 @@ describe("temporary chats", () => {
   });
 });
 
+describe("pointing at the preview", () => {
+  it("sends the element's selector to the model, while the box and the transcript keep words", async () => {
+    const t = setup({
+      "POST /api/conversations": () => ({ conversation: conversation({ id: "p1" }) }),
+      "POST /api/conversations/p1/messages": () => ({ body: null }),
+      "GET /api/conversations/p1": () => ({ conversation: conversation({ id: "p1", messages: done("Ok") }) }),
+    });
+    const el = { tag: "button", selector: "#hero > button.cta", text: "Sign up", path: "/", width: 120, height: 40 };
+    t.store.draft = withPicked("make it bigger", el);
+    t.store.picked = [el];
+    const sending = t.store.send(t.store.draft);
+    await until(() => t.calls.some((c) => c.path.endsWith("/messages")));
+    const sent = t.calls.find((c) => c.path.endsWith("/messages"))!.body.content;
+    expect(sent).toBe("In the preview, the “Sign up” button: make it bigger\n\n[Pointed at in the preview: the “Sign up” button, `#hero > button.cta`]");
+    expect(t.store.picked).toEqual([]);
+    t.stream.send("done", { status: "completed" });
+    await sending;
+  });
+});
+
 describe("a new chat", () => {
   it("clears the draft and attachments, but opening / does not", async () => {
     const t = setup({});
@@ -438,4 +519,18 @@ it("a project notebook's chat is the chat on screen; the notebook without one is
   expect(routeOf("/projects/p1/notebook/c%201")).toEqual({ page: "chat", id: "c 1" });
   expect(routeOf("/projects/p1/notebook")).toEqual({ page: "projects", id: "p1" });
   expect(routeOf("/projects/p1/code/c1")).toEqual({ page: "projects", id: "p1" });
+});
+
+describe("answering a step that waits for approval", () => {
+  it("names the reply the card was shown for, and settles only that reply's step", async () => {
+    const { store, calls } = setup({ "POST /api/conversations/c1/approvals": () => ({}) });
+    store.route = { page: "chat", id: "c1" };
+    const old = { id: "call_1", generationId: "g1", status: "awaiting" };
+    const current = { id: "call_1", generationId: "g2", status: "awaiting" };
+    store.active = conversation({ messages: [{ id: "a1", role: "assistant", content: "", status: "completed", activity: [old] }, { id: "a2", role: "assistant", content: "", status: "streaming", activity: [current] }] });
+    await store.decide("call_1", "chat", "g2");
+    expect(calls.at(-1)).toMatchObject({ path: "/api/conversations/c1/approvals", body: { callId: "call_1", generationId: "g2", decision: "allow", remember: true } });
+    expect(current.status).toBe("running");
+    expect(old.status).toBe("awaiting");
+  });
 });

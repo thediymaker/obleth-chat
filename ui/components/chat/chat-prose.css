@@ -311,3 +311,24 @@
   gap: 1.25rem;
   padding-top: 1.5rem;
 }
+
+/* Words a source check is about (lib/chat/checks.ts): underlined in the colour of what
+   was found, dotted while it is checked. Green only for what code established. */
+.chat-prose mark[data-check] {
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  border-radius: 2px;
+  text-decoration-line: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 4px;
+  text-decoration-skip-ink: none;
+  text-decoration-color: var(--faint);
+  text-decoration-style: dashed;
+}
+.chat-prose mark[data-check]:hover,
+.chat-prose mark[data-check][data-open] { background: var(--accent); }
+.chat-prose mark[data-check]:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.chat-prose mark[data-check][data-tone="now"] { text-decoration-color: var(--signal); text-decoration-style: dotted; }
+.chat-prose mark[data-check][data-tone="verified"] { text-decoration-color: var(--success); text-decoration-style: solid; }
+.chat-prose mark[data-check][data-tone="reading"] { text-decoration-color: var(--amber); text-decoration-style: solid; }

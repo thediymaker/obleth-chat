@@ -187,18 +187,27 @@ const COMPARISONS: [&str; 18] = [
     "matched",
 ];
 
-/// A number as written: its value, the size of its last digit, and a trailing %.
+/// A number as written: its value, the size of its last digit, and a trailing % (or
+/// LaTeX's `\%`).
 #[derive(Clone, Debug, PartialEq)]
-struct Number {
-    value: f64,
-    unit: f64,
-    percent: bool,
-    written: String,
+pub struct Number {
+    pub value: f64,
+    pub unit: f64,
+    pub percent: bool,
+    pub written: String,
 }
 
 impl Number {
+    /// The number as written without its percent sign.
+    pub fn digits(&self) -> &str {
+        self.written
+            .strip_suffix("\\%")
+            .or_else(|| self.written.strip_suffix('%'))
+            .unwrap_or(&self.written)
+    }
+
     /// Whether `actual` rounds to this number at the digits written.
-    fn matches(&self, actual: f64) -> bool {
+    pub fn matches(&self, actual: f64) -> bool {
         let close = |written: f64, actual: f64| {
             (written - actual).abs() <= self.unit / 2.0 + 1e-9 * actual.abs().max(1.0)
         };
@@ -238,10 +247,53 @@ pub struct Facts {
     pub parent: Option<String>,
     pub status: String,
     pub values: BTreeMap<String, f64>,
+    /// The experiment (node of the tree) the run ran.
+    pub experiment: Option<uuid::Uuid>,
 }
 
-/// Reads a number starting at `i`: digits with optional thousands commas, a decimal part,
-/// an exponent and a %. None when `i` starts no number or is inside a word ("fp8", "v2").
+/// Units that may follow a number without a space ("12ms", "1.5x"), read as the
+/// number with its unit after it rather than as a word.
+const GLUED_UNITS: [&str; 22] = [
+    "ms", "s", "us", "µs", "ns", "min", "h", "x", "kb", "mb", "gb", "tb", "kib", "mib", "gib",
+    "tib", "gbps", "mbps", "tok/s", "tokens/s", "it/s", "w",
+];
+
+/// A thousands separator at `j` followed by a group of three digits: a comma, or
+/// LaTeX's `{,}` or thin space `\,`. Returns its length.
+fn separator_at(chars: &[char], j: usize) -> Option<usize> {
+    let len = match chars.get(j..j + 3) {
+        Some(['{', ',', '}']) => 3,
+        _ => match chars.get(j..j + 2) {
+            Some(['\\', ',']) => 2,
+            _ if chars.get(j) == Some(&',') => 1,
+            _ => return None,
+        },
+    };
+    let group = chars.get(j + len..j + len + 3)?;
+    (group.iter().all(char::is_ascii_digit)
+        && !chars.get(j + len + 3).is_some_and(char::is_ascii_digit))
+    .then_some(len)
+}
+
+/// The length of a unit from GLUED_UNITS starting at `j` and ending the word.
+fn glued_unit(chars: &[char], j: usize) -> Option<usize> {
+    let mut k = j;
+    while chars.get(k).is_some_and(|c| c.is_alphabetic() || *c == '/') {
+        k += 1;
+    }
+    if chars
+        .get(k)
+        .is_some_and(|c| c.is_alphanumeric() || *c == '_')
+    {
+        return None;
+    }
+    let word: String = chars[j..k].iter().collect::<String>().to_lowercase();
+    GLUED_UNITS.contains(&word.as_str()).then_some(k - j)
+}
+
+/// Reads a number starting at `i`: digits with optional thousands separators, a decimal
+/// part, an exponent, a % and a unit right after it ("12ms"). None when `i` starts no
+/// number or is inside a word ("fp8", "v2").
 fn number_at(chars: &[char], i: usize) -> Option<(Number, usize)> {
     let before = i.checked_sub(1).map(|j| chars[j]);
     if before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.') {
@@ -260,14 +312,8 @@ fn number_at(chars: &[char], i: usize) -> Option<(Number, usize)> {
         if c.is_ascii_digit() {
             digits.push(*c);
             j += 1;
-        } else if *c == ','
-            && j > start
-            && chars
-                .get(j + 1..j + 4)
-                .is_some_and(|d| d.iter().all(char::is_ascii_digit))
-            && !chars.get(j + 4).is_some_and(char::is_ascii_digit)
-        {
-            j += 1;
+        } else if let Some(len) = separator_at(chars, j).filter(|_| j > start) {
+            j += len;
         } else {
             break;
         }
@@ -313,13 +359,20 @@ fn number_at(chars: &[char], i: usize) -> Option<(Number, usize)> {
             j = k;
         }
     }
-    if chars.get(j).is_some_and(|c| c.is_alphabetic() || *c == '_') {
+    if chars.get(j).is_some_and(|c| c.is_alphabetic() || *c == '_')
+        && glued_unit(chars, j).is_none()
+    {
         return None;
     }
-    let percent = chars.get(j) == Some(&'%');
-    if percent {
+    let percent = if chars.get(j) == Some(&'%') {
         j += 1;
-    }
+        true
+    } else if chars.get(j..j + 2) == Some(&['\\', '%']) {
+        j += 2;
+        true
+    } else {
+        false
+    };
     let mut value = digits.parse::<f64>().ok()? * 10f64.powi(exponent);
     if negative {
         value = -value;
@@ -336,14 +389,15 @@ fn number_at(chars: &[char], i: usize) -> Option<(Number, usize)> {
     ))
 }
 
-fn tokens(text: &str) -> Vec<Token> {
+/// The tokens of a text, each with where it starts and ends, counted in characters.
+fn scan(text: &str) -> Vec<(Token, usize, usize)> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = vec![];
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         if let Some((number, end)) = number_at(&chars, i) {
-            out.push(Token::Num(number));
+            out.push((Token::Num(number), i, end));
             i = end;
         } else if c.is_alphabetic() || c == '_' {
             let start = i;
@@ -354,15 +408,58 @@ fn tokens(text: &str) -> Vec<Token> {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
-            out.push(Token::Word(
-                word.trim_end_matches(['.', '/']).to_lowercase(),
+            out.push((
+                Token::Word(word.trim_end_matches(['.', '/']).to_lowercase()),
+                start,
+                i,
             ));
         } else {
             if !c.is_whitespace() {
-                out.push(Token::Mark(c));
+                out.push((Token::Mark(c), i, i + 1));
             }
             i += 1;
         }
+    }
+    out
+}
+
+fn tokens(text: &str) -> Vec<Token> {
+    scan(text).into_iter().map(|(t, _, _)| t).collect()
+}
+
+/// A number in a text, read as a statement's numbers are, with where its digits start
+/// and end in characters (a percent sign after them is not included).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub number: Number,
+    pub start: usize,
+    pub end: usize,
+    /// The word before it, in lower case ("run" in "run 3").
+    pub word_before: Option<String>,
+}
+
+/// Every number in `text`, in order. A number inside a word ("fp8") is not one.
+pub fn numbers(text: &str) -> Vec<Found> {
+    let scanned = scan(text);
+    let mut out = vec![];
+    for (k, (token, start, _)) in scanned.iter().enumerate() {
+        let Token::Num(number) = token else { continue };
+        let before = k
+            .checked_sub(1)
+            .and_then(|b| match &scanned[b].0 {
+                Token::Mark('#') => b.checked_sub(1).map(|b| &scanned[b].0),
+                t => Some(t),
+            })
+            .and_then(|t| match t {
+                Token::Word(w) => Some(w.clone()),
+                _ => None,
+            });
+        out.push(Found {
+            start: *start,
+            end: start + number.digits().chars().count(),
+            number: number.clone(),
+            word_before: before,
+        });
     }
     out
 }
@@ -508,7 +605,7 @@ fn read(text: &str, keys: &[String]) -> Option<Claim> {
     })
 }
 
-fn shorten(text: &str) -> String {
+pub(crate) fn shorten(text: &str) -> String {
     let text = text.trim().trim_start_matches(['-', '*', '•', ' ']).trim();
     if text.chars().count() <= MAX_TEXT {
         return text.to_owned();
@@ -518,7 +615,7 @@ fn shorten(text: &str) -> String {
 }
 
 /// Splits a line into sentences at ., ! or ? followed by a capital letter.
-fn sentences(line: &str) -> Vec<&str> {
+pub(crate) fn sentences(line: &str) -> Vec<&str> {
     let mut out = vec![];
     let mut start = 0;
     let bytes: Vec<(usize, char)> = line.char_indices().collect();
@@ -641,7 +738,8 @@ pub fn claims(reply: &str, keys: &[String]) -> Vec<Claim> {
     out
 }
 
-fn shown(v: f64) -> String {
+/// A printed value as it is shown: up to six decimals, without trailing zeros.
+pub fn shown(v: f64) -> String {
     let s = format!("{v:.6}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s.is_empty() || s == "-" {
@@ -649,6 +747,100 @@ fn shown(v: f64) -> String {
     } else {
         s.into()
     }
+}
+
+/// One value a statement gives a run, compared with what the run printed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Compared {
+    /// The name the value is printed under.
+    pub name: String,
+    /// The number as the statement wrote it.
+    pub written: String,
+    /// What each run the value may belong to printed under that name.
+    pub printed: Vec<(i32, f64)>,
+    /// Whether the written number rounds to what one of them printed.
+    pub matches: bool,
+    /// What is wrong, when something is.
+    pub problem: Option<String>,
+}
+
+/// How one value of a statement compares with the runs: None when it isn't checked (a
+/// plan or guess, or only runs still running).
+fn compare_value(
+    claim: &Claim,
+    value: &Value_,
+    runs: &BTreeMap<i32, Facts>,
+    metric: &str,
+) -> Option<Compared> {
+    let key = value.name.as_deref().unwrap_or(metric);
+    let candidates: Vec<i32> = match value.run {
+        Some(r) => vec![r],
+        None => claim.runs.clone(),
+    };
+    // A running run's values change as it goes, so they aren't checked.
+    let known: Vec<i32> = candidates
+        .into_iter()
+        .filter(|r| runs.get(r).is_some_and(|f| f.status != "running"))
+        .collect();
+    if known.is_empty() {
+        return None;
+    }
+    let printed: Vec<(i32, f64)> = known
+        .iter()
+        .filter_map(|r| Some((*r, *runs[r].values.get(key)?)))
+        .collect();
+    let mut compared = Compared {
+        name: key.to_owned(),
+        written: value.number.written.clone(),
+        printed: printed.clone(),
+        matches: false,
+        problem: None,
+    };
+    if printed.is_empty() {
+        compared.problem = Some(match known.as_slice() {
+            [r] => match runs[r].status.as_str() {
+                "failed" => format!("Run {r} printed no {key}: it failed."),
+                "cancelled" | "lost" => {
+                    format!("Run {r} printed no {key}: it was {}.", runs[r].status)
+                }
+                _ => format!("Run {r} printed no {key}."),
+            },
+            more => format!(
+                "None of runs {} printed {key}.",
+                more.iter()
+                    .map(|r| r.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        });
+        return Some(compared);
+    }
+    compared.matches = printed.iter().any(|(_, a)| value.number.matches(*a));
+    // With several runs in the statement, a value one of them didn't print may be its.
+    if compared.matches || printed.len() < known.len() {
+        return Some(compared);
+    }
+    let mut what = printed
+        .iter()
+        .map(|(r, a)| format!("run {r} printed {key}={}", shown(*a)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    what[..1].make_ascii_uppercase();
+    compared.problem = Some(format!("{what}, not {}.", value.number.written));
+    Some(compared)
+}
+
+/// The values a statement gives its runs, each compared with what the runs printed.
+/// A plan, a target or a guess isn't a result, so its numbers aren't compared.
+pub fn compare(claim: &Claim, runs: &BTreeMap<i32, Facts>, metric: &str) -> Vec<Compared> {
+    if claim.words.iter().any(|w| HEDGES.contains(&w.as_str())) {
+        return vec![];
+    }
+    claim
+        .values
+        .iter()
+        .filter_map(|value| compare_value(claim, value, runs, metric))
+        .collect()
 }
 
 /// What code can say about a statement: its problems, and whether a value of it was checked.
@@ -659,82 +851,21 @@ pub fn verify(claim: &Claim, runs: &BTreeMap<i32, Facts>, metric: &str) -> (Vec<
             problems.push(format!("There is no run {r}."));
         }
     }
-    // A plan, a target or a guess isn't a result, so its numbers aren't checked.
-    let hedged = claim.words.iter().any(|w| HEDGES.contains(&w.as_str()));
     let mut checked = false;
-    for value in claim.values.iter().filter(|_| !hedged) {
-        let key = value.name.as_deref().unwrap_or(metric);
-        let candidates: Vec<i32> = match value.run {
-            Some(r) => vec![r],
-            None => claim.runs.clone(),
-        };
-        // A running run's values change as it goes, so they aren't checked.
-        let known: Vec<i32> = candidates
-            .into_iter()
-            .filter(|r| runs.get(r).is_some_and(|f| f.status != "running"))
-            .collect();
-        if known.is_empty() {
-            continue;
-        }
-        let printed: Vec<(i32, f64)> = known
-            .iter()
-            .filter_map(|r| Some((*r, *runs[r].values.get(key)?)))
-            .collect();
-        if printed.is_empty() {
-            problems.push(match known.as_slice() {
-                [r] => match runs[r].status.as_str() {
-                    "failed" => format!("Run {r} printed no {key}: it failed."),
-                    "cancelled" | "lost" => {
-                        format!("Run {r} printed no {key}: it was {}.", runs[r].status)
-                    }
-                    _ => format!("Run {r} printed no {key}."),
-                },
-                more => format!(
-                    "None of runs {} printed {key}.",
-                    more.iter()
-                        .map(|r| r.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            });
-            continue;
-        }
-        checked = true;
-        // With several runs in the statement, a value one of them didn't print may be its.
-        if printed.iter().any(|(_, a)| value.number.matches(*a)) || printed.len() < known.len() {
-            continue;
-        }
-        let mut what = printed
-            .iter()
-            .map(|(r, a)| format!("run {r} printed {key}={}", shown(*a)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        what[..1].make_ascii_uppercase();
-        problems.push(format!("{what}, not {}.", value.number.written));
+    for compared in compare(claim, runs, metric) {
+        checked |= !compared.printed.is_empty();
+        problems.extend(compared.problem);
     }
     (problems, checked)
 }
 
-/// Whether a statement makes a comparison or gives a cause only a decision can check.
-fn judgment(claim: &Claim, checked: bool) -> bool {
-    let has = |list: &[&str]| claim.words.iter().any(|w| list.contains(&w.as_str()));
-    has(&CAUSES) || (!checked && has(&COMPARISONS))
-}
-
-/// Checks a research reply when it cites runs. Records the problems for the next turn and
-/// returns the step to show under the reply; None when the reply cites no run.
-pub async fn check(
+/// What a research's runs printed, by run number, with the research metric's name in
+/// lower case and every value name the runs printed. None when they can't be read.
+pub async fn facts(
     pool: &PgPool,
-    ask: Option<Asker<'_>>,
     research: &Research,
-    reply: &str,
-) -> Option<Value> {
-    if !reply.to_lowercase().contains("run") {
-        save(pool, research, None).await;
-        return None;
-    }
-    let (began, started) = (std::time::Instant::now(), chrono::Utc::now());
-    let rows = sqlx::query("SELECT r.number, r.status, r.metric, r.metrics, e.title, p.title AS parent FROM research_runs r JOIN experiments e ON e.id=r.experiment_id LEFT JOIN experiments p ON p.id=e.parent_id WHERE r.research_id=$1 ORDER BY r.number")
+) -> Option<(BTreeMap<i32, Facts>, String, Vec<String>)> {
+    let rows = sqlx::query("SELECT r.number, r.status, r.metric, r.metrics, r.experiment_id, e.title, p.title AS parent FROM research_runs r JOIN experiments e ON e.id=r.experiment_id LEFT JOIN experiments p ON p.id=e.parent_id WHERE r.research_id=$1 ORDER BY r.number")
         .bind(research.id)
         .fetch_all(pool)
         .await
@@ -759,6 +890,7 @@ pub async fn check(
                 parent: r.get("parent"),
                 status: r.get("status"),
                 values,
+                experiment: r.get("experiment_id"),
             },
         );
     }
@@ -769,6 +901,29 @@ pub async fn check(
         .collect();
     keys.sort();
     keys.dedup();
+    Some((runs, metric, keys))
+}
+
+/// Whether a statement makes a comparison or gives a cause only a decision can check.
+fn judgment(claim: &Claim, checked: bool) -> bool {
+    let has = |list: &[&str]| claim.words.iter().any(|w| list.contains(&w.as_str()));
+    has(&CAUSES) || (!checked && has(&COMPARISONS))
+}
+
+/// Checks a research reply when it cites runs. Records the problems for the next turn and
+/// returns the step to show under the reply; None when the reply cites no run.
+pub async fn check(
+    pool: &PgPool,
+    ask: Option<Asker<'_>>,
+    research: &Research,
+    reply: &str,
+) -> Option<Value> {
+    if !reply.to_lowercase().contains("run") {
+        save(pool, research, None).await;
+        return None;
+    }
+    let (began, started) = (std::time::Instant::now(), chrono::Utc::now());
+    let (runs, metric, keys) = facts(pool, research).await?;
     let claims = claims(reply, &keys);
     if claims.is_empty() {
         save(pool, research, None).await;
@@ -934,6 +1089,7 @@ mod tests {
             parent: None,
             status: status.into(),
             values: values.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            experiment: None,
         }
     }
 

@@ -1,17 +1,17 @@
 "use client";
 
-// Connections the model can use in chats: MCP servers (Settings › MCP servers) and
-// Slurm or Kubernetes clusters (the Clusters page). Both pages share these types,
-// the list query, and the request bodies their dialogs send.
+// Connections the model can use in chats: MCP servers and Globus (Settings ›
+// Connections) and Slurm or Kubernetes clusters (the Clusters page). The pages share
+// these types, the list query, and the request bodies their dialogs send.
 
 import { useQuery } from "@tanstack/react-query";
-import { Box, Cpu, Link2, Server } from "lucide-react";
+import { ArrowLeftRight, Box, Cpu, Link2, Server } from "lucide-react";
 import { api } from "@/lib/api";
 import { useCapabilities } from "@/lib/queries";
 import { useSession } from "@/lib/session";
 import { count } from "@/lib/format";
 
-export type ConnectionKind = "mcp" | "slurm" | "kubernetes" | "device";
+export type ConnectionKind = "mcp" | "slurm" | "kubernetes" | "device" | "globus";
 export interface ConnectionTool {
   name: string;
   title?: string;
@@ -79,12 +79,20 @@ export const KINDS: Record<ConnectionKind, { label: string; icon: typeof Link2; 
     urlHelp: "",
     about: "A board or instrument plugged into your computer, reached through this browser: serial monitor, commands, identify and flash.",
   },
+  globus: {
+    label: "Globus",
+    icon: ArrowLeftRight,
+    url: "",
+    urlHelp: "",
+    about: "Find collections, look in folders, and start and follow transfers between them as your Globus account.",
+  },
 };
 export const kindOf = (c: { kind?: string } | null | undefined): ConnectionKind => (c?.kind && c.kind in KINDS ? (c.kind as ConnectionKind) : "mcp");
 export const native = (c: { kind?: string } | null | undefined) => kindOf(c) === "slurm" || kindOf(c) === "kubernetes";
 export const isDevice = (c: { kind?: string } | null | undefined) => kindOf(c) === "device";
 export const TOKEN_HELP: Record<ConnectionKind, string> = {
   device: "",
+  globus: "",
   slurm: "On a login node run scontrol token lifespan=2592000 and paste the part after SLURM_JWT=. It acts as the Slurm user named above.",
   kubernetes: "For a service account run kubectl create token NAME -n NAMESPACE --duration=720h, or use the token from your kubeconfig.",
   mcp: "Your personal token or API key for this server. It is sent as a Bearer token.",

@@ -10,6 +10,7 @@ vi.mock("@/lib/api", () => ({ api: { request: (...args: unknown[]) => request(..
 vi.mock("@/lib/session", () => ({ useSession: () => ({ phase: "ready" }), useSignedIn: () => true }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn(), replace: vi.fn() }), usePathname: () => "/batches", useSearchParams: () => new URLSearchParams() }));
 
+import { BATCHES_KEY } from "./api";
 import { BatchesPage } from "./batches-page";
 
 polyfillLayout();
@@ -43,4 +44,20 @@ test("while a batch runs, its progress alone is polled", async () => {
   expect(await screen.findByText("Batch b1")).toBeInTheDocument();
   await waitFor(() => expect(request.mock.calls.some(([path]) => path === "/api/batches?status=active")).toBe(true));
   await waitFor(() => expect(screen.getAllByText(/\b7\b/).length).toBeGreaterThan(0));
+});
+
+test("a batch the list shows as ended is not shown in progress from an older poll", async () => {
+  let ended = false;
+  request.mockImplementation(async (path: string) => {
+    if (path === "/api/models") return { models: [{ id: "m1", name: "Model One" }] };
+    if (path === "/api/batches") return { available: true, batches: [ended ? batch("b1") : { ...batch("b1", "in_progress"), completed: 2 }], more: false, nextAfter: null };
+    if (path === "/api/batches?status=active") return { available: true, batches: [{ ...batch("b1", "in_progress"), completed: 7 }], more: false };
+    return {};
+  });
+  const { client } = renderWithQueries(<BatchesPage />);
+  await waitFor(() => expect(request.mock.calls.some(([path]) => path === "/api/batches?status=active")).toBe(true));
+  await waitFor(() => expect(screen.getByRole("button", { name: /Cancel/ })).toBeInTheDocument());
+  ended = true;
+  await client.invalidateQueries({ queryKey: BATCHES_KEY });
+  await waitFor(() => expect(screen.queryByRole("button", { name: /Cancel/ })).not.toBeInTheDocument());
 });

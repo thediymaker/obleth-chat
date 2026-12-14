@@ -10,7 +10,7 @@ import type { ActivityEntry, Message } from "@/lib/chat/types";
 import { NamedIcon } from "@/components/chat/icon";
 
 const HIDDEN_KINDS = new Set(["sources", "thought", "saved", "recalled", "learned", "question", "workspace", "research", "project", "browser-request", "browser-handoff", "device-request"]);
-const TOOL_ICONS: Record<string, string> = { sync_code: "branch", write_file: "edit", edit_file: "edit", read_file: "file", list_files: "grid", run_command: "terminal", start_server: "play", server_logs: "file", pause_work: "pause" };
+const TOOL_ICONS: Record<string, string> = { sync_code: "branch", write_file: "edit", edit_file: "edit", read_file: "file", list_files: "grid", run_command: "terminal", start_server: "play", server_logs: "file", pause_work: "pause", paper_read: "file", paper_edit: "edit", paper_write: "edit" };
 const STEP_STATE: Record<string, string> = { running: "Running…", awaiting: "Needs your answer", error: "Failed", declined: "Declined" };
 
 export const activitySteps = (m: Message) =>
@@ -29,7 +29,7 @@ function Step({ s }: { s: ActivityEntry }) {
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-sm">
             <span className="flex-1">{s.question || `Allow ${s.connection || "this tool"} to run this?`}</span>
             {(["allow", "chat", "deny"] as const).map((d) => (
-              <button key={d} type="button" className="rounded-md border px-2 py-0.5" title={d === "chat" ? `Run ${s.summary} without asking for the rest of this chat` : undefined} onClick={() => store.decide(s.id!, d)}>
+              <button key={d} type="button" className="rounded-md border px-2 py-0.5" title={d === "chat" ? `Run ${s.summary} without asking for the rest of this chat` : undefined} onClick={() => store.decide(s.id!, d, s.generationId)}>
                 {d === "allow" ? (s.question ? "Allow once" : "Allow") : d === "chat" ? s.remember || "Allow for this chat" : "Deny"}
               </button>
             ))}

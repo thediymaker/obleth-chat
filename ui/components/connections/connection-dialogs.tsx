@@ -274,7 +274,7 @@ function ConnectionDialog({ connection: c, kind, onClose, onSaved }: { connectio
               placeholder={c?.hasToken ? "Saved. Leave empty to keep it" : cluster ? "" : "Optional"}
               help={
                 c?.hasToken
-                  ? "Enter a new token to replace the saved one."
+                  ? "Enter a new token to replace the saved one. A new address needs it entered again."
                   : cluster
                     ? `${TOKEN_HELP[kind]} Stored encrypted and never shown again.`
                     : "Sent as a Bearer token. Stored encrypted and never shown again."

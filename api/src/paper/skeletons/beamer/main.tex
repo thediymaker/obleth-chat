@@ -1,0 +1,42 @@
+\documentclass[aspectratio=169]{beamer}
+\usepackage{booktabs}
+\setbeamertemplate{navigation symbols}{}
+
+\title{Title of the talk}
+\author{First Speaker \and Second Speaker}
+\institute{Where the work was done}
+\date{\today}
+
+\begin{document}
+
+\begin{frame}
+  \titlepage
+\end{frame}
+
+\begin{frame}{What was measured}
+  \begin{itemize}
+    \item Say what the question is and why it matters.
+    \item Show the main result as a figure.
+  \end{itemize}
+  \begin{center}
+    % \includegraphics[width=0.6\linewidth]{figures/plot.png}
+    \fbox{\parbox[c][0.4\textheight][c]{0.6\linewidth}{\centering A figure goes here}}
+  \end{center}
+\end{frame}
+
+\begin{frame}{Results}
+  \begin{center}
+    \begin{tabular}{lrr}
+      \toprule
+      Setting & Throughput (tokens/s) & Latency (ms) \\
+      \midrule
+      Baseline & -- & -- \\
+      Change & -- & -- \\
+      \bottomrule
+    \end{tabular}
+  \end{center}
+  \medskip
+  Say what the table shows.
+\end{frame}
+
+\end{document}

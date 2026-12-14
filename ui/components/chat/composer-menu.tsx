@@ -14,7 +14,7 @@ import { setChatTool, useChatTools } from "@/components/connections/chat-tools";
 import { KINDS } from "@/components/connections/connections";
 import { useChatKnowledge } from "@/components/knowledge/chat-knowledge";
 import { useChatDraft } from "@/lib/chat/chat-draft";
-import { EFFORTS, effortLabel } from "@/lib/chat/composer";
+import { cannotThink, EFFORTS, effortLabel } from "@/lib/chat/composer";
 import { fileMention, marked, type MenuItem } from "@/lib/chat/composer-menu";
 import { exportChats } from "@/lib/chat/history";
 import { chatMenuItems, type ChatMenuAction } from "@/lib/chat/temporary";
@@ -106,7 +106,7 @@ export function useCommands({ home, attach, knowledge }: { home: boolean; attach
     },
     { id: "search", group: "Go", slash: "search", label: "Search chats", keywords: "find history", run: () => void window.dispatchEvent(new Event(OPEN_SEARCH_EVENT)) },
     { id: "shortcuts", group: "Go", slash: "shortcuts", label: "Keyboard shortcuts", keywords: "keys help", run: () => store.openDialog({ kind: "shortcuts" }) },
-    ...(store.streaming || store.shared
+    ...(store.streaming || store.shared || cannotThink(store.policyModel())
       ? []
       : EFFORTS.filter((e) => e !== store.reasoningEffort).map(
           (effort): MenuEntry => ({

@@ -13,10 +13,11 @@ export const TOOL_ICONS: Record<string, string> = {
   read_paper: "book", report_check: "shield", delegate: "users", output_limit: "info", connection: "info", thinking_limit: "info",
   check: "check", browser_search: "search", browser_open: "globe", browser_click: "cursor", browser_type: "edit", browser_read: "file",
   browser_scroll: "down", browser_back: "globe", pause_work: "pause", board_list: "grid", board_add: "plus", board_update: "check", project_log: "book",
-  notebook_add_page: "book",
+  notebook_add_page: "book", paper_read: "file", paper_edit: "edit", paper_write: "edit",
 };
 const RESEARCH = new Set(["research_setup", "research_status", "experiment_create", "experiment_checkout", "experiment_run", "experiment_wait", "run_log", "read_paper", "report_check"]);
 const BOARD = new Set(["board_list", "board_add", "board_update"]);
+const PAPER = new Set(["paper_read", "paper_edit", "paper_write"]);
 export const kindOf = (e: ActivityEntry) => e.kind || "tool";
 // Work on a cluster or other service goes through its own stages: look, ask, act,
 // then check what the change did.
@@ -33,6 +34,7 @@ const STAGES: Record<string, Stages> = {
   kubernetes: { name: "Kubernetes", icon: "cube", look: "Inspect", ask: "Approve", act: "Apply", check: "Verify", rail: ["Inspect", "Approve", "Apply", "Verify"] },
   slurm: { name: "Slurm", icon: "server", look: "Inspect", ask: "Submit", act: "Submit", check: "Watch", rail: ["Inspect", "Submit", "Watch", "Results"] },
   mcp: { name: "", icon: "link", look: "Inspect", ask: "Approve", act: "Act", check: "Check", rail: ["Inspect", "Approve", "Act", "Check"] },
+  globus: { name: "Globus", icon: "globe", look: "Look", ask: "Approve", act: "Transfer", check: "Watch", rail: ["Look", "Approve", "Transfer", "Watch"] },
 };
 export const stagesOf = (e: ActivityEntry) => STAGES[e.service as string] || STAGES.mcp!;
 export const browsing = (e: ActivityEntry) => String(e.tool || "").startsWith("browser_");
@@ -49,6 +51,38 @@ export function gist(text: string | undefined, max = 160): string {
   const sentence = plain.match(/^(.{12,}?[.!?])(?=\s|$)/)?.[1] || plain;
   return sentence.length > max ? `${sentence.slice(0, max - 1).trimEnd()}…` : sentence;
 }
+/** Words for a tool the gateway ran by its name, such as `generate_image`. */
+function toolWords(name: string, query: string): string {
+  const n = name.toLowerCase();
+  if (/image|picture|draw/.test(n)) return "Making an image";
+  if (/search/.test(n)) return query ? `Searching the web: ${query}` : "Searching the web";
+  if (/fetch|url|page|browse|open|read/.test(n)) return "Reading a page";
+  return `Using ${name.replace(/[_-]+/g, " ").trim()}`;
+}
+
+/**
+ * A gateway's note that it ran a tool for the model, such as "🔎 Searching
+ * `generate_image`: {…}", in words: what the tool does, with a search's words but never
+ * a tool's raw arguments. Older gateways write the tool's name and its arguments; a
+ * label the gateway words itself is kept. Null for any other paragraph.
+ */
+export function gatewayStep(paragraph: string | undefined): string | null {
+  const text = String(paragraph || "").trim();
+  if (!text.startsWith("\u{1f50e}")) return null;
+  const named = /^\u{1f50e}\s*(?:Searching|Running)\s+`([^`\n]{1,80})`(?::\s*([\s\S]*?))?\s*…?$/u.exec(text);
+  if (named) {
+    const query = (named[2] || "").trim();
+    return `\u{1f50e} ${toolWords(named[1]!, /^[[{]/.test(query) ? "" : query)}`;
+  }
+  const label = text.replace(/\s*[[{][\s\S]*$/, "").trim();
+  return label.length > 2 ? label : "\u{1f50e} Using a tool";
+}
+
+/** Reasoning with each gateway tool note put into words (`gatewayStep`). */
+export function readableReasoning(text: string): string {
+  return text.replace(/(^|\n\n)(\u{1f50e}[^\n]*)(?=\n\n|$)/gu, (_, before: string, note: string) => before + (gatewayStep(note) ?? note));
+}
+
 /** The last sentences of a thought still being written. */
 export function latest(text: string | undefined, max = 260): string {
   const plain = String(text || "").replace(/```[\s\S]*?```/g, " ").replace(/[#*_`>]+/g, "").replace(/\s+/g, " ").trim();
@@ -96,6 +130,7 @@ export function workOf(m: Message): Work {
     if (e.tool === "plan") return "Plan";
     if (RESEARCH.has(e.tool || "")) return "Research";
     if (BOARD.has(e.tool || "")) return "Board";
+    if (PAPER.has(e.tool || "")) return "Paper";
     if (browsing(e)) return "Browse";
     if (FILE_TOOLS.has(e.tool || "")) return "Build";
     if (e.tool === "start_server" || e.tool === "server_logs" || e.tool === "run_in_terminal") return "Run";
@@ -133,6 +168,14 @@ export interface ChangeItem {
   what: string;
   where?: string;
   facts: [string, string][];
+  /** A Globus transfer: from where to where, each item, and its options in words. */
+  transfer?: TransferChange;
+}
+export interface TransferChange {
+  from: { id: string; name: string };
+  to: { id: string; name: string };
+  items: { from: string; to: string; folder: boolean }[];
+  notes: string[];
 }
 export interface AskedArgument {
   name: string;
@@ -158,8 +201,21 @@ export function changeOf(s: ActivityEntry): { items: ChangeItem[]; arguments: As
       facts: list(i.facts)
         .filter((f) => Array.isArray(f) && f.length === 2)
         .map((f) => [String(f[0]), String(f[1])] as [string, string]),
+      ...(i.transfer && typeof i.transfer === "object" ? { transfer: transferOf(i.transfer) } : {}),
     })),
     arguments: list(change.arguments).map((a) => ({ name: text(a.name), text: text(a.text) })),
+  };
+}
+
+/** A transfer as the server read it for the Allow card. */
+function transferOf(t: any): TransferChange {
+  const text = (v: unknown) => (typeof v === "string" ? v : "");
+  const side = (v: any) => ({ id: text(v?.id), name: text(v?.name) || text(v?.id) });
+  return {
+    from: side(t.from),
+    to: side(t.to),
+    items: (Array.isArray(t.items) ? t.items : []).filter((i: any) => i && typeof i === "object").map((i: any) => ({ from: text(i.from), to: text(i.to), folder: i.folder === true })),
+    notes: (Array.isArray(t.notes) ? t.notes : []).filter((n: unknown): n is string => typeof n === "string"),
   };
 }
 

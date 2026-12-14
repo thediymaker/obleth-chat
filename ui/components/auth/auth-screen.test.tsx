@@ -14,6 +14,8 @@ describe("the sign-in screen", () => {
   it.each([
     ["not_provisioned", "has not been provisioned"],
     ["account_disabled", "This account is disabled."],
+    ["not_allowed", "is not allowed to use Chat"],
+    ["claim_missing", "did not send what Chat needs"],
     ["state_expired", "took too long or was already used"],
     ["not_completed", "Single sign-on was not completed."],
     ["throttled", "Too many sign-in attempts."],

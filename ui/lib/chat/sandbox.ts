@@ -11,6 +11,8 @@ export interface SandboxUsage {
   diskBytes?: number | null;
   limits?: { cpuMillis?: number | null; memoryBytes?: number | null; diskBytes?: number | null };
   idleMinutes?: number;
+  /** Set only where an administrator has unused files deleted after a time. */
+  retentionMinutes?: number | null;
   lastUsedAt?: string;
   stopsAt?: string | null;
 }
@@ -58,16 +60,20 @@ export function sandboxMeters(usage: SandboxUsage): Meter[] {
   return out;
 }
 
+/** What happens to the files: kept, unless the administrator has unused ones deleted. */
+const kept = (usage: SandboxUsage) =>
+  usage.retentionMinutes ? `Files are kept for ${durationWords(usage.retentionMinutes * 60)} after you last use a workspace.` : "Files are kept.";
+
 /** When it sleeps, or what waking takes, in a line. */
 export function sandboxNote(usage: SandboxUsage, now = Date.now()): string {
   const idle = usage.idleMinutes ? durationWords(usage.idleMinutes * 60) : "";
   if (usage.status === "running") {
     const left = usage.stopsAt ? Date.parse(usage.stopsAt) - now : NaN;
-    if (!Number.isFinite(left)) return idle ? `Sleeps after ${idle} unused. Files are kept.` : "";
-    return left <= 60_000 ? "Sleeps within a minute if left alone. Files are kept." : `Sleeps in ${durationWords(left / 1000)} if left alone. Files are kept.`;
+    if (!Number.isFinite(left)) return idle ? `Sleeps after ${idle} unused. ${kept(usage)}` : "";
+    return left <= 60_000 ? `Sleeps within a minute if left alone. ${kept(usage)}` : `Sleeps in ${durationWords(left / 1000)} if left alone. ${kept(usage)}`;
   }
   if (usage.status === "starting") return "Waking up.";
-  if (usage.status === "stopped") return "Asleep: it wakes when you open a project or the assistant needs it. Files are kept.";
+  if (usage.status === "stopped") return `Asleep: it wakes when you open a project or the assistant needs it. ${kept(usage)}`;
   if (usage.status === "error") return "It could not start. Opening a workspace tries again.";
   return idle ? `Starts with your first workspace, and sleeps after ${idle} unused.` : "Starts with your first workspace.";
 }

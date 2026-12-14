@@ -78,7 +78,22 @@ export function auditSentence(e: AuditEvent): Part[] {
     session_revoked: () => (m.current ? [actor, " signed out"] : [actor, " signed out one of their sessions"]),
     other_sessions_revoked: () => [actor, " signed out their other sessions"],
     user_sessions_revoked: () => [actor, " signed ", target("a person"), " out everywhere"],
-    sign_in_ended: () => [member, "’s single sign-on session ended"],
+    sign_in_ended: () => [member, ["not_allowed", "claim_missing", "claim_unreadable"].includes(String(m.reason)) ? "’s single sign-on session ended: the provider no longer lists them for Chat" : "’s single sign-on session ended"],
+    "sign_in.refused": () => {
+      // The account when the identity is linked, else who the provider said it was. A
+      // username Chat made up (oidc_…) tells a reader nothing, so the provider's name
+      // stands in for it; the account is still under Details.
+      const account = e.targetName && !e.targetName.startsWith("oidc_") ? e.targetName : "";
+      const who = bold(account || (m.name ? String(m.name) : "") || (m.email ? String(m.email) : "") || e.targetName, "Someone");
+      const why: Record<string, string> = {
+        not_allowed: "the provider does not list them for Chat",
+        claim_missing: "the provider sent nothing to check them against",
+        claim_unreadable: "what the provider sent to check them against could not be read",
+        not_provisioned: "no account is linked to them",
+        account_disabled: "their account is turned off",
+      };
+      return [who, ` was refused at single sign-on: ${why[String(m.reason)] || "the sign-in was not allowed"}`];
+    },
     api_token_created: () => trim([actor, " created the access token ", target("")]),
     api_token_revoked: () => [actor, " revoked an access token"],
     group_created: () => trim([actor, " created the group ", target("")]),
@@ -106,9 +121,11 @@ export function auditSentence(e: AuditEvent): Part[] {
       return [actor, image ? (m.removed ? ` removed ${image}` : ` set ${image}`) : " changed the branding"];
     },
     "compare.update": () => [actor, m.closeCall || m.hard || Number(m.sampleEvery) > 0 ? " changed when replies are compared" : " turned comparing replies off"],
+    "source_check.update": () => [actor, m.enabled === false ? " turned source checks off" : m.model ? " set source checks to use " : " changed the source check settings", ...(m.enabled !== false && m.model ? [{ bold: String(m.model) }] : [])],
     "notebook.update": () => [actor, m.model ? " named the Notebook model " : " turned the Notebook model off", ...(m.model ? [{ bold: String(m.model) }] : [])],
     "memory.update": () => [actor, m.enabled === false ? " turned memory off" : " changed the memory settings"],
     "log.update": () => [actor, m.enabled === false ? " turned the project log off" : " changed the project log settings"],
+    "routines.update": () => [actor, m.enabled === false ? " turned routines off" : " changed the routines settings"],
     "feedback.button": () => [actor, m.mode === "off" ? " turned the Feedback button off" : m.mode === "sidebar" ? " put the Feedback button in the sidebar" : " highlighted the Feedback button"],
     "knowledge.embedding.update": () => [actor, " changed the knowledge search model"],
     "retention.update": () => [actor, " changed data retention"],

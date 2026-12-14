@@ -99,7 +99,8 @@ impl Judgement {
 }
 
 /// The person's latest messages, as the judge reads them: their text only, so what
-/// the model read from files, pages or tools is not part of the case.
+/// the model read from files, pages or tools is not part of the case. Callers pass the
+/// words the person wrote, without the text of files attached to them.
 pub fn person_messages(messages: &Value) -> Vec<String> {
     let mut texts: Vec<String> = messages
         .as_array()

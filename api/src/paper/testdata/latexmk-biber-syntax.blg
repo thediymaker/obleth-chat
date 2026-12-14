@@ -1,0 +1,11 @@
+[0] Config.pm:329> INFO - This is Biber 2.22
+[0] Config.pm:332> INFO - Logfile is '/workspace/.obleth-papers/0b7d5d1e-4c1a-4f3e-9a51-6c2e8f0a3b21/out/main.blg'
+[118] biber:342> INFO - === Mon Dec  7, 2026, 22:59:50
+[137] Biber.pm:421> INFO - Reading '/workspace/.obleth-papers/0b7d5d1e-4c1a-4f3e-9a51-6c2e8f0a3b21/out/main.bcf'
+[275] Biber.pm:1002> INFO - Found 2 citekeys in bib section 0
+[299] Biber.pm:4487> INFO - Processing section 0
+[313] Biber.pm:4680> INFO - Looking for bibtex file 'refs.bib' for section 0
+[314] bibtex.pm:1713> INFO - LaTeX decoding ...
+[317] bibtex.pm:1519> INFO - Found BibTeX data source 'refs.bib'
+[361] Utils.pm:480> ERROR - BibTeX subsystem: /tmp/biber_tmp_bSdz/8fe4c9854184545302f21ebf0d47516c_4139516.utf8, line 10, syntax error: found "year", expected end of entry ("}" or ")") (skipping to next "@")
+[361] Biber.pm:137> INFO - ERRORS: 1

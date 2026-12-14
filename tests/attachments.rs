@@ -1163,6 +1163,101 @@ async fn files_upload_raw_and_always_download_as_opaque_bytes(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn pdfs_and_images_open_in_place_sandboxed_and_everything_else_downloads(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let alice = session(&pool).await;
+    // Rows as attaching makes them: the type of an image or a document is Chat's own.
+    let row = |name: &'static str, mime: &'static str, kind: &'static str, data: Vec<u8>| {
+        let pool = pool.clone();
+        let owner = alice.id;
+        async move {
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO attachments(id,owner_id,name,mime_type,kind,size,data,extracted_text)VALUES($1,$2,$3,$4,$5,$6,$7,'text')")
+                .bind(id).bind(owner).bind(name).bind(mime).bind(kind).bind(data.len() as i32).bind(data)
+                .execute(&pool).await.unwrap();
+            id
+        }
+    };
+    let png = uploaded(
+        &app,
+        &alice,
+        json!({"name":"plot.png","mimeType":"image/png","dataBase64":PNG}),
+    )
+    .await;
+    let gif = uploaded(
+        &app,
+        &alice,
+        json!({"name":"anim.gif","mimeType":"image/gif","dataBase64":STANDARD.encode(b"GIF89a\x01\0\x01\0")}),
+    )
+    .await;
+    let html = uploaded(
+        &app,
+        &alice,
+        json!({"name":"page.html","mimeType":"text/html","dataBase64":STANDARD.encode(b"<script>alert(1)</script>")}),
+    )
+    .await;
+    let pdf = row(
+        "paper.pdf",
+        "application/pdf",
+        "document",
+        b"%PDF-1.7 a paper".to_vec(),
+    )
+    .await;
+    let docx = row(
+        "notes.docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "document",
+        b"PK\x03\x04 notes".to_vec(),
+    )
+    .await;
+    // A file is bytes to save whatever its row says.
+    let file_pdf = row(
+        "other.pdf",
+        "application/pdf",
+        "file",
+        b"%PDF-1.7 <html>".to_vec(),
+    )
+    .await;
+    let svg = row(
+        "drawing.svg",
+        "image/svg+xml",
+        "file",
+        b"<svg><script>alert(1)</script></svg>".to_vec(),
+    )
+    .await;
+    for (id, opens, content_type) in [
+        (png, true, "image/png"),
+        (pdf, true, "application/pdf"),
+        (gif, false, "application/octet-stream"),
+        (html, false, "text/plain; charset=utf-8"),
+        (docx, false, "application/octet-stream"),
+        (file_pdf, false, "application/octet-stream"),
+        (svg, false, "application/octet-stream"),
+    ] {
+        let (status, headers, _) = raw(
+            &app,
+            &alice,
+            "GET",
+            &format!("/api/attachments/{id}"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], content_type, "{content_type}");
+        let disposition = headers["content-disposition"].to_str().unwrap();
+        assert!(
+            disposition.starts_with(if opens { "inline;" } else { "attachment;" }),
+            "{content_type}: {disposition}"
+        );
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert_eq!(
+            headers["content-security-policy"],
+            "sandbox; default-src 'none'"
+        );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn an_upload_without_a_size_or_over_the_limit_is_refused_before_it_is_read(pool: PgPool) {
     let app = fixture_with(&pool, attachments::Limits::new(1, None, 500, false)).await;
     let alice = session(&pool).await;
@@ -1399,4 +1494,117 @@ async fn a_chat_with_a_file_too_large_to_export_still_exports(pool: PgPool) {
         .contains("[Attached file \"weights.npy\" was left out of this export"));
     let json = serde_json::to_value(&archive).unwrap();
     assert_eq!(json["leftOut"], json!(["weights.npy"]));
+}
+
+thread_local! {
+    static QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// Counts the statements sqlx runs on each thread. It is the process's
+/// subscriber, so it sees every callsite whichever test reaches it first.
+struct CountQueries;
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CountQueries {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "sqlx::query" {
+            QUERIES.with(|n| n.set(n.get() + 1));
+        }
+    }
+}
+/// The statements this thread runs in `f`.
+async fn statements<T>(f: impl std::future::Future<Output = T>) -> (T, usize) {
+    use tracing_subscriber::layer::SubscriberExt;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::subscriber::set_global_default(tracing_subscriber::registry().with(CountQueries))
+            .unwrap()
+    });
+    let before = QUERIES.with(|n| n.get());
+    let value = f.await;
+    (value, QUERIES.with(|n| n.get()) - before)
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn exporting_many_chats_reads_them_together(pool: PgPool) {
+    use obleth_chat::store::Store;
+    let app = fixture(&pool).await;
+    let alice = session(&pool).await;
+    let store = Store::new(pool.clone());
+    let mut chats = vec![];
+    for n in 0..4 {
+        let chat = store
+            .create(alice.id, &format!("Chat {n}"), "text")
+            .await
+            .unwrap();
+        for turn in 0..2 {
+            let file = uploaded(
+                &app,
+                &alice,
+                text_file(
+                    &format!("notes-{n}-{turn}.md"),
+                    format!("# {n} {turn}\n").as_bytes(),
+                ),
+            )
+            .await;
+            let started = store
+                .start_turn_attached(
+                    alice.id,
+                    chat.id,
+                    &format!("Question {turn}"),
+                    "text",
+                    "",
+                    0.7,
+                    256,
+                    None,
+                    1.0,
+                    "text",
+                    &[file],
+                    false,
+                )
+                .await
+                .unwrap();
+            store
+                .finish_turn(
+                    alice.id,
+                    chat.id,
+                    started.generation_id,
+                    &format!("Answer {turn}"),
+                    "completed",
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            // A rating, which an archive does not carry.
+            let reply = started.messages.last().unwrap().id;
+            sqlx::query("INSERT INTO message_feedback(message_id,user_id,rating,model)VALUES($1,$2,1,'text')")
+                .bind(reply)
+                .bind(alice.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        chats.push(chat.id);
+    }
+    let mut alone = vec![];
+    let mut one = 0;
+    for chat in &chats {
+        let (archive, n) = statements(store.export(alice.id, &[*chat])).await;
+        one = one.max(n);
+        alone.push(serde_json::to_value(&archive.unwrap().conversations[0]).unwrap());
+    }
+    let (together, all) = statements(store.export(alice.id, &chats)).await;
+    let together = together.unwrap();
+    assert!(one > 0);
+    // Four chats take no more statements than one.
+    assert_eq!(all, one, "one chat: {one} statements, four: {all}");
+    // And each comes out as it does on its own.
+    let together = serde_json::to_value(&together).unwrap();
+    assert_eq!(together["conversations"], json!(alone));
+    let first = &together["conversations"][0];
+    assert_eq!(first["title"], "Chat 0");
+    assert_eq!(first["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        first["messages"][2]["attachments"][0]["name"],
+        "notes-0-1.md"
+    );
+    assert_eq!(first["messages"][3]["content"], "Answer 1");
 }

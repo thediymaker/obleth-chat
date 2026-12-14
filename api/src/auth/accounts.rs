@@ -533,7 +533,7 @@ async fn audit(
     let mut events=sqlx::query_as::<_,AuditView>("WITH e AS (SELECT e.*, CASE WHEN e.target_id ~* '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' THEN e.target_id::uuid END AS target_uuid, CASE WHEN e.metadata->>'userId' ~* '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' THEN (e.metadata->>'userId')::uuid END AS member_uuid FROM audit_events e WHERE ($1::timestamptz IS NULL OR (e.created_at,e.id)<($1,$2)) AND ($4::text[] IS NULL OR e.action=ANY($4))) \
         SELECT e.id,e.actor_id,u.username AS actor_name,e.action,e.target_type,e.target_id,CASE e.target_type WHEN 'user' THEN t.username WHEN 'group' THEN g.name WHEN 'model' THEN e.target_id WHEN 'connection' THEN e.metadata->>'name' WHEN 'api_token' THEN e.metadata->>'name' END AS target_name,m.username AS member_name,e.metadata,e.created_at \
         FROM e LEFT JOIN users u ON u.id=e.actor_id LEFT JOIN users t ON e.target_type='user' AND t.id=e.target_uuid LEFT JOIN user_groups g ON e.target_type='group' AND g.id=e.target_uuid LEFT JOIN users m ON m.id=e.member_uuid \
-        WHERE $5='' OR strpos(lower(concat_ws(' ',u.username,u.display_name,t.username,t.display_name,g.name,m.username,m.display_name,e.action,e.target_id,e.metadata->>'name')),lower($5))>0 \
+        WHERE $5='' OR strpos(lower(concat_ws(' ',u.username,u.display_name,t.username,t.display_name,g.name,m.username,m.display_name,e.action,e.target_id,e.metadata->>'name',e.metadata->>'email',e.metadata->>'subject')),lower($5))>0 \
         ORDER BY e.created_at DESC,e.id DESC LIMIT $3")
         .bind(cursor.map(|c|c.0)).bind(cursor.map(|c|c.1)).bind(limit+1).bind(actions).bind(search).fetch_all(&auth.pool).await?;
     let more = events.len() > limit as usize;

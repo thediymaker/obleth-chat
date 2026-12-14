@@ -45,9 +45,21 @@ async fn put_object(State(o): State<Objects>, Path(key): Path<String>, body: Byt
     o.lock().unwrap().insert(key, body.to_vec());
     StatusCode::OK
 }
+/// A file whose reads the bucket answers only after 12 seconds, by the end of its key.
+static SLOW_FILE: Mutex<Option<String>> = Mutex::new(None);
+
 async fn get_object(State(o): State<Objects>, Path(key): Path<String>) -> impl IntoResponse {
-    match o.lock().unwrap().get(&key) {
-        Some(bytes) => (StatusCode::OK, bytes.clone()).into_response(),
+    let slow = SLOW_FILE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|file| key.ends_with(file.as_str()));
+    if slow {
+        tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+    }
+    let found = o.lock().unwrap().get(&key).cloned();
+    match found {
+        Some(bytes) => (StatusCode::OK, bytes).into_response(),
         None => (
             StatusCode::NOT_FOUND,
             "<Error><Code>NoSuchKey</Code></Error>",
@@ -490,6 +502,58 @@ async fn files_live_in_the_bucket_and_follow_their_rows(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_shared_chat_serves_readers_only_the_files_of_the_version_they_see(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = login(&f.plain, "test-admin").await;
+    let (chat, file, _) = chat_with_files(&f.plain, &admin).await;
+    json_call(
+        &f.plain,
+        "POST",
+        "/api/admin/users",
+        json!({"username":"other","password":PASSWORD,"displayName":"Other","role":"user"}),
+        &admin,
+    )
+    .await;
+    json_call(
+        &f.plain,
+        "PUT",
+        &format!("/api/conversations/{chat}/share"),
+        json!({"scope":"signed_in"}),
+        &admin,
+    )
+    .await;
+    let other = login(&f.plain, "other").await;
+    let path = format!("/api/shared/{chat}/attachments/{file}");
+    assert_eq!(
+        call(&f.plain, "GET", &path, Value::Null, &other).await.0,
+        StatusCode::OK
+    );
+    // The owner edits the first message: the file stays only on the replaced version.
+    let edited = Uuid::new_v4();
+    sqlx::query("INSERT INTO messages (id, conversation_id, ordinal, role, content, status) VALUES ($1, $2::uuid, 900, 'user', 'Without the file', 'completed')")
+        .bind(edited)
+        .bind(&chat)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE conversations SET selected_leaf_id = $1 WHERE id = $2::uuid")
+        .bind(edited)
+        .bind(&chat)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&f.plain, "GET", &path, Value::Null, &other).await.0,
+        StatusCode::NOT_FOUND
+    );
+    // The owner still opens every file of their own chat.
+    assert_eq!(
+        call(&f.plain, "GET", &path, Value::Null, &admin).await.0,
+        StatusCode::OK
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn files_kept_in_postgres_move_into_the_bucket(pool: PgPool) {
     let f = fixture(pool.clone()).await;
     let admin = login(&f.plain, "test-admin").await;
@@ -540,6 +604,67 @@ async fn files_kept_in_postgres_move_into_the_bucket(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_jobs_output_is_kept_however_old_it_is(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = login(&f.plain, "test-admin").await;
+    let person: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE username = 'test-admin'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let cluster = Uuid::new_v4();
+    sqlx::query("INSERT INTO connections (id, name, url) VALUES ($1, 'Cluster', 'https://slurm.example.edu')")
+        .bind(cluster)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let key = format!("job-output/{person}/{cluster}/old");
+    f.objects
+        .lock()
+        .unwrap()
+        .insert(key.clone(), b"epoch 9 done".to_vec());
+    sqlx::query("INSERT INTO slurm_job_outputs (connection_id, user_id, job_id, object_key, created_at) VALUES ($1, $2, 41, $3, NOW() - INTERVAL '400 days')")
+        .bind(cluster)
+        .bind(person)
+        .bind(&key)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // The worker runs until it has moved the chat's two files, so it has made a pass.
+    chat_with_files(&f.plain, &admin).await;
+    let stop = CancellationToken::new();
+    tokio::spawn(f.files.clone().worker(stop.clone()));
+    let mut moved = false;
+    for _ in 0..100 {
+        let left: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM attachments WHERE data IS NOT NULL)
+                  + (SELECT COUNT(*) FROM generated_images WHERE data IS NOT NULL)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if left == 0 {
+            moved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    stop.cancel();
+    assert!(moved, "the worker made a pass");
+    empty_trash(&pool, &f.store).await;
+
+    let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM slurm_job_outputs WHERE job_id = 41")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 1, "the record of the job's output is still there");
+    assert_eq!(
+        f.objects.lock().unwrap().get(&key).map(Vec::as_slice),
+        Some(b"epoch 9 done".as_slice())
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn uploads_no_row_claims_are_deleted_after_a_grace_period(pool: PgPool) {
     let f = fixture(pool.clone()).await;
     let placed = f
@@ -577,4 +702,72 @@ async fn uploads_no_row_claims_are_deleted_after_a_grace_period(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(left, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_turn_keeps_its_lease_while_a_slow_bucket_reads_its_files(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = login(&f.app, "test-admin").await;
+    let file = json_call(
+        &f.app,
+        "POST",
+        "/api/attachments",
+        json!({"name":"pixel.png","mimeType":"image/png","dataBase64":PIXEL}),
+        &admin,
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let chat = json_call(
+        &f.app,
+        "POST",
+        "/api/conversations",
+        json!({"title":"Slow","model":"fixture-model"}),
+        &admin,
+    )
+    .await["conversation"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The bucket takes 12 seconds to hand the file back, longer than a renewal.
+    *SLOW_FILE.lock().unwrap() = Some(file.clone());
+    let app = f.app.clone();
+    let session = admin.clone();
+    let path = format!("/api/conversations/{chat}/messages");
+    let sent = tokio::spawn(async move {
+        call(
+            &app,
+            "POST",
+            &path,
+            json!({"content":"What is this?","model":"fixture-model","attachmentIds":[file]}),
+            &session,
+        )
+        .await
+    });
+    let expires = || async {
+        sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+            "SELECT generation_expires FROM conversations WHERE id = $1::uuid",
+        )
+        .bind(&chat)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let mut first = None;
+    for _ in 0..40 {
+        first = expires().await;
+        if first.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let first = first.expect("the turn started");
+    tokio::time::sleep(std::time::Duration::from_millis(11_000)).await;
+    let later = expires().await.expect("the turn still runs");
+    assert!(
+        later - first >= chrono::Duration::seconds(5),
+        "the lease was renewed while the file was read: {first} then {later}"
+    );
+    sent.await.unwrap();
 }

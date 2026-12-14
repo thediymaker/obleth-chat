@@ -7,12 +7,14 @@
 import { AppShell } from "@/components/app-shell/app-shell";
 import { CopyByHand } from "@/components/app-shell/copy-dialog";
 import { ChatProvider } from "@/components/chat/chat-provider";
+import { GlobusReturn } from "@/components/connections/globus-return";
 
 export function SignedInApp({ children }: { children: React.ReactNode }) {
   return (
     <ChatProvider>
       <AppShell>{children}</AppShell>
       <CopyByHand />
+      <GlobusReturn />
     </ChatProvider>
   );
 }

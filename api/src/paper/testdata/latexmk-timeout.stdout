@@ -1,0 +1,24 @@
+Rc files read (in order):
+  NONE
+Latexmk: This is Latexmk, John Collins, 25 November 2026. Version 4.90.
+No existing .aux file, so I'll make a simple one, and require run of *latex.
+Latexmk: applying rule 'pdflatex'...
+Rule 'pdflatex':  Reasons for rerun
+Category 'other':
+  Rerun of 'pdflatex' forced or previously required:
+    Reason or flag: 'Initial setup'
+
+------------
+Run number 1 of rule 'pdflatex'
+------------
+------------
+Running 'pdflatex  -interaction=nonstopmode -halt-on-error -file-line-error -no-shell-escape -recorder -output-directory="/workspace/.obleth-papers/0b7d5d1e-4c1a-4f3e-9a51-6c2e8f0a3b21/out"  "main.tex"'
+------------
+This is pdfTeX, Version 3.141592653-2.6-1.40.29 (TeX Live 2026) (preloaded format=pdflatex)
+entering extended mode
+(./main.tex
+LaTeX2e <2026-11-01>
+L3 programming layer <2026-11-16>
+(/usr/local/texlive/2026/texmf-dist/tex/latex/base/article.cls
+Document Class: article 2026-06-04 v1.4n Standard LaTeX document class
+(/usr/local/texlive/2026/texmf-dist/tex/latex/base/size10.clo)) (/usr/local/texlive/2026/texmf-dist/tex/latex/l3kernel/l3backend-pdftex.def) (/workspace/.obleth-papers/0b7d5d1e-4c1a-4f3e-9a51-6c2e8f0a3b21/out/main.aux)Caught a SIGTERM at /usr/local/texlive/2026/bin/x86_64-linux/latexmk line 14216.

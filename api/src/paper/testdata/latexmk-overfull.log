@@ -1,0 +1,74 @@
+This is pdfTeX, Version 3.141592653-2.6-1.40.29 (TeX Live 2026) (preloaded format=pdflatex 2026.12.7)  7 DEC 2026 23:05
+entering extended mode
+ file:line:error style messages enabled.
+ %&-line parsing enabled.
+**main.tex
+(./main.tex
+LaTeX2e <2026-11-01>
+L3 programming layer <2026-11-16>
+(/usr/local/texlive/2026/texmf-dist/tex/latex/base/article.cls
+Document Class: article 2026-06-04 v1.4n Standard LaTeX document class
+(/usr/local/texlive/2026/texmf-dist/tex/latex/base/size10.clo
+File: size10.clo 2026-06-04 v1.4n Standard LaTeX file (size option)
+)
+\c@part=\count276
+\c@section=\count277
+\c@subsection=\count278
+\c@subsubsection=\count279
+\c@paragraph=\count280
+\c@subparagraph=\count281
+\c@figure=\count282
+\c@table=\count283
+\abovecaptionskip=\skip49
+\belowcaptionskip=\skip50
+\bibindent=\dimen150
+) (/usr/local/texlive/2026/texmf-dist/tex/latex/l3kernel/l3backend-pdftex.def
+File: l3backend-pdftex.def 2026-11-16 L3 backend support: PDF output (pdfTeX)
+\l__color_backend_stack_int=\count284
+) (/workspace/.obleth-papers/0b7d5d1e-4c1a-4f3e-9a51-6c2e8f0a3b21/out/main.aux)
+\openout1 = `main.aux'.
+
+ (./wide.tex
+Underfull \hbox (badness 10000) detected at line 3
+\OT1/cmr/m/n/10 an included box much wider than the text block
+ []
+
+
+Overfull \hbox (172.5pt too wide) in paragraph at lines 3--4
+[] 
+ []
+
+)
+Underfull \hbox (badness 10000) detected at line 7
+\OT1/cmr/m/n/10 that is too wide for the page
+ []
+
+
+Overfull \hbox (114.27567pt too wide) in paragraph at lines 7--8
+[]\OT1/cmr/m/n/10 A line []. 
+ []
+
+[1
+
+{/usr/local/texlive/2026/texmf-var/fonts/map/pdftex/updmap/pdftex.map}] (/workspace/.obleth-papers/0b7d5d1e-4c1a-4f3e-9a51-6c2e8f0a3b21/out/main.aux)
+ ***********
+LaTeX2e <2026-11-01>
+L3 programming layer <2026-11-16>
+ ***********
+ ) 
+Here is how much of TeX's memory you used:
+ 441 strings out of 467454
+ 8679 string characters out of 5408143
+ 440173 words of memory out of 5000000
+ 29881 multiletter control sequences out of 15000+600000
+ 628489 words of font info for 40 fonts, out of 8000000 for 9000
+ 891 hyphenation exceptions out of 8191
+ 35i,5n,38p,145b,124s stack positions out of 10000i,1000n,20000p,200000b,200000s
+</usr/local/texlive/2026/texmf-dist/fonts/type1/public/amsfonts/cm/cmr10.pfb>
+Output written on /workspace/.obleth-papers/0b7d5d1e-4c1a-4f3e-9a51-6c2e8f0a3b21/out/main.pdf (1 page, 16960 bytes).
+PDF statistics:
+ 13 PDF objects out of 1000 (max. 8388607)
+ 7 compressed objects within 1 object stream
+ 0 named destinations out of 1000 (max. 500000)
+ 1 words of extra memory for PDF output out of 10000 (max. 10000000)
+

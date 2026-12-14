@@ -161,6 +161,34 @@ test("a source opens to its guide, and its questions are asked in the chat", asy
   expect(screen.getByRole("link", { name: /Open the file/ })).toHaveAttribute("href", "/api/knowledge/documents/serving/file");
 });
 
+test("the whole row with its chevron opens a source's guide", async () => {
+  h.request.mockResolvedValue(notebook());
+  show("c1");
+  const row = await screen.findByRole("button", { name: /serving\.pdf/ });
+  const chevron = row.querySelector("svg.lucide-chevron-down");
+  expect(chevron).not.toBeNull();
+  await userEvent.click(chevron!);
+  expect(row).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByText("How a serving stack batches requests.")).toBeInTheDocument();
+});
+
+test("a failed guide says why to its owner, who can try it again", async () => {
+  const failed = { status: "failed" as const, error: "The Notebook model spent its whole allowance thinking and wrote no guide.", canRetry: true };
+  h.request.mockImplementation(async (path: string) => {
+    if (path === "/api/projects/p1/notebook/sources/cache/guide") return notebook({ collections: [{ ...notebook().collections[0]!, documents: [source("cache", { guide: { status: "running" } })] }] });
+    return notebook({ collections: [{ ...notebook().collections[0]!, documents: [source("cache", { guide: failed }), source("other", { guide: { status: "failed" } })] }] });
+  });
+  show("c1");
+  await userEvent.click(await screen.findByRole("button", { name: /other\.pdf/ }));
+  expect(screen.getByText("No guide could be made for this source.")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: /cache\.pdf/ }));
+  expect(screen.getByText(/spent its whole allowance thinking/)).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+  expect(h.request).toHaveBeenCalledWith("/api/projects/p1/notebook/sources/cache/guide", { method: "POST" });
+  expect(await screen.findByText("A short guide to this source is being written.")).toBeInTheDocument();
+});
+
 test("a clicked citation shows its quoted passage instead of opening the file", async () => {
   h.request.mockResolvedValue(notebook());
   show("c1");
@@ -218,6 +246,7 @@ test("suggested questions take turns between sources, and notes list what they c
   expect(suggestions(n)).toEqual(["Where does throughput flatten?", "Q2a", "Which models were tried?", "Q2b"]);
   expect(noteBody("No citations here.", [])).toBe("No citations here.");
   expect(noteBody("A [2] and B [1, 2].", [{ n: 1, name: "a.pdf" }, { n: 2, name: "b.pdf", page: 3 }, { n: 3, name: "c.pdf" }])).toBe("A [2] and B [1, 2].\n\nSources\n[1] a.pdf\n[2] b.pdf, page 3");
+  expect(noteBody("A【2†L1-L3】.", [{ n: 1, name: "a.pdf" }, { n: 2, name: "b.pdf" }])).toBe("A【2†L1-L3】.\n\nSources\n[2] b.pdf");
 });
 
 // ---- Make from the sources ----

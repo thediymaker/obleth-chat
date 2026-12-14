@@ -12,7 +12,9 @@
 use super::{settings, Ref};
 use crate::{
     auth::Identity,
-    background::{after_thinking, identity_of, json_after_thinking, newest_within, Failure},
+    background::{
+        after_thinking, identity_of, json_after_thinking, newest_within, think_little, Failure,
+    },
     code::repo::Repo,
     error::ApiError,
     gateway::Gateway,
@@ -926,6 +928,16 @@ impl Writer {
     /// Asks the model as the person, charging the request to them.
     async fn ask(&self, user: &Identity, input: &str) -> Result<String, Failure> {
         let generation = Uuid::new_v4();
+        let mut body = json!({
+            "model": self.model,
+            "temperature": 0.2,
+            "stream": false,
+            "messages": [
+                {"role": "system", "content": PROMPT},
+                {"role": "user", "content": input},
+            ],
+        });
+        let most = think_little(&mut body, None, OUTPUT_TOKENS);
         let reserved: Result<(), ApiError> = async {
             let mut tx = self.pool.begin().await?;
             store::require_owner(&mut tx, user.id, Require::EnabledNoPasswordChange).await?;
@@ -934,7 +946,7 @@ impl Writer {
                 user.id,
                 generation,
                 &self.model,
-                OUTPUT_TOKENS,
+                most,
                 PROMPT.len() + input.len(),
                 MODEL_TIMEOUT.as_secs() as i64 + 60,
             )
@@ -944,16 +956,6 @@ impl Writer {
         }
         .await;
         reserved.map_err(|e| Failure::Answer(format!("not charged: {}", e.1)))?;
-        let body = json!({
-            "model": self.model,
-            "temperature": 0.2,
-            "max_tokens": OUTPUT_TOKENS,
-            "stream": false,
-            "messages": [
-                {"role": "system", "content": PROMPT},
-                {"role": "user", "content": input},
-            ],
-        });
         let response = self.gateway.complete(user, &body, MODEL_TIMEOUT).await;
         let text = response
             .as_ref()

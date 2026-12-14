@@ -247,7 +247,7 @@ export function HistoryPage() {
         open={confirmDelete}
         onOpenChange={setConfirmDelete}
         title={`Delete ${n} chat${n === 1 ? "" : "s"}?`}
-        text="This permanently deletes the selected chats and their messages."
+        text="This permanently deletes the selected chats and their messages. A chat's workspace folder and the files in it go with it. Work you synced to a project stays in the project."
         cancel="Keep chats"
         label="Delete chats"
         action={async () => {

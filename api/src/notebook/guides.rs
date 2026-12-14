@@ -4,7 +4,7 @@
 //! and opening text, quoted as data. The request is charged to the document's owner
 //! on a `notebook` usage row and runs without a sign-in, as the owner.
 
-use crate::background::{identity_of, json_after_thinking};
+use crate::background::{cut_while_thinking, identity_of, json_after_thinking, think_little};
 use crate::models::{self, ParameterOverrides};
 use crate::store::{self, Require};
 use crate::{auth::Identity, error::ApiError, gateway::Gateway, operations};
@@ -13,15 +13,18 @@ use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 
-/// Guides one pass starts.
-const PER_PASS: i64 = 4;
+/// Guides one pass makes, one after another. Each is claimed only when its turn comes,
+/// so a claim never runs out while it waits behind the others.
+const PER_PASS: usize = 4;
 /// Tries of one guide before it is marked failed.
 const TRIES: i16 = 3;
 /// How long a replica holds a guide it works on; one left running past it is taken
 /// up again by the next pass.
 const CLAIM: &str = "5 minutes";
-/// The longest answer a guide may take.
+/// The longest answer a guide may take, besides any thinking the model cannot skip.
 const GUIDE_TOKENS: i32 = 700;
+/// Why a guide was not made when the model thought through its whole allowance.
+pub(crate) const THOUGHT_TOO_LONG: &str = "The Notebook model spent its whole allowance thinking and wrote no guide. A model that can answer without thinking suits guides better.";
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// What the model reads of a document: at most this many headings and characters of
 /// its opening text.
@@ -44,19 +47,23 @@ pub async fn pass(pool: &PgPool, gateway: Option<&Gateway>) -> Result<(), sqlx::
     else {
         return Ok(());
     };
-    for (document, owner, attempts) in claim(pool, since).await? {
+    for _ in 0..PER_PASS {
+        let Some((document, owner, attempts, until)) = claim(pool, since).await? else {
+            break;
+        };
         let done = make(pool, gateway, &model, document, owner).await;
-        settle(pool, document, attempts, done).await?;
+        settle(pool, document, (attempts, until), done).await?;
     }
     Ok(())
 }
 
-/// Takes guides to make: ones whose try ran out of time or waits for a retry, then new
-/// documents. Returns each with its owner and how many tries it is on.
+/// Takes one guide to make: one whose try ran out of time or waits for a retry, else a
+/// new document. Returns it with its owner, how many tries it is on and until when it
+/// is held, which together name this try.
 pub(crate) async fn claim(
     pool: &PgPool,
     since: chrono::DateTime<chrono::Utc>,
-) -> Result<Vec<(Uuid, Uuid, i16)>, sqlx::Error> {
+) -> Result<Option<(Uuid, Uuid, i16, chrono::DateTime<chrono::Utc>)>, sqlx::Error> {
     sqlx::query(&format!(
         "UPDATE notebook_guides SET status = 'failed', claimed_until = NULL, finished_at = NOW(),
              error = COALESCE(error, 'Stopped before it finished')
@@ -64,38 +71,49 @@ pub(crate) async fn claim(
     ))
     .execute(pool)
     .await?;
-    let mut claimed: Vec<(Uuid, Uuid, i16)> = sqlx::query_as(&format!(
+    let claimed = sqlx::query_as(&format!(
         "UPDATE notebook_guides SET claimed_until = NOW() + INTERVAL '{CLAIM}', attempts = attempts + 1
          WHERE document_id IN (SELECT document_id FROM notebook_guides WHERE status = 'running' AND claimed_until < NOW()
-                               ORDER BY claimed_until LIMIT $1 FOR UPDATE SKIP LOCKED)
-         RETURNING document_id, owner_id, attempts"
+                               ORDER BY claimed_until LIMIT 1 FOR UPDATE SKIP LOCKED)
+         RETURNING document_id, owner_id, attempts, claimed_until"
     ))
-    .bind(PER_PASS)
-    .fetch_all(pool)
+    .fetch_optional(pool)
     .await?;
-    let room = PER_PASS - claimed.len() as i64;
-    if room > 0 {
-        // A document another replica takes at the same moment is skipped by the
-        // primary key; documents of disabled accounts wait.
-        claimed.extend(
-            sqlx::query_as::<_, (Uuid, Uuid, i16)>(&format!(
-                "INSERT INTO notebook_guides (document_id, owner_id, status, attempts, claimed_until)
-                 SELECT d.id, d.owner_id, 'running', 1, NOW() + INTERVAL '{CLAIM}' FROM knowledge_documents d
-                 JOIN users u ON u.id = d.owner_id AND u.enabled
-                 WHERE d.status = 'ready' AND d.updated_at >= $1
-                   AND d.collection_id IN (SELECT collection_id FROM project_collections)
-                   AND NOT EXISTS (SELECT 1 FROM notebook_guides g WHERE g.document_id = d.id)
-                 ORDER BY d.updated_at LIMIT $2
-                 ON CONFLICT (document_id) DO NOTHING
-                 RETURNING document_id, owner_id, attempts"
-            ))
-            .bind(since)
-            .bind(room)
-            .fetch_all(pool)
-            .await?,
-        );
+    if claimed.is_some() {
+        return Ok(claimed);
     }
-    Ok(claimed)
+    // A document another replica takes at the same moment is skipped by the primary
+    // key; documents of disabled accounts wait.
+    sqlx::query_as(&format!(
+        "INSERT INTO notebook_guides (document_id, owner_id, status, attempts, claimed_until)
+         SELECT d.id, d.owner_id, 'running', 1, NOW() + INTERVAL '{CLAIM}' FROM knowledge_documents d
+         JOIN users u ON u.id = d.owner_id AND u.enabled
+         WHERE d.status = 'ready' AND d.updated_at >= $1
+           AND d.collection_id IN (SELECT collection_id FROM project_collections)
+           AND NOT EXISTS (SELECT 1 FROM notebook_guides g WHERE g.document_id = d.id)
+         ORDER BY d.updated_at LIMIT 1
+         ON CONFLICT (document_id) DO NOTHING
+         RETURNING document_id, owner_id, attempts, claimed_until"
+    ))
+    .bind(since)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Puts failed guides back in the queue, all of them or one document's, for a fresh
+/// set of tries. Returns how many.
+pub(crate) async fn try_again<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    document: Option<Uuid>,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE notebook_guides SET status = 'running', attempts = 0, error = NULL, claimed_until = NOW(), finished_at = NULL
+         WHERE status = 'failed' AND ($1::uuid IS NULL OR document_id = $1)",
+    )
+    .bind(document)
+    .execute(db)
+    .await?
+    .rows_affected())
 }
 
 /// Why a guide was not made.
@@ -114,23 +132,28 @@ impl From<sqlx::Error> for Failure {
     }
 }
 
-/// Records how a try ended: the guide, a wait before the next try, or failed.
+/// Records how a try ended: the guide, a wait before the next try, or failed. Only the
+/// try that holds the claim settles it: one whose claim ran out and was taken up again
+/// changes nothing.
 pub(crate) async fn settle(
     pool: &PgPool,
     document: Uuid,
-    attempts: i16,
+    (attempts, until): (i16, chrono::DateTime<chrono::Utc>),
     done: Result<Guide, Failure>,
 ) -> Result<(), sqlx::Error> {
     let (error, last) = match done {
         Ok(guide) => {
             sqlx::query(
                 "UPDATE notebook_guides SET status = 'ready', summary = $2, questions = $3, model = $4, error = NULL,
-                     claimed_until = NULL, finished_at = NOW() WHERE document_id = $1",
+                     claimed_until = NULL, finished_at = NOW()
+                 WHERE document_id = $1 AND status = 'running' AND attempts = $5 AND claimed_until = $6",
             )
             .bind(document)
             .bind(&guide.summary)
             .bind(&guide.questions)
             .bind(&guide.model)
+            .bind(attempts)
+            .bind(until)
             .execute(pool)
             .await?;
             return Ok(());
@@ -143,20 +166,26 @@ pub(crate) async fn settle(
     let error: String = error.chars().take(300).collect();
     if last {
         sqlx::query(
-            "UPDATE notebook_guides SET status = 'failed', error = $2, claimed_until = NULL, finished_at = NOW() WHERE document_id = $1",
+            "UPDATE notebook_guides SET status = 'failed', error = $2, claimed_until = NULL, finished_at = NOW()
+             WHERE document_id = $1 AND status = 'running' AND attempts = $3 AND claimed_until = $4",
         )
         .bind(document)
         .bind(error)
+        .bind(attempts)
+        .bind(until)
         .execute(pool)
         .await?;
     } else {
         // Waits ten minutes per try made before the next.
         sqlx::query(
-            "UPDATE notebook_guides SET error = $2, claimed_until = NOW() + make_interval(mins => 10 * $3) WHERE document_id = $1",
+            "UPDATE notebook_guides SET error = $2, claimed_until = NOW() + make_interval(mins => 10 * $3)
+             WHERE document_id = $1 AND status = 'running' AND attempts = $4 AND claimed_until = $5",
         )
         .bind(document)
         .bind(error)
         .bind(i32::from(attempts))
+        .bind(attempts)
+        .bind(until)
         .execute(pool)
         .await?;
     }
@@ -188,27 +217,24 @@ pub(crate) async fn make(
     let Some(input) = input(pool, document).await? else {
         return Err(Failure::Final("The document has no text".into()));
     };
-    let body = json!({
+    let mut body = json!({
         "model": resolved.model,
         "temperature": 0.2,
-        "max_tokens": GUIDE_TOKENS,
         "stream": false,
         "messages": [
             {"role": "system", "content": PROMPT},
             {"role": "user", "content": input},
         ],
     });
-    let response = charged(
-        pool,
-        gateway,
-        &owner,
-        &resolved.model,
-        GUIDE_TOKENS,
-        &body,
-        TIMEOUT,
-    )
-    .await
-    .map_err(Failure::Retry)?;
+    let most = think_little(&mut body, Some(&resolved.capabilities), GUIDE_TOKENS);
+    let response = charged(pool, gateway, &owner, &resolved.model, most, &body, TIMEOUT)
+        .await
+        .map_err(Failure::Retry)?;
+    // The same model would think as long again: the guide waits for another model or
+    // a person's Try again.
+    if cut_while_thinking(&response) {
+        return Err(Failure::Final(THOUGHT_TOO_LONG.into()));
+    }
     let content = response["choices"][0]["message"]["content"]
         .as_str()
         .unwrap_or("");

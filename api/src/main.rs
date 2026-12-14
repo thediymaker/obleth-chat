@@ -62,6 +62,8 @@ async fn main() -> Result<()> {
     state.decisions = obleth_chat::decisions::Decisions::new(pool.clone(), secret_key.clone());
     state.admin_gateway_url = config.admin_gateway_url;
     state.ui_url = config.ui_url;
+    state.paper_build = config.paper_build;
+    state.paper_build_unconfined = config.paper_build_unconfined;
     // One bucket holds Knowledge documents and, when set, every other file's bytes.
     let objects = obleth_chat::knowledge::ObjectStore::from_env()?;
     if objects.is_some() {
@@ -77,6 +79,7 @@ async fn main() -> Result<()> {
         objects.is_some(),
     );
     state.store = state.store.clone().with_limits(limits);
+    obleth_chat::attachments::set_memory_budget(config.upload_memory_mb);
     match obleth_chat::sandbox::SandboxConfig::from_env(&config.origin)? {
         Ok(sandbox_config) => {
             let sandboxes =
@@ -200,6 +203,11 @@ async fn main() -> Result<()> {
         state.clone(),
         state.shutdown.clone(),
     ));
+    // Routines start the runs that are due, while an administrator has them on.
+    tokio::spawn(obleth_chat::routines::run::worker(
+        state.clone(),
+        state.shutdown.clone(),
+    ));
     // Guides for new documents in projects, while a Notebook model is named.
     tokio::spawn(obleth_chat::notebook::worker(
         state.clone(),
@@ -207,6 +215,7 @@ async fn main() -> Result<()> {
     ));
     tokio::spawn(obleth_chat::retention::temporary_worker(
         state.store.clone(),
+        state.sandboxes.clone(),
         state.shutdown.clone(),
     ));
     let mut maintenance = tokio::spawn(obleth_chat::retention::worker(

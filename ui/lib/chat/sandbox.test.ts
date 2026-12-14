@@ -27,6 +27,12 @@ describe("sandboxNote", () => {
     expect(sandboxNote({ ...running, stopsAt: "2026-11-21T12:00:20Z" }, now)).toBe("Sleeps within a minute if left alone. Files are kept.");
     expect(sandboxNote({ ...running, stopsAt: null }, now)).toBe("Sleeps after 1 hour unused. Files are kept.");
   });
+  it("says how long unused files are kept only where the administrator limits it", () => {
+    expect(sandboxNote({ status: "stopped" })).toBe("Asleep: it wakes when you open a project or the assistant needs it. Files are kept.");
+    expect(sandboxNote({ status: "stopped", retentionMinutes: null })).toContain("Files are kept.");
+    expect(sandboxNote({ status: "stopped", retentionMinutes: 43200 })).toBe("Asleep: it wakes when you open a project or the assistant needs it. Files are kept for 30 days after you last use a workspace.");
+    expect(sandboxNote({ ...running, retentionMinutes: 10080 }, now)).toBe("Sleeps in 42 minutes if left alone. Files are kept for 7 days after you last use a workspace.");
+  });
   it("says what waking takes when it is not running", () => {
     expect(sandboxNote({ status: "stopped" })).toContain("wakes when you open a project");
     expect(sandboxNote({ status: "none", idleMinutes: 90 })).toBe("Starts with your first workspace, and sleeps after 1 hour 30 minutes unused.");

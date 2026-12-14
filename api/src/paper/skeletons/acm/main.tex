@@ -1,0 +1,57 @@
+\documentclass[sigconf]{acmart}
+
+% No ACM rights block or reference format line until the paper is accepted.
+\setcopyright{none}
+\settopmatter{printacmref=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+
+\begin{document}
+
+\title{Title of the paper}
+
+\author{First Author}
+\affiliation{%
+  \institution{Institution}
+  \city{City}
+  \country{Country}}
+\email{first@example.com}
+
+\author{Second Author}
+\affiliation{%
+  \institution{Institution}
+  \city{City}
+  \country{Country}}
+\email{second@example.com}
+
+\begin{abstract}
+One paragraph that says what was done, how, and what was found.
+\end{abstract}
+
+\keywords{first keyword, second keyword}
+
+\maketitle
+
+\section{Introduction}
+Say what the question is and why it matters. Papers are written in
+\LaTeX{}~\cite{lamport1994latex}.
+
+\section{Method}
+Describe what was run and how, in enough detail to repeat it.
+
+\section{Results}
+Report what was measured. A figure goes in like this:
+% \begin{figure}[t]
+%   \centering
+%   \includegraphics[width=\linewidth]{figures/plot.png}
+%   \caption{What the figure shows.}
+%   \Description{A sentence describing the figure for readers who cannot see it.}
+%   \label{fig:plot}
+% \end{figure}
+
+\section{Conclusion}
+Say what the results mean and what comes next.
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{refs}
+
+\end{document}

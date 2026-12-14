@@ -297,7 +297,11 @@ async fn commit(
         .text();
     let body: String = body
         .lines()
-        .filter(|l| !l.starts_with("Obleth-Chat:") && !l.starts_with("Obleth-Turn:"))
+        .filter(|l| {
+            !l.starts_with("Obleth-Chat:")
+                && !l.starts_with("Obleth-Turn:")
+                && !l.starts_with("Obleth-Paper:")
+        })
         .collect::<Vec<_>>()
         .join("\n")
         .trim()

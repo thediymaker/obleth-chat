@@ -1,7 +1,7 @@
 import { test } from "vitest";
 import assert from "node:assert/strict";
 import { markdown } from "@/lib/chat/markdown";
-import { loadMath, loadHighlight, parseDelimited, svgImage, languageOf } from "@/lib/chat/rendered";
+import { loadMath, loadHighlight, parseDelimited, svgImage, languageOf, moleculesOf } from "@/lib/chat/rendered";
 
 // The libraries load in the tests that need them, so the first tests see the page as
 // it is before any reply has asked for one.
@@ -38,6 +38,22 @@ test('a diagram is drawn only once its block is closed', () => {
   // A block's source can't escape its code.
   const hostile = markdown('```mermaid\n</code></pre><img src=x onerror=alert(1)>\n```');
   assert.doesNotMatch(hostile, /<img src=x/);
+});
+
+test("a molecule's name may follow on the next line, and a line that is neither leaves the others drawn", async () => {
+  const SmilesDrawer = (await import('smiles-drawer')).default;
+  const parse = (smiles: string) => new Promise<unknown>((resolve, reject) => SmilesDrawer.parse(smiles, resolve, reject));
+  const read = async (source: string) => {
+    const { molecules, failed } = await moleculesOf(source.split('\n'), parse);
+    return { molecules: molecules.map((m) => [m.smiles, m.name]), failed: failed.map((f) => f.line) };
+  };
+  assert.deepEqual(await read('C=C(C)C=C isoprene\nCC(=C)C=O'), { molecules: [['C=C(C)C=C', 'isoprene'], ['CC(=C)C=O', '']], failed: [] });
+  assert.deepEqual(await read('C=C(C)C=C\nIsoprene — emitted by trees\nCC(=C)C=O\nMethacrolein (MACR)'), {
+    molecules: [['C=C(C)C=C', 'Isoprene — emitted by trees'], ['CC(=C)C=O', 'Methacrolein (MACR)']],
+    failed: [],
+  });
+  // Two SMILES lines are two molecules; a line that is no SMILES after a named one is left out.
+  assert.deepEqual(await read('CCO ethanol\nnot a molecule\nCO'), { molecules: [['CCO', 'ethanol'], ['CO', '']], failed: ['not a molecule'] });
 });
 
 test('CSV and TSV blocks become tables', () => {

@@ -42,8 +42,6 @@ const KEY_MARKER: &str = "oba_";
 const MAX_KEYS: i64 = 10;
 /// A run that takes longer is stopped and recorded as failed.
 const RUN_TIMEOUT: Duration = Duration::from_secs(300);
-/// Runs are kept this long, with their inputs and trace, to see what went wrong.
-const KEEP_RUN_DAYS: i32 = 7;
 /// Calls running at once on this replica, across every app.
 static CALLS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(16));
 
@@ -454,13 +452,6 @@ async fn execute(
             .bind(&trace)
             .execute(pool)
             .await?;
-        sqlx::query(
-            "DELETE FROM app_runs WHERE app_id = $1 AND started_at < NOW() - make_interval(days => $2)",
-        )
-        .bind(&app_id)
-        .bind(KEEP_RUN_DAYS)
-        .execute(pool)
-        .await?;
         Ok::<_, ApiError>(Outcome {
             id: run,
             status,
@@ -653,7 +644,9 @@ async fn page(
 
 const MAX_MESSAGE_CHARS: usize = 20_000;
 const MAX_TURNS: usize = 40;
-const MAX_HISTORY_BYTES: usize = 200_000;
+// Under the 128 KiB request body limit, with room for the message, so the trim
+// below is what shortens a long conversation rather than a refused request.
+const MAX_HISTORY_BYTES: usize = 96 * 1024;
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]

@@ -1,0 +1,2 @@
+warning: accessing absolute path `/workspace/secret.txt`; build may not be reproducible in other environments
+warning: accessing absolute path `/etc/passwd`; build may not be reproducible in other environments

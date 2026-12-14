@@ -33,7 +33,9 @@ password=${ADMIN_PASSWORD:-local-test-password-1}
 echo "$ui_port" >"$state/ui.port"
 podman run -d --rm --name "chat-dev-$name" -e POSTGRES_USER=obleth -e POSTGRES_PASSWORD=obleth \
   -p "127.0.0.1:$db_port:5432" docker.io/pgvector/pgvector:0.8.7-pg17-trixie </dev/null >/dev/null 2>&1
-for _ in $(seq 30); do podman exec "chat-dev-$name" pg_isready -U obleth >/dev/null 2>&1 && break; sleep 1; done
+# Waits up to $1 seconds for the rest of the line to succeed.
+ready() { local n=$1; shift; for _ in $(seq "$n"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
+ready 30 podman exec "chat-dev-$name" pg_isready -U obleth || { echo "Postgres did not start" >&2; exit 1; }
 bin=${OBLETH_CHAT_BIN:-}
 if [ -z "$bin" ]; then
   (cd "$root" && cargo build --locked --quiet)
@@ -47,5 +49,7 @@ OBLETH_CHAT_BRANDING_DIR="$root/branding" \
   setsid nohup "$bin" </dev/null >"$state/api.log" 2>&1 &
 echo $! >"$state/api.pid"
 (cd "$here" && OBLETH_CHAT_API_URL="http://127.0.0.1:$api_port" NEXT_TELEMETRY_DISABLED=1 setsid nohup npx next dev --port "$ui_port" --hostname 127.0.0.1 </dev/null >"$state/ui.log" 2>&1 & echo $! >"$state/ui.pid")
-for _ in $(seq 60); do curl -sf "http://127.0.0.1:$ui_port/activate/check" >/dev/null 2>&1 && break; sleep 1; done
+# Up means the API answers with its database, and the interface answers through to it.
+ready 120 curl -sf "http://127.0.0.1:$api_port/readyz" || { echo "the API did not become ready: see $state/api.log" >&2; exit 1; }
+ready 120 curl -sf "http://127.0.0.1:$ui_port/activate/check" || { echo "the interface did not answer: see $state/ui.log" >&2; exit 1; }
 echo "up: http://127.0.0.1:$ui_port (admin / \$ADMIN_PASSWORD); logs in $state"

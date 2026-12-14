@@ -57,7 +57,10 @@ pub struct SandboxConfig {
     pub preview_scheme: String,
     pub chat_origin: String,
     pub idle: Duration,
-    pub retention: Duration,
+    /// How long after its last use a person's volume, and their browser profile, is
+    /// deleted. `None`, the default, keeps every volume: Chat deletes one only where an
+    /// administrator set a time.
+    pub retention: Option<Duration>,
 }
 
 /// The server is not set up for workspaces.
@@ -143,7 +146,8 @@ impl SandboxConfig {
             preview_domain,
             preview_suffix,
             idle: minutes("OBLETH_CHAT_SANDBOX_IDLE_MINUTES", 60)?,
-            retention: minutes("OBLETH_CHAT_SANDBOX_RETENTION_MINUTES", 60 * 24 * 7)?,
+            retention: number("OBLETH_CHAT_SANDBOX_RETENTION_MINUTES", 5..=60 * 24 * 3650)?
+                .map(|minutes: u64| Duration::from_secs(minutes * 60)),
         }))
     }
 }
@@ -184,6 +188,22 @@ impl Sandbox {
     }
     pub fn dir(&self) -> String {
         format!("/workspace/{}", self.slug)
+    }
+}
+
+/// A person's workspace pod on its own, for work that belongs to none of their chats.
+#[derive(Clone, Debug)]
+pub struct OwnPod {
+    pub id: Uuid,
+    pub owner_id: Uuid,
+    pub slug: String,
+    /// Size of the whole workspace volume when last measured.
+    pub disk_bytes: Option<i64>,
+}
+
+impl OwnPod {
+    pub fn name(&self) -> String {
+        pod_name(&self.slug)
     }
 }
 
@@ -243,6 +263,8 @@ struct Inner {
     /// The last reading of every pod's CPU and memory, kept a few seconds so that many
     /// open pages ask the cluster once between them.
     usage: tokio::sync::Mutex<Option<(Instant, PodUsage)>>,
+    /// Volumes without a record that the log already named, so each is named once.
+    unknown_volumes: Mutex<std::collections::HashSet<String>>,
 }
 
 /// CPU in millicores and memory in bytes, by pod name.
@@ -271,6 +293,7 @@ impl Sandboxes {
                 grants: std::sync::OnceLock::new(),
                 password_sessions: std::sync::atomic::AtomicBool::new(true),
                 usage: tokio::sync::Mutex::default(),
+                unknown_volumes: Mutex::default(),
             }),
         })
     }
@@ -331,10 +354,74 @@ impl Sandboxes {
             .await?;
         Ok(true)
     }
+
+    /// After some of the owner's chats were deleted, stops what was theirs alone: their
+    /// projects' dev servers, and their folders go as `tools::forget_deleted` takes them.
+    /// When no chat has a workspace in the pod any more and no paper builds there, the pod
+    /// stops as going idle does; the volume and its files stay.
+    pub async fn chats_deleted(&self, owner: Uuid) -> Result<()> {
+        let pool = &self.inner.pool;
+        let pod: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT id,slug FROM sandbox_pods WHERE owner_id=$1 AND status IN ('starting','running','error')",
+        )
+        .bind(owner)
+        .fetch_optional(pool)
+        .await?;
+        let Some((id, slug)) = pod else {
+            return Ok(());
+        };
+        let left = sqlx::query_as::<_, Sandbox>(&format!("{SELECT} WHERE s.pod_id=$1 LIMIT 1"))
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+        if let Some(sandbox) = left {
+            if sandbox.status == "running" {
+                tools::forget_deleted(self, &sandbox).await;
+            }
+            return Ok(());
+        }
+        // Marked stopped first, and only while still empty and unused by a paper build,
+        // so a workspace created or a build begun meanwhile keeps the pod. The stop stays
+        // owed until the cluster took it, for the reconciler to retry.
+        let stopped: i64 = sqlx::query_scalar(
+            "WITH p AS (UPDATE sandbox_pods SET status='stopped',pod_ip=NULL,stop_owed=TRUE WHERE id=$1 \
+             AND NOT EXISTS (SELECT 1 FROM sandboxes WHERE pod_id=$1) \
+             AND NOT EXISTS (SELECT 1 FROM paper_builds WHERE owner_id=$2 AND status='running' AND claimed_until>NOW()) \
+             RETURNING id) SELECT COUNT(*) FROM p",
+        )
+        .bind(id)
+        .bind(owner)
+        .fetch_one(pool)
+        .await?;
+        if stopped > 0 {
+            self.stop_emptied(id, &slug).await?;
+        }
+        Ok(())
+    }
+
+    /// Finishes stopping a pod no chat has a workspace in any more: removes the folders
+    /// of deleted chats while the pod still runs, then deletes the pod. The stop stays
+    /// owed if the delete fails; a folder not removed stays on the list for the next start.
+    async fn stop_emptied(&self, id: Uuid, slug: &str) -> Result<()> {
+        self.prune(id, slug).await;
+        self.inner.kube.delete("pods", &pod_name(slug)).await?;
+        sqlx::query("UPDATE sandbox_pods SET stop_owed=FALSE WHERE id=$1 AND status='stopped'")
+            .bind(id)
+            .execute(&self.inner.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Whether the owner's workspace holds more than its storage size.
     pub fn full(&self, sandbox: &Sandbox) -> bool {
         sandbox
             .disk_bytes
+            .is_some_and(|used| used as u64 > self.inner.config.disk_limit)
+    }
+
+    /// Whether the person's workspace holds more than its storage size.
+    pub fn pod_full(&self, pod: &OwnPod) -> bool {
+        pod.disk_bytes
             .is_some_and(|used| used as u64 > self.inner.config.disk_limit)
     }
 
@@ -370,6 +457,32 @@ impl Sandboxes {
                 .fetch_all(&self.inner.pool)
                 .await?,
         )
+    }
+
+    /// The folders on this pod's volume whose workspace record Chat deleted, with
+    /// its chat or on its own. They are the only folders Chat removes: one that has
+    /// no record, as after restoring an older database backup, is left where it is.
+    pub(crate) async fn released_folders(&self, pod: Uuid) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT r.slug FROM sandbox_folders_released r WHERE r.pod_id=$1 \
+             AND NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.slug=r.slug) ORDER BY r.slug",
+        )
+        .bind(pod)
+        .fetch_all(&self.inner.pool)
+        .await?)
+    }
+
+    /// Forgets released folders once they are off the volume.
+    pub(crate) async fn folders_removed(&self, pod: Uuid, slugs: &[String]) {
+        if let Err(error) =
+            sqlx::query("DELETE FROM sandbox_folders_released WHERE pod_id=$1 AND slug=ANY($2)")
+                .bind(pod)
+                .bind(slugs)
+                .execute(&self.inner.pool)
+                .await
+        {
+            tracing::warn!("could not forget removed workspace folders: {error}");
+        }
     }
 
     pub fn allowed(&self, user: &Identity) -> bool {
@@ -582,36 +695,93 @@ impl Sandboxes {
     /// Returns a running sandbox with a current pod address, creating or replacing
     /// the owner's pod as needed. The volume keeps /workspace across pod restarts.
     pub async fn ensure_running(&self, sandbox: &Sandbox) -> Result<Sandbox, String> {
-        let result = self.start(sandbox).await;
+        self.run_pod(sandbox.pod_id, &sandbox.pod_slug).await?;
+        self.by_id(sandbox.id)
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| "The workspace was deleted".to_string())
+    }
+
+    /// The person's own pod, running, for work of theirs that belongs to no chat, such
+    /// as building a paper: their pod record is made when they never had one, and the
+    /// pod is started or replaced as for a chat. It counts as use, so the idle stop
+    /// waits. Work in it keeps to a folder that is no chat's.
+    pub async fn own_pod(&self, owner: Uuid) -> Result<OwnPod, ApiError> {
+        let pool = &self.inner.pool;
+        sqlx::query("INSERT INTO sandbox_pods(id,owner_id,slug) VALUES($1,$2,$3) ON CONFLICT (owner_id) DO NOTHING")
+            .bind(Uuid::new_v4())
+            .bind(owner)
+            .bind(new_slug())
+            .execute(pool)
+            .await?;
+        let (id, slug): (Uuid, String) =
+            sqlx::query_as("SELECT id,slug FROM sandbox_pods WHERE owner_id=$1")
+                .bind(owner)
+                .fetch_one(pool)
+                .await?;
+        self.run_pod(id, &slug).await.map_err(ApiError::upstream)?;
+        let disk_bytes: Option<i64> =
+            sqlx::query_scalar("SELECT disk_bytes FROM sandbox_pods WHERE id=$1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await?
+                .flatten();
+        Ok(OwnPod {
+            id,
+            owner_id: owner,
+            slug,
+            disk_bytes,
+        })
+    }
+
+    /// Marks the person's pod used now, for work that runs a while.
+    pub async fn touch_pod(&self, pod: &OwnPod) {
+        let _ = sqlx::query("UPDATE sandbox_pods SET last_used_at=NOW() WHERE id=$1")
+            .bind(pod.id)
+            .execute(&self.inner.pool)
+            .await;
+    }
+
+    /// Runs `argv` in the person's pod, keeping up to `limit` bytes per stream.
+    pub async fn exec_pod(
+        &self,
+        pod: &OwnPod,
+        argv: &[&str],
+        stdin: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<kube::ExecOutput> {
+        self.inner
+            .kube
+            .exec_limited(&pod.name(), argv, stdin, limit)
+            .await
+    }
+
+    /// Starts the pod of record `pod` when it is not running, and records the outcome.
+    async fn run_pod(&self, pod: Uuid, slug: &str) -> Result<(), String> {
+        let result = self.start(pod, slug).await;
         let pool = &self.inner.pool;
         match result {
             Ok((ip, created)) => {
-                let _ = sqlx::query("UPDATE sandbox_pods SET status='running',pod_ip=$2,error_message=NULL,last_used_at=NOW() WHERE id=$1")
-                    .bind(sandbox.pod_id).bind(&ip).execute(pool).await;
-                let current = self
-                    .by_id(sandbox.id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .ok_or_else(|| "The workspace was deleted".to_string())?;
+                let _ = sqlx::query("UPDATE sandbox_pods SET status='running',pod_ip=$2,error_message=NULL,last_used_at=NOW(),stop_owed=FALSE WHERE id=$1")
+                    .bind(pod).bind(&ip).execute(pool).await;
                 if created {
-                    self.prune(&current).await;
+                    self.prune(pod, slug).await;
                 }
-                Ok(current)
+                Ok(())
             }
             Err(error) => {
                 let message: String = format!("{error:#}").chars().take(500).collect();
-                tracing::warn!(sandbox=%sandbox.id, "workspace did not start: {message}");
-                let message = if message.contains("exceeded quota") || message.contains(SLOTS_FULL)
-                {
-                    "All workspace slots are in use right now. Try again in a few minutes.".into()
-                } else {
-                    message
+                tracing::warn!(pod=%pod, "workspace did not start: {message}");
+                let message = match refusal(&message) {
+                    Some(Refusal::Storage) => "There is no storage left for another workspace volume. This will not clear by waiting: an administrator needs to raise the storage quota or remove volumes nobody needs.".into(),
+                    Some(Refusal::Slots) => "All workspace slots are in use right now. Try again in a few minutes.".into(),
+                    None => message,
                 };
                 let _ = sqlx::query(
                     "UPDATE sandbox_pods SET status='error',error_message=$2 WHERE id=$1",
                 )
-                .bind(sandbox.pod_id)
+                .bind(pod)
                 .bind(&message)
                 .execute(pool)
                 .await;
@@ -620,35 +790,29 @@ impl Sandboxes {
         }
     }
 
-    /// Removes project folders whose conversation was deleted while the pod was away.
-    async fn prune(&self, sandbox: &Sandbox) {
-        let known: Vec<String> =
-            match sqlx::query_scalar("SELECT slug FROM sandboxes WHERE pod_id=$1")
-                .bind(sandbox.pod_id)
-                .fetch_all(&self.inner.pool)
-                .await
-            {
-                Ok(known) => known,
-                Err(_) => return,
-            };
-        let script = "cd /workspace || exit 0; for d in *; do \
-            case \"$d\" in *[!a-z0-9]*) continue;; esac; [ ${#d} -eq 16 ] && [ -d \"$d\" ] || continue; \
-            case \" $1 \" in *\" $d \"*) ;; *) rm -rf -- \"$d\";; esac; done; \
-            for r in .obleth-checkpoints/*.git; do [ -d \"$r\" ] || continue; d=${r#.obleth-checkpoints/}; d=${d%.git}; \
-            case \" $1 \" in *\" $d \"*) ;; *) rm -rf -- \"$r\";; esac; done";
-        let known = known.join(" ");
-        if let Err(error) = self
-            .exec(sandbox, &["sh", "-c", script, "sh", &known], None)
-            .await
-        {
-            tracing::warn!("could not prune workspace folders: {error:#}");
+    /// Removes the folders of workspaces that were deleted while the pod was away.
+    async fn prune(&self, pod: Uuid, slug: &str) {
+        let released = match self.released_folders(pod).await {
+            Ok(released) if !released.is_empty() => released,
+            _ => return,
+        };
+        let mut argv = vec!["sh", "-c", tools::REMOVE_FOLDERS, "sh"];
+        argv.extend(released.iter().map(String::as_str));
+        match self.inner.kube.exec(&pod_name(slug), &argv, None).await {
+            Ok(output) if output.exit_code == Some(0) => {
+                self.folders_removed(pod, &released).await;
+            }
+            Ok(_) => tracing::warn!("could not remove the folders of deleted workspaces"),
+            Err(error) => {
+                tracing::warn!("could not remove the folders of deleted workspaces: {error:#}");
+            }
         }
     }
 
     /// Returns the pod address, and whether this call created the pod.
-    async fn start(&self, sandbox: &Sandbox) -> Result<(String, bool)> {
+    async fn start(&self, pod: Uuid, slug: &str) -> Result<(String, bool)> {
         let kube = &self.inner.kube;
-        let name = sandbox.pod_name();
+        let name = pod_name(slug);
         if let Some(pod) = kube.get("pods", &name).await? {
             match pod_state(&pod) {
                 PodState::Ready(ip) => return Ok((ip, false)),
@@ -659,20 +823,22 @@ impl Sandboxes {
                 PodState::Pending => {}
             }
         }
-        sqlx::query("UPDATE sandbox_pods SET status='starting',error_message=NULL,starting_since=NOW() WHERE id=$1")
-            .bind(sandbox.pod_id)
+        // A record the retention released meanwhile is not started: its volume is
+        // being deleted, and a new one would be deleted with it.
+        let starting = sqlx::query("UPDATE sandbox_pods SET status='starting',error_message=NULL,starting_since=NOW(),stop_owed=FALSE WHERE id=$1")
+            .bind(pod)
             .execute(&self.inner.pool)
-            .await?;
-        kube.create(
-            "persistentvolumeclaims",
-            &self.volume_manifest(&sandbox.pod_slug),
-        )
-        .await?;
+            .await?
+            .rows_affected();
+        if starting == 0 {
+            bail!("the workspace was removed for being unused. Try again");
+        }
+        create_volume(kube, &self.volume_manifest(slug)).await?;
         create_pod(
             &self.inner.pool,
             kube,
             self.inner.config.slots,
-            &self.pod_manifest(&sandbox.pod_slug),
+            &self.pod_manifest(slug),
         )
         .await?;
         for _ in 0..180 {
@@ -711,7 +877,8 @@ impl Sandboxes {
     }
 
     /// obleth.io/pod names the owner's pod record. Objects that carry the earlier
-    /// per-conversation obleth.io/sandbox label instead are retired by the reconciler.
+    /// per-conversation obleth.io/sandbox label instead have no record: the reconciler
+    /// removes such pods and leaves such volumes.
     fn labels(slug: &str) -> Value {
         json!({"app.kubernetes.io/managed-by":"obleth-chat","app.kubernetes.io/name":"obleth-sandbox","obleth.io/pod":slug})
     }
@@ -822,8 +989,9 @@ impl Sandboxes {
         Ok(())
     }
 
-    /// Deletes a conversation's project, and the owner's pod and volume with it when
-    /// it was the last one.
+    /// Deletes a conversation's project: its folder and its checkpoints, at once while
+    /// the pod runs and otherwise the next time it does. The owner's volume stays, with
+    /// everything else in it, and their pod stops when no chat has a workspace left.
     pub async fn destroy(&self, sandbox: &Sandbox) -> Result<()> {
         if sandbox.status == "running" {
             tools::stop_server(self, sandbox).await;
@@ -831,40 +999,37 @@ impl Sandboxes {
             self.exec(sandbox, &["sh", "-c", script, "sh", &sandbox.slug], None)
                 .await?;
         }
-        let pool = &self.inner.pool;
         sqlx::query("DELETE FROM sandboxes WHERE id=$1")
             .bind(sandbox.id)
-            .execute(pool)
-            .await?;
-        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sandboxes WHERE pod_id=$1")
-            .bind(sandbox.pod_id)
-            .fetch_one(pool)
-            .await?;
-        if remaining == 0 {
-            self.destroy_pod(sandbox.pod_id, &sandbox.pod_slug).await?;
-        }
-        Ok(())
-    }
-
-    async fn destroy_pod(&self, id: Uuid, slug: &str) -> Result<()> {
-        let name = pod_name(slug);
-        self.inner.kube.delete("pods", &name).await?;
-        self.inner
-            .kube
-            .delete("persistentvolumeclaims", &name)
-            .await?;
-        sqlx::query("DELETE FROM sandbox_pods WHERE id=$1")
-            .bind(id)
             .execute(&self.inner.pool)
             .await?;
+        self.chats_deleted(sandbox.owner_id).await
+    }
+
+    /// Releases a person's pod record past the retention an administrator set, only
+    /// while it is still unused that long, not starting or running, and no paper build
+    /// holds it, all in one statement so a wake that began meanwhile keeps it. Deleting
+    /// the record commits its release, and the reconciler removes the pod and volume
+    /// from that record.
+    async fn expire_pod(&self, id: Uuid, retention: Duration) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM sandbox_pods p WHERE id=$1 \
+             AND last_used_at<NOW()-make_interval(secs=>$2) \
+             AND status NOT IN ('starting','running') \
+             AND NOT EXISTS (SELECT 1 FROM paper_builds WHERE owner_id=p.owner_id AND status='running' AND claimed_until>NOW())",
+        )
+        .bind(id)
+        .bind(retention.as_secs() as f64)
+        .execute(&self.inner.pool)
+        .await?;
         Ok(())
     }
 
     /// One replica at a time: stop idle dev servers and idle pods (keeping their
-    /// volumes), remove volumes past retention, measure disks, mark records stopped
+    /// volumes), remove volumes past the retention when one is set, measure disks, mark records stopped
     /// whose pod is gone or moved, settle starts whose replica stopped before they
-    /// finished, and delete cluster objects whose pod record no
-    /// longer exists. The transaction only holds the lock: writes go through the pool
+    /// finished, and delete pods without a record and the volumes of records Chat
+    /// deleted. The transaction only holds the lock: writes go through the pool
     /// and commit at once, because `stop_stale` and the pod check update the same rows
     /// on other connections and would otherwise wait on this transaction for good.
     async fn reconcile(&self) -> Result<()> {
@@ -880,21 +1045,32 @@ impl Sandboxes {
         }
         let kube = &self.inner.kube;
         let idle = self.inner.config.idle.as_secs() as f64;
-        let retention = self.inner.config.retention.as_secs() as f64;
-        let expired: Vec<(Uuid, String)> = sqlx::query_as(
-            "SELECT id,slug FROM sandbox_pods WHERE last_used_at<NOW()-make_interval(secs=>$1)",
-        )
-        .bind(retention)
-        .fetch_all(&mut *tx)
-        .await?;
-        for (id, slug) in expired {
-            self.destroy_pod(id, &slug).await?;
+        if let Some(retention) = self.inner.config.retention {
+            let expired: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM sandbox_pods WHERE last_used_at<NOW()-make_interval(secs=>$1)",
+            )
+            .bind(retention.as_secs() as f64)
+            .fetch_all(&mut *tx)
+            .await?;
+            for id in expired {
+                self.expire_pod(id, retention).await?;
+            }
         }
         let idle_pods: Vec<(Uuid, String)> = sqlx::query_as("SELECT id,slug FROM sandbox_pods WHERE status IN ('running','error') AND last_used_at<NOW()-make_interval(secs=>$1)")
             .bind(idle).fetch_all(&mut *tx).await?;
         for (id, slug) in idle_pods {
             kube.delete("pods", &pod_name(&slug)).await?;
             sqlx::query(STOPPED).bind(id).execute(pool).await?;
+        }
+        // Stops of emptied pods whose delete did not go through: still stopped, not started since.
+        let owed: Vec<(Uuid, String)> =
+            sqlx::query_as("SELECT id,slug FROM sandbox_pods WHERE stop_owed AND status='stopped'")
+                .fetch_all(&mut *tx)
+                .await?;
+        for (id, slug) in owed {
+            if let Err(error) = self.stop_emptied(id, &slug).await {
+                tracing::warn!(pod=%id, "could not stop an emptied workspace pod: {error:#}");
+            }
         }
         let idle_servers = sqlx::query_as::<_, Sandbox>(&format!("{SELECT} WHERE p.status='running' AND s.preview_port IS NOT NULL AND s.last_used_at<NOW()-make_interval(secs=>$1)"))
             .bind(SERVER_IDLE.as_secs() as f64).fetch_all(&mut *tx).await?;
@@ -936,28 +1112,73 @@ impl Sandboxes {
                 None => settle.execute(pool).await?,
             };
         }
-        let known: Vec<String> = sqlx::query_scalar("SELECT slug FROM sandbox_pods")
-            .fetch_all(&mut *tx)
-            .await?;
+        let mut objects = Vec::new();
         for kind in ["pods", "persistentvolumeclaims"] {
-            for object in kube
-                // Browser pods share the labels for network policy but are not workspaces.
+            // Browser pods share the labels for network policy but are not workspaces.
+            let items = kube
                 .list(
                     kind,
                     "app.kubernetes.io/managed-by=obleth-chat,!obleth.io/browser",
                 )
-                .await?
-            {
+                .await?;
+            objects.push((kind, items));
+        }
+        // Read after listing: a record is made before its pod and volume, so one the list
+        // shows is on record here, however new it is.
+        let known: Vec<String> = sqlx::query_scalar("SELECT slug FROM sandbox_pods")
+            .fetch_all(&mut *tx)
+            .await?;
+        // Volumes whose record Chat deleted: with the account, or by the retention.
+        let released: Vec<String> = sqlx::query_scalar("SELECT slug FROM sandbox_volumes_released")
+            .fetch_all(&mut *tx)
+            .await?;
+        // A folder released on a volume whose record went needs no record of its own:
+        // the volume goes as a whole.
+        sqlx::query("DELETE FROM sandbox_folders_released r WHERE NOT EXISTS (SELECT 1 FROM sandbox_pods p WHERE p.id=r.pod_id)")
+            .execute(pool)
+            .await?;
+        let mut listed: Vec<String> = Vec::new();
+        for (kind, items) in objects {
+            for object in items {
                 let labels = object.pointer("/metadata/labels");
                 let slug = labels
                     .and_then(|l| l.get("obleth.io/pod"))
                     .and_then(Value::as_str);
-                let name = object.pointer("/metadata/name").and_then(Value::as_str);
-                let orphan = slug.is_none_or(|slug| !known.iter().any(|k| k == slug));
-                if let (true, Some(name)) = (orphan, name) {
+                let Some(name) = object.pointer("/metadata/name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if kind == "persistentvolumeclaims" {
+                    listed.extend(slug.map(str::to_owned));
+                }
+                if slug.is_some_and(|slug| known.iter().any(|k| k == slug)) {
+                    continue;
+                }
+                // A pod holds nothing. A volume holds a person's files: it goes only when
+                // Chat recorded that its record went, and is otherwise left where it is.
+                if kind == "pods" || slug.is_some_and(|slug| released.iter().any(|r| r == slug)) {
                     kube.delete(kind, name).await?;
+                } else if self
+                    .inner
+                    .unknown_volumes
+                    .lock()
+                    .unwrap()
+                    .insert(name.to_owned())
+                {
+                    tracing::warn!(
+                            volume = name,
+                            "a workspace volume has no record in Chat's database and was left alone; delete it by hand if nobody needs its files"
+                        );
                 }
             }
+        }
+        // A released volume that is gone, or was never made, needs no record any more.
+        // One still listed keeps it until its deletion went through, and a new one stays
+        // an hour, for a volume the cluster was still making when its record went.
+        for slug in released.iter().filter(|slug| !listed.contains(slug)) {
+            sqlx::query("DELETE FROM sandbox_volumes_released WHERE slug=$1 AND released_at<NOW()-INTERVAL '1 hour'")
+                .bind(slug)
+                .execute(pool)
+                .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -1074,6 +1295,71 @@ pub(crate) fn release_image(name: &str) -> String {
 
 /// Part of the error when every slot is taken; callers turn it into advice to wait.
 pub(crate) const SLOTS_FULL: &str = "every workspace slot is in use";
+/// Part of the error when the storage quota has no room for another volume.
+pub(crate) const STORAGE_FULL: &str = "the storage quota has no room for another volume";
+
+/// Why the cluster refused a start: storage stays full until an administrator acts,
+/// while running pods free their slots as they stop.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Refusal {
+    Storage,
+    Slots,
+}
+
+pub(crate) fn refusal(message: &str) -> Option<Refusal> {
+    let quota = message.contains("exceeded quota");
+    if message.contains(STORAGE_FULL)
+        || (quota
+            && (message.contains("requests.storage")
+                || message.contains("persistentvolumeclaims=")))
+    {
+        Some(Refusal::Storage)
+    } else if quota || message.contains(SLOTS_FULL) {
+        Some(Refusal::Slots)
+    } else {
+        None
+    }
+}
+
+/// Creates the volume `manifest` names unless it exists. Before a new one, a quota Chat
+/// may read that has no room for it refuses here, so the cause is named before anything
+/// is made; the cluster enforces the quota either way, also where Chat may not read it.
+pub(crate) async fn create_volume(kube: &Kube, manifest: &Value) -> Result<()> {
+    let name = manifest
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if kube.get("persistentvolumeclaims", name).await?.is_some() {
+        return Ok(());
+    }
+    let bytes = manifest
+        .pointer("/spec/resources/requests/storage")
+        .and_then(Value::as_str)
+        .and_then(quantity_bytes)
+        .unwrap_or(0);
+    if let Ok(quotas) = kube.list("resourcequotas", "").await {
+        if quotas.iter().any(|quota| !volume_fits(quota, bytes)) {
+            bail!("{STORAGE_FULL}");
+        }
+    }
+    kube.create("persistentvolumeclaims", manifest).await
+}
+
+/// Whether a quota leaves room for one more volume of `bytes`. A limit it does not set,
+/// or reports in a form not read here, leaves room.
+fn volume_fits(quota: &Value, bytes: u64) -> bool {
+    let left = |key: &str| {
+        let read = |side: &str| {
+            quota
+                .pointer(&format!("/status/{side}/{key}"))
+                .and_then(Value::as_str)
+                .and_then(quantity_bytes)
+        };
+        Some(read("hard")?.saturating_sub(read("used").unwrap_or(0)))
+    };
+    left("requests.storage").is_none_or(|left| left >= bytes)
+        && left("persistentvolumeclaims").is_none_or(|left| left >= 1)
+}
 
 /// Creates a workspace or browser pod unless `slots` of Chat's pods already run.
 /// Replicas take turns, so together they never go over.
@@ -1231,8 +1517,8 @@ async fn list(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<Valu
 }
 
 /// The person's own workspace pod now: whether it runs, the CPU and memory it uses
-/// against what it may, the disk its files take, and when it sleeps if left alone.
-/// Numbers are missing when the pod is not running or the cluster keeps no metrics.
+/// against what it may, the disk its files take, when it sleeps if left alone, and
+/// how long an unused volume is kept where that is limited. Numbers are missing when the pod is not running or the cluster keeps no metrics.
 async fn usage(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let (sandboxes, user) = manager(&s, &headers, false).await?;
     let config = sandboxes.config();
@@ -1248,10 +1534,15 @@ async fn usage(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<Val
         "diskBytes": config.disk_limit,
     });
     let idle_minutes = config.idle.as_secs() / 60;
+    // Null unless an administrator set a time after which an unused volume is deleted.
+    let retention_minutes = config.retention.map(|r| r.as_secs() / 60);
     let Some((slug, status, last_used, disk)) = pod else {
-        return Ok(Json(
-            json!({"status": "none", "limits": limits, "idleMinutes": idle_minutes}),
-        ));
+        return Ok(Json(json!({
+            "status": "none",
+            "limits": limits,
+            "idleMinutes": idle_minutes,
+            "retentionMinutes": retention_minutes,
+        })));
     };
     let running = status == "running";
     let used = if running {
@@ -1266,6 +1557,7 @@ async fn usage(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<Val
         "diskBytes": disk,
         "limits": limits,
         "idleMinutes": idle_minutes,
+        "retentionMinutes": retention_minutes,
         "lastUsedAt": last_used,
         "stopsAt": running.then(|| last_used + chrono::Duration::from_std(config.idle).unwrap_or_default()),
     })))
@@ -1691,6 +1983,39 @@ mod tests {
     }
 
     #[test]
+    fn a_full_storage_quota_is_told_apart_from_full_slots() {
+        let storage = "Kubernetes refused to create persistentvolumeclaims: persistentvolumeclaims \"sbx-a\" is forbidden: exceeded quota: workspaces, requested: requests.storage=10Gi, used: requests.storage=200Gi, limited: requests.storage=200Gi";
+        assert_eq!(refusal(storage), Some(Refusal::Storage));
+        let count = "forbidden: exceeded quota: workspaces, requested: persistentvolumeclaims=1, used: persistentvolumeclaims=40, limited: persistentvolumeclaims=40";
+        assert_eq!(refusal(count), Some(Refusal::Storage));
+        assert_eq!(refusal(STORAGE_FULL), Some(Refusal::Storage));
+        let pods = "pods \"sbx-a\" is forbidden: exceeded quota: workspaces, requested: pods=1,requests.ephemeral-storage=1Gi, used: pods=8, limited: pods=8";
+        assert_eq!(refusal(pods), Some(Refusal::Slots));
+        assert_eq!(refusal(SLOTS_FULL), Some(Refusal::Slots));
+        assert_eq!(refusal("the workspace pod exited"), None);
+    }
+
+    #[test]
+    fn a_volume_fits_only_where_the_quota_has_room() {
+        let quota = |used: &str, claims: &str| {
+            serde_json::json!({"status": {
+                "hard": {"requests.storage": "200Gi", "persistentvolumeclaims": "40", "pods": "8"},
+                "used": {"requests.storage": used, "persistentvolumeclaims": claims, "pods": "8"},
+            }})
+        };
+        let ten = 10 << 30;
+        assert!(volume_fits(&quota("190Gi", "19"), ten));
+        assert!(!volume_fits(&quota("195Gi", "19"), ten));
+        assert!(!volume_fits(&quota("10Gi", "40"), ten));
+        // Full pods are no reason to refuse a volume, nor is a quota without storage.
+        assert!(volume_fits(
+            &serde_json::json!({"status": {"hard": {"pods": "8"}, "used": {"pods": "8"}}}),
+            ten
+        ));
+        assert!(volume_fits(&serde_json::json!({}), ten));
+    }
+
+    #[test]
     fn storage_sizes_parse_as_bytes() {
         assert_eq!(quantity_bytes("10Gi"), Some(10 << 30));
         assert_eq!(quantity_bytes("500M"), Some(500_000_000));
@@ -1723,6 +2048,14 @@ mod tests {
         );
         assert_eq!(config.slots, 8);
         assert!(config.preview_domain.is_none());
+        // Nobody's volume is deleted for not being used, unless a time is set.
+        assert_eq!(config.retention, None);
+        env::set_var("OBLETH_CHAT_SANDBOX_RETENTION_MINUTES", "10080");
+        assert_eq!(
+            SandboxConfig::from_env(&origin).unwrap().unwrap().retention,
+            Some(Duration::from_secs(7 * 86_400))
+        );
+        env::remove_var("OBLETH_CHAT_SANDBOX_RETENTION_MINUTES");
         env::set_var("OBLETH_CHAT_SANDBOX_SLOTS", "0");
         assert!(SandboxConfig::from_env(&origin).is_err());
         env::remove_var("OBLETH_CHAT_SANDBOX_SLOTS");

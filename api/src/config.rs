@@ -35,8 +35,36 @@ pub struct Config {
     pub file_quota_mb: Option<u32>,
     /// OBLETH_CHAT_MAX_FILES: how many files one person may keep.
     pub max_files: u32,
+    /// OBLETH_CHAT_UPLOAD_MEMORY_MB: file bytes one server holds in memory at once.
+    pub upload_memory_mb: u32,
     /// OBLETH_CHAT_KNOWLEDGE_USER_MB: one person's knowledge documents in all.
     pub knowledge_quota_mb: u32,
+    /// OBLETH_CHAT_PAPER_BUILD: what builds a paper's PDF in a person's workspace.
+    pub paper_build: PaperBuild,
+    /// OBLETH_CHAT_PAPER_BUILD_UNCONFINED: whether a paper builds in a workspace where
+    /// neither namespaces nor Landlock can keep the build to its own folder (off by
+    /// default). On, a paper's sources there can put the builder's other workspace
+    /// files into the PDF.
+    pub paper_build_unconfined: bool,
+}
+/// OBLETH_CHAT_PAPER_BUILD: `latexmk` (the default), with the TeX Live the workspace
+/// image carries; or `tectonic`, for a site whose own lighter workspace image carries
+/// Tectonic, which fetches the packages a paper uses on its first build. Both run
+/// without shell escape.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PaperBuild {
+    Tectonic,
+    #[default]
+    Latexmk,
+}
+impl PaperBuild {
+    pub fn from_env() -> Result<Self> {
+        Ok(env::choice(
+            "OBLETH_CHAT_PAPER_BUILD",
+            &[("tectonic", Self::Tectonic), ("latexmk", Self::Latexmk)],
+        )?
+        .unwrap_or_default())
+    }
 }
 /// OBLETH_CHAT_GATEWAY_AUTH: `sign` (the default) sends a token Chat signs with
 /// its gateway signing key; `forward` sends the access token the identity provider
@@ -147,7 +175,7 @@ impl Config {
             gateway_issuer,
             gateway_audience,
             max_streams: env::number("OBLETH_CHAT_MAX_STREAMS", 1..=4096)?.unwrap_or(128),
-            db_connections: env::number("OBLETH_CHAT_DB_CONNECTIONS", 2..=200)?.unwrap_or(20),
+            db_connections: db_connections()?,
             backup_status_dir: env::text("OBLETH_CHAT_BACKUP_STATUS_DIR").map(PathBuf::from),
             metrics_token: env::text("OBLETH_CHAT_METRICS_TOKEN").map(|v| v.trim().to_owned()),
             connections_allow_private: env::flag("OBLETH_CHAT_CONNECTIONS_ALLOW_PRIVATE")?
@@ -169,10 +197,30 @@ impl Config {
             max_file_mb: env::number("OBLETH_CHAT_MAX_FILE_MB", 1..=2000)?.unwrap_or(50),
             file_quota_mb: env::number("OBLETH_CHAT_FILE_QUOTA_MB", 1..=10_000_000)?,
             max_files: env::number("OBLETH_CHAT_MAX_FILES", 1..=1_000_000)?.unwrap_or(500),
+            upload_memory_mb: env::number("OBLETH_CHAT_UPLOAD_MEMORY_MB", 16..=65_536)?
+                .unwrap_or(256),
             knowledge_quota_mb: env::number("OBLETH_CHAT_KNOWLEDGE_USER_MB", 1..=10_000_000)?
                 .unwrap_or(2048),
+            paper_build: PaperBuild::from_env()?,
+            paper_build_unconfined: env::flag("OBLETH_CHAT_PAPER_BUILD_UNCONFINED")?
+                .unwrap_or(false),
         })
     }
+}
+
+/// The fewest database connections Chat works with: the wake-up listener keeps one
+/// for as long as it runs, and some background work (workspace reconciling, moving
+/// files to the bucket) holds a transaction while it writes through another, so
+/// two of those at once need four more.
+const MIN_DB_CONNECTIONS: u32 = 5;
+
+/// OBLETH_CHAT_DB_CONNECTIONS, the connections in this replica's pool.
+fn db_connections() -> Result<u32> {
+    let n = env::number("OBLETH_CHAT_DB_CONNECTIONS", 1..=200)?.unwrap_or(20);
+    if n < MIN_DB_CONNECTIONS {
+        bail!("OBLETH_CHAT_DB_CONNECTIONS must be at least {MIN_DB_CONNECTIONS}: Chat keeps one connection for wake-ups and some of its background work holds two at once, so fewer can stall it");
+    }
+    Ok(n)
 }
 
 /// Settings from the environment, read one way everywhere. Blank is the same as
@@ -277,6 +325,19 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(word.starts_with("OBLETH_CHAT_TEST_NUMBER_WORD "), "{word}");
+    }
+
+    #[test]
+    fn a_pool_too_small_for_the_listener_and_background_work_is_refused() {
+        set_var("OBLETH_CHAT_DB_CONNECTIONS", "2");
+        assert_eq!(
+            super::db_connections().unwrap_err().to_string(),
+            "OBLETH_CHAT_DB_CONNECTIONS must be at least 5: Chat keeps one connection for wake-ups and some of its background work holds two at once, so fewer can stall it"
+        );
+        set_var("OBLETH_CHAT_DB_CONNECTIONS", "5");
+        assert_eq!(super::db_connections().unwrap(), 5);
+        set_var("OBLETH_CHAT_DB_CONNECTIONS", "");
+        assert_eq!(super::db_connections().unwrap(), 20);
     }
 
     #[test]

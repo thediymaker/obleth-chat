@@ -141,30 +141,38 @@ async fn save(
         .place(image_key(owner, id), bytes, mime)
         .await
         .map_err(|_| "storage is unavailable")?;
-    // The insert checks the person's total in the same statement.
-    let inserted = sqlx::query(
-        "INSERT INTO generated_images(id, owner_id, conversation_id, mime_type, size, data, object_key)
-         SELECT $1, $2, $3, $4, $5, $6, $7
-         WHERE (SELECT COALESCE(SUM(size), 0) FROM generated_images WHERE owner_id = $2) + $5 <= $8",
-    )
-    .bind(id)
-    .bind(owner)
-    .bind(conversation)
-    .bind(mime)
-    .bind(size)
-    .bind(&placed.data)
-    .bind(&placed.key)
-    .bind(MAX_USER_BYTES)
-    .execute(&store.pool)
+    // The insert checks the person's total in the same statement, one save of
+    // theirs at a time, so two at once cannot both fit in the room left for one.
+    let written = async {
+        let mut tx = store.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('generated-images:' || $1::text, 0))")
+            .bind(owner)
+            .execute(&mut *tx)
+            .await?;
+        let done = sqlx::query(
+            "INSERT INTO generated_images(id, owner_id, conversation_id, mime_type, size, data, object_key)
+             SELECT $1, $2, $3, $4, $5, $6, $7
+             WHERE (SELECT COALESCE(SUM(size), 0) FROM generated_images WHERE owner_id = $2) + $5 <= $8",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(conversation)
+        .bind(mime)
+        .bind(size)
+        .bind(&placed.data)
+        .bind(&placed.key)
+        .bind(MAX_USER_BYTES)
+        .execute(&mut *tx)
+        .await
+        .inspect_err(|e| tracing::warn!("storing a generated image failed: {e}"))?;
+        Ok::<_, ApiError>((tx, done.rows_affected() > 0))
+    }
     .await;
-    let inserted = match inserted {
-        Ok(done) => done.rows_affected() > 0,
-        Err(e) => {
-            tracing::warn!("storing a generated image failed: {e}");
-            store.files.discard(&placed).await;
-            return Err("storage is unavailable");
-        }
+    let inserted = match store.files.settle(&placed, written).await {
+        Ok(inserted) => inserted,
+        Err(_) => return Err("storage is unavailable"),
     };
+    // Committed without a row: nothing names the object.
     if !inserted {
         store.files.discard(&placed).await;
         return Err("your 512 MB of generated images is full; delete older chats to make room");
@@ -275,6 +283,61 @@ mod tests {
         assert_eq!(found, url);
         assert_eq!(after, " after");
         assert!(next_image("no images ](data:image/png;base64,AAAA").is_none());
+    }
+
+    /// Saves at the same moment share the room that is left: with room for one
+    /// image, one of them is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn simultaneous_saves_do_not_pass_the_quota_together() {
+        let Some(db) = crate::test_support::Database::new().await else {
+            return;
+        };
+        let owner = Uuid::new_v4();
+        let chat = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, username, display_name) VALUES ($1, 'ana', 'Ana')")
+            .bind(owner)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO conversations (id, owner_id, title, model) VALUES ($1, $2, 'Images', 'm')",
+        )
+        .bind(chat)
+        .bind(owner)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        // Full but for room for one more of these images.
+        let room = PNG.len() as i64 + 4;
+        let largest: i64 = 8 * 1024 * 1024;
+        let mut left = MAX_USER_BYTES - room;
+        while left > 0 {
+            let size = left.min(largest);
+            sqlx::query("INSERT INTO generated_images (id, owner_id, conversation_id, mime_type, size, object_key) VALUES ($1, $2, $3, 'image/png', $4, $5)")
+                .bind(Uuid::new_v4())
+                .bind(owner)
+                .bind(chat)
+                .bind(size as i32)
+                .bind(format!("filler/{}", Uuid::new_v4()))
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            left -= size;
+        }
+        let store = Store::new(db.pool.clone());
+        let url = format!("data:image/png;base64,{}", STANDARD.encode(PNG));
+        let saves = (0..8).map(|_| {
+            let store = store.clone();
+            let url = url.clone();
+            tokio::spawn(async move { save(&store, owner, chat, &url).await })
+        });
+        let mut kept = 0;
+        for save in saves.collect::<Vec<_>>() {
+            if save.await.unwrap().is_ok() {
+                kept += 1;
+            }
+        }
+        assert_eq!(kept, 1);
     }
 
     #[test]

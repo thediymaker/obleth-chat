@@ -1,10 +1,10 @@
 "use client";
 
 // A project's page around its tabs: the heading with its actions, and the tabs
-// (Overview, Code, Experiments, App) that the server and features allow.
+// (Overview, Code, Paper, Experiments, App) that the server and features allow.
 
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Box, Code, FlaskConical, LayoutDashboard, NotebookText, Pencil, Plus, ScrollText, SquareKanban } from "lucide-react";
+import { ArrowLeft, Box, Code, FileType, FlaskConical, LayoutDashboard, NotebookText, Pencil, Plus, ScrollText, SquareKanban } from "lucide-react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { createContext, useContext, useEffect, useState } from "react";
@@ -31,16 +31,17 @@ export function useProjectFrame() {
   return value;
 }
 
-export type ProjectTab = "overview" | "notebook" | "log" | "code" | "research" | "app";
+export type ProjectTab = "overview" | "notebook" | "log" | "code" | "paper" | "research" | "app";
 
-/** Which tabs a project shows: Notebook with knowledge, Code with the code feature, Experiments with workspaces, App for administrators on their own projects. */
+/** Which tabs a project shows: Notebook with knowledge, Code with the code feature, Paper with the paper feature (everyone signed in: writing needs no workspace), Experiments with workspaces, App for administrators on their own projects. */
 export function useProjectTabs(detail?: ProjectDetail): Record<ProjectTab, boolean> {
   const notebook = useFeature("knowledge");
   const code = useFeature("code");
+  const paper = useFeature("paper");
   const research = useFeature("workspaces");
   const { isAdmin } = useSession();
   const log = useFeature("myLog");
-  return { overview: true, notebook, log, code, research, app: isAdmin && !!detail?.project.mine };
+  return { overview: true, notebook, log, code, paper, research, app: isAdmin && !!detail?.project.mine };
 }
 
 /** Starts a new chat that goes into the project once it is sent. */
@@ -98,6 +99,7 @@ export function ProjectFrame({ children }: { children: React.ReactNode }) {
     ...(tabs.log ? [{ href: `${base}/log`, label: "Log", icon: ScrollText }] : []),
     // History, Files and Compare live under /code and keep it highlighted.
     ...(tabs.code ? [{ href: `${base}/code`, label: "Code", icon: Code, prefix: true }] : []),
+    ...(tabs.paper ? [{ href: `${base}/paper`, label: "Paper", icon: FileType }] : []),
     ...(tabs.research ? [{ href: `${base}/research`, label: "Experiments", icon: FlaskConical }] : []),
     ...(tabs.app ? [{ href: `${base}/app`, label: "App", icon: Box }] : []),
   ];

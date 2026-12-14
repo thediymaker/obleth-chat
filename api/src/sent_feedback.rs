@@ -129,8 +129,10 @@ async fn send(
 struct Filter {
     kind: Option<String>,
     done: Option<bool>,
-    #[serde(flatten)]
-    page: PageQuery,
+    // Named here, not flattened: a flattened query reads every value as text, and a
+    // number then fails to read.
+    offset: Option<i64>,
+    limit: Option<i64>,
 }
 
 /// One piece of feedback as administrators see it. The sender is named only when
@@ -198,7 +200,11 @@ async fn list(
 
 /// A page of the feedback the filter matches, newest first.
 async fn sent_for(pool: &PgPool, filter: &Filter) -> Result<(Vec<Row>, bool), sqlx::Error> {
-    let page = filter.page.page(LISTED);
+    let page = PageQuery {
+        offset: filter.offset,
+        limit: filter.limit,
+    }
+    .page(LISTED);
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT f.id,f.kind,f.message,f.contact,f.page,f.version,f.done,f.created_at,u.username,u.display_name
          FROM sent_feedback f LEFT JOIN users u ON u.id=f.user_id AND f.contact
@@ -289,6 +295,20 @@ mod tests {
     use super::*;
     use crate::test_support::Database;
 
+    #[test]
+    fn the_sent_list_reads_its_page_and_filters_from_the_address() {
+        let read = |query: &str| {
+            let uri: axum::http::Uri = format!("/api/admin/feedback/sent?{query}").parse().unwrap();
+            Query::<Filter>::try_from_uri(&uri).map(|q| q.0)
+        };
+        let filter = read("kind=idea&done=true&offset=200&limit=5").unwrap();
+        assert_eq!(filter.kind.as_deref(), Some("idea"));
+        assert_eq!(filter.done, Some(true));
+        assert_eq!((filter.offset, filter.limit), (Some(200), Some(5)));
+        assert!(read("").is_ok());
+        assert!(read("colour=blue").is_err(), "an unknown filter is refused");
+    }
+
     #[tokio::test]
     async fn setting_the_button_records_who_changed_it() {
         let Some(db) = Database::new().await else {
@@ -314,10 +334,8 @@ mod tests {
         let filter = |offset| Filter {
             kind: Some("idea".into()),
             done: Some(false),
-            page: PageQuery {
-                offset,
-                limit: None,
-            },
+            offset,
+            limit: None,
         };
         let (rows, more) = sent_for(&db.pool, &filter(None)).await.unwrap();
         assert_eq!(

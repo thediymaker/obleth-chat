@@ -19,6 +19,8 @@ use crate::{error::ApiError, knowledge::ObjectStore, worker};
 
 /// How long an uploaded object may wait for the row that names it.
 const PENDING_GRACE: &str = "15 minutes";
+/// How long a trashed object the bucket would not delete waits before the next try.
+const TRASH_RETRY: &str = "10 minutes";
 /// Objects read at once for one request.
 const PARALLEL_READS: usize = 8;
 /// How long the worker waits after a pass that moved nothing, doubling per idle
@@ -108,6 +110,27 @@ impl Files {
         }
     }
 
+    /// Commits the transaction that wrote the row naming `placed`, or removes the object
+    /// when writing failed, which rolled the row back. A commit that fails may still
+    /// have taken effect, its answer lost on the way, and the row would then name the
+    /// object: it is left pending, for the sweep to delete only if no row claimed it.
+    pub async fn settle<T>(
+        &self,
+        placed: &Placed,
+        written: Result<(sqlx::Transaction<'_, sqlx::Postgres>, T), ApiError>,
+    ) -> Result<T, ApiError> {
+        match written {
+            Ok((tx, value)) => {
+                tx.commit().await?;
+                Ok(value)
+            }
+            Err(error) => {
+                self.discard(placed).await;
+                Err(error)
+            }
+        }
+    }
+
     /// A row's bytes, from its `data` column or from the bucket.
     pub async fn read(
         &self,
@@ -182,7 +205,6 @@ impl Files {
         let mut reported = false;
         let mut idle_passes = 0u32;
         loop {
-            expire_job_output(&self.pool).await;
             empty_trash(&self.pool, &store).await;
             let moved = match self.move_one(&store).await {
                 Ok(moved) => moved,
@@ -317,27 +339,17 @@ pub fn served_type(mime: &str) -> (&'static str, bool) {
     }
 }
 
-/// Job output that Slurm clusters bring back is kept 30 days; deleting the row trashes
-/// its object.
-async fn expire_job_output(pool: &PgPool) {
-    if let Err(error) =
-        sqlx::query("DELETE FROM slurm_job_outputs WHERE created_at < NOW() - INTERVAL '30 days'")
-            .execute(pool)
-            .await
-    {
-        tracing::warn!("could not expire job output: {error}");
-    }
-}
-
 /// Deletes up to 20 trashed objects: those whose rows are gone, and pending uploads
 /// no row claimed within the grace period. Rows a running transaction is claiming are
-/// skipped.
+/// skipped. An object the bucket would not delete is tried again after `TRASH_RETRY`,
+/// so it holds up no other.
 pub async fn empty_trash(pool: &PgPool, store: &ObjectStore) {
     let Ok(mut tx) = pool.begin().await else {
         return;
     };
     let keys: Vec<String> = sqlx::query_scalar(&format!(
-        "SELECT object_key FROM object_trash WHERE NOT pending OR created_at < NOW() - INTERVAL '{PENDING_GRACE}'
+        "SELECT object_key FROM object_trash WHERE (NOT pending OR created_at < NOW() - INTERVAL '{PENDING_GRACE}')
+         AND (retry_at IS NULL OR retry_at <= NOW())
          ORDER BY created_at LIMIT 20 FOR UPDATE SKIP LOCKED"
     ))
     .fetch_all(&mut *tx)
@@ -346,7 +358,13 @@ pub async fn empty_trash(pool: &PgPool, store: &ObjectStore) {
     for key in keys {
         if let Err(error) = store.delete(&key).await {
             tracing::warn!("could not delete a stored file: {error:#}");
-            break;
+            let _ = sqlx::query(&format!(
+                "UPDATE object_trash SET retry_at = NOW() + INTERVAL '{TRASH_RETRY}' WHERE object_key = $1"
+            ))
+            .bind(&key)
+            .execute(&mut *tx)
+            .await;
+            continue;
         }
         let _ = sqlx::query("DELETE FROM object_trash WHERE object_key = $1")
             .bind(&key)
@@ -435,6 +453,114 @@ mod tests {
             .await
             .unwrap();
         assert!(left.is_empty(), "{left:?}");
+        db.close().await;
+    }
+
+    /// An object whose row failed to be written is removed at once. One whose commit
+    /// failed is left pending: the commit may have taken effect with its answer lost, so
+    /// only the sweep, which sees whether a row claimed it, may delete it.
+    #[tokio::test]
+    async fn an_object_is_removed_only_when_its_row_surely_rolled_back() {
+        let Some(db) = Database::new().await else {
+            return;
+        };
+        let (store, seen) = stub::bucket().await;
+        let files = Files::new(db.pool.clone(), Some(store.clone()));
+        let owner = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, username, display_name, role, password_hash) VALUES ($1, 'ana', 'Ana', 'user', 'x')")
+            .bind(owner).execute(&db.pool).await.unwrap();
+        let collection = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO knowledge_collections (id, owner_id, name) VALUES ($1, $2, 'Papers')",
+        )
+        .bind(collection)
+        .bind(owner)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let deleted = || -> Vec<String> {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| *m == Method::DELETE)
+                .map(|(_, k)| k.clone())
+                .collect()
+        };
+
+        let rolled_back = format!("knowledge/{owner}/rolled-back");
+        let placed = files
+            .place(rolled_back.clone(), b"hello".to_vec(), "text/plain")
+            .await
+            .unwrap();
+        let written: Result<(sqlx::Transaction<'_, sqlx::Postgres>, ()), _> =
+            Err(crate::error::ApiError::internal());
+        assert!(files.settle(&placed, written).await.is_err());
+        assert_eq!(deleted(), vec![rolled_back.clone()]);
+
+        // A commit that fails: a check deferred to the commit refuses the row.
+        sqlx::query("CREATE FUNCTION refuse_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused at commit'; END $$")
+            .execute(&db.pool).await.unwrap();
+        sqlx::query("CREATE CONSTRAINT TRIGGER refuse_at_commit AFTER INSERT ON knowledge_documents DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_at_commit()")
+            .execute(&db.pool).await.unwrap();
+        let uncertain = format!("knowledge/{owner}/uncertain");
+        let placed = files
+            .place(uncertain.clone(), b"hello".to_vec(), "text/plain")
+            .await
+            .unwrap();
+        let mut tx = db.pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO knowledge_documents (id, collection_id, owner_id, name, mime_type, size, object_key) VALUES ($1, $2, $3, 'u.txt', 'text/plain', 5, $4)")
+            .bind(Uuid::new_v4()).bind(collection).bind(owner).bind(&uncertain).execute(&mut *tx).await.unwrap();
+        assert!(files.settle(&placed, Ok((tx, ()))).await.is_err());
+        assert_eq!(deleted(), vec![rolled_back]);
+        let pending: Vec<String> = sqlx::query_scalar(
+            "SELECT object_key FROM object_trash WHERE pending AND object_key = $1",
+        )
+        .bind(&uncertain)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(pending, vec![uncertain]);
+        db.close().await;
+    }
+
+    /// An object the bucket will not delete waits for its own retry; the objects
+    /// trashed after it are deleted meanwhile.
+    #[tokio::test]
+    async fn one_failing_delete_holds_up_no_other() {
+        let Some(db) = Database::new().await else {
+            return;
+        };
+        let (store, seen) = stub::bucket().await;
+        sqlx::query("INSERT INTO object_trash (object_key, created_at) VALUES ('a/undeletable', NOW() - INTERVAL '1 day')")
+            .execute(&db.pool).await.unwrap();
+        for n in 0..3 {
+            sqlx::query("INSERT INTO object_trash (object_key) VALUES ($1)")
+                .bind(format!("a/gone-{n}"))
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        empty_trash(&db.pool, &store).await;
+        let left: Vec<String> =
+            sqlx::query_scalar("SELECT object_key FROM object_trash ORDER BY object_key")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(left, vec!["a/undeletable".to_owned()]);
+        // The next pass leaves it until its retry is due.
+        seen.lock().unwrap().clear();
+        empty_trash(&db.pool, &store).await;
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+        sqlx::query("UPDATE object_trash SET retry_at = NOW() - INTERVAL '1 second'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        empty_trash(&db.pool, &store).await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
         db.close().await;
     }
 

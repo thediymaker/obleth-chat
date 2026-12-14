@@ -378,17 +378,34 @@ fn limits_json(limits: &Limits) -> Value {
     json!({"maxFiles":limits.max_files,"maxBytes":limits.quota_bytes,"maxFileBytes":limits.max_file_bytes,"maxTextBytes":MAX_TEXT_BYTES,"maxImageBytes":MAX_IMAGE_BYTES,"maxDocumentBytes":limits.max_file_bytes,"maxDocumentTextBytes":MAX_DOCUMENT_TEXT_BYTES,"maxPerMessage":MAX_PER_MESSAGE})
 }
 
-/// File bytes held in memory at once on each server, in MiB: upload bodies while
-/// they are checked and stored, and files on their way into a workspace. One larger
-/// than the whole budget waits for all of it, so it is held alone.
-const MEMORY_BUDGET_MIB: usize = 256;
-static MEMORY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MEMORY_BUDGET_MIB);
+/// File bytes held in memory at once on each server, in MiB, unless
+/// OBLETH_CHAT_UPLOAD_MEMORY_MB sets it to suit the memory Chat's pod may use: upload
+/// bodies while they are checked and stored, and files on their way into a workspace.
+/// One larger than the whole budget waits for all of it, so it is held alone.
+const DEFAULT_MEMORY_BUDGET_MIB: usize = 256;
+static MEMORY_BUDGET_MIB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static MEMORY: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+
+/// Sets the memory budget, once, before the first upload.
+pub fn set_memory_budget(mib: u32) {
+    let _ = MEMORY_BUDGET_MIB.set(mib as usize);
+}
+
+fn memory_budget() -> usize {
+    *MEMORY_BUDGET_MIB.get_or_init(|| DEFAULT_MEMORY_BUDGET_MIB)
+}
+
+/// The MiB of the budget `bytes` take: at least one, and at most all of it.
+fn budget_share(bytes: usize, budget: usize) -> u32 {
+    bytes.div_ceil(MIB).clamp(1, budget) as u32
+}
 
 /// Waits until `bytes` fit in the memory budget, and holds them there.
 pub(crate) async fn hold(bytes: usize) -> Result<tokio::sync::SemaphorePermit<'static>, ApiError> {
-    let mib = bytes.div_ceil(MIB).clamp(1, MEMORY_BUDGET_MIB) as u32;
+    let budget = memory_budget();
     MEMORY
-        .acquire_many(mib)
+        .get_or_init(|| tokio::sync::Semaphore::new(budget))
+        .acquire_many(budget_share(bytes, budget))
         .await
         .map_err(|_| ApiError::internal())
 }
@@ -463,6 +480,10 @@ async fn upload(
     // way to storage, before the body is read.
     let _held = hold(if raw { length } else { length * 2 }).await?;
     let body = crate::error::upload(body, length, too_large).await?;
+    // Text pasted into the message box is marked, so it can go with a temporary chat.
+    let pasted = raw
+        && url::form_urlencoded::parse(query.as_deref().unwrap_or("").as_bytes())
+            .any(|(key, value)| key == "pasted" && value == "1");
     // The JSON decode and the hash walk the whole file: off the async workers.
     let (incoming, digest) = tokio::task::spawn_blocking(move || {
         let incoming = if raw {
@@ -510,21 +531,23 @@ async fn upload(
         &digest,
     )
     .await?;
-    let saved = async {
+    let written = async {
         let mut tx = s.store.pool.begin().await?;
         require_owner(&mut tx, user.id, Require::Enabled).await?;
         insert_in(&mut tx, &limits, user.id, &file, &placed, &digest).await?;
+        if pasted {
+            sqlx::query("UPDATE attachments SET pasted = TRUE WHERE id = $1")
+                .bind(file.meta.id)
+                .execute(&mut *tx)
+                .await?;
+        }
         if file.searched() {
             crate::knowledge::attached::stage_in(&mut tx, user.id, &file.meta).await?;
         }
-        tx.commit().await?;
-        Ok::<_, ApiError>(())
+        Ok::<_, ApiError>((tx, ()))
     }
     .await;
-    if let Err(error) = saved {
-        files.discard(&placed).await;
-        return Err(error);
-    }
+    files.settle(&placed, written).await?;
     if file.searched() {
         if let Some(k) = &s.knowledge {
             k.queued().await;
@@ -672,33 +695,45 @@ async fn download(
     .await?;
     let (name, mime, data, key) = row.ok_or_else(ApiError::not_found)?;
     let body = s.store.files.body(data, key, MAX_FILE_BYTES).await?;
-    file_response(&name, &mime, body)
+    // The type is Chat's own: an image's checked header, a document's signature.
+    file_response(&name, &mime, true, body)
 }
 
-/// The type a stored file is served with. A `file` is always opaque bytes, whatever
-/// its name or contents, so an uploaded page or SVG never runs in the app's origin.
+/// The type a stored file is served with. An `image` or `document` has the type Chat
+/// gave it from its bytes when it was attached; a `file` is always opaque bytes,
+/// whatever its name or contents, so an uploaded page or SVG never runs in the app's
+/// origin.
 pub(crate) const SERVED_TYPE: &str =
     "CASE WHEN kind='file' THEN 'application/octet-stream' ELSE mime_type END";
 
-/// An attachment as a download, never rendered in the app's origin.
+/// A stored file as the browser gets it. With `may_open`, which only a type Chat
+/// decided from the file's bytes allows, a PDF or a PNG, JPEG, GIF or WebP image opens
+/// in place; anything else downloads, text as plain text (`files::served_type`). Either
+/// way the browser may not guess another type (`nosniff`) and the file is a sandboxed
+/// document with no script and nothing it may load, so an uploaded file never runs in
+/// the app's origin.
 pub(crate) fn file_response(
     name: &str,
     mime: &str,
+    may_open: bool,
     data: impl Into<Body>,
 ) -> Result<Response, ApiError> {
     let encoded_name: String = url::form_urlencoded::byte_serialize(name.as_bytes())
         .collect::<String>()
         .replace('+', "%20");
+    let (content_type, inline) = crate::files::served_type(mime);
     let mut response = Response::new(data.into());
     let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(crate::files::served_type(mime).0),
-    );
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(
         header::CONTENT_DISPOSITION,
         HeaderValue::from_str(&format!(
-            "attachment; filename=\"download\"; filename*=UTF-8''{encoded_name}"
+            "{}; filename=\"download\"; filename*=UTF-8''{encoded_name}",
+            if may_open && inline {
+                "inline"
+            } else {
+                "attachment"
+            }
         ))
         .map_err(|_| ApiError::internal())?,
     );
@@ -923,56 +958,107 @@ pub async fn load_for_archive(
     messages: &[Uuid],
     max_bytes: usize,
 ) -> Result<ForArchive, ApiError> {
-    if messages.len() > crate::store::MAX_HISTORY {
+    let mut chats = load_for_archives(tx, owner, &[messages.to_vec()], max_bytes).await?;
+    Ok(chats.remove(0))
+}
+
+/// [`load_for_archive`] for several chats. `chats` holds each exported chat's messages. They share one budget, spent in
+/// order: what one chat's files take is no longer there for the next. All of
+/// them are read in the same few statements, however many chats there are.
+pub async fn load_for_archives(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    chats: &[Vec<Uuid>],
+    max_bytes: usize,
+) -> Result<Vec<ForArchive>, ApiError> {
+    if chats.iter().any(|m| m.len() > crate::store::MAX_HISTORY) {
         return Err(ApiError::bad("Too many messages"));
     }
-    let rows: Vec<(Uuid, String, i64)> = sqlx::query_as(
-        "SELECT a.id,a.kind,((a.size::BIGINT+2)/3)*4+OCTET_LENGTH(a.name)+OCTET_LENGTH(a.mime_type)+128 FROM message_attachments ma JOIN attachments a ON a.id=ma.attachment_id JOIN messages m ON m.id=ma.message_id JOIN conversations c ON c.id=m.conversation_id WHERE a.owner_id=$1 AND c.owner_id=$1 AND ma.message_id=ANY($2) ORDER BY m.created_at,m.id,ma.position",
-    ).bind(owner).bind(messages).fetch_all(&mut **tx).await?;
-    let budget = max_bytes.min(20 * 1024 * 1024) as i64;
-    let needed: i64 = rows
-        .iter()
-        .filter(|(_, kind, _)| kind != "file")
-        .map(|(_, _, bytes)| bytes)
-        .sum();
-    if needed > budget {
-        return Err(ApiError::bad("These attachments exceed the archive size limit. Export a smaller conversation branch."));
-    }
-    // Files in the order they were sent, each with every message it is in, while
-    // they fit.
-    let mut room = budget - needed;
-    let mut cost: Vec<(Uuid, i64)> = vec![];
-    for (id, _, bytes) in rows.iter().filter(|(_, kind, _)| kind == "file") {
-        match cost.iter_mut().find(|(seen, _)| seen == id) {
-            Some((_, total)) => *total += bytes,
-            None => cost.push((*id, *bytes)),
-        }
-    }
+    let messages = chats.concat();
+    let rows: Vec<(Uuid, Uuid, String, i64, i64)> = sqlx::query_as(
+        "SELECT ma.message_id,a.id,a.kind,((a.size::BIGINT+2)/3)*4+OCTET_LENGTH(a.name)+OCTET_LENGTH(a.mime_type)+128,((a.size::BIGINT+2)/3)*4 FROM message_attachments ma JOIN attachments a ON a.id=ma.attachment_id JOIN messages m ON m.id=ma.message_id JOIN conversations c ON c.id=m.conversation_id WHERE a.owner_id=$1 AND c.owner_id=$1 AND ma.message_id=ANY($2) ORDER BY m.created_at,m.id,ma.position",
+    ).bind(owner).bind(&messages).fetch_all(&mut **tx).await?;
+    let mut remaining = max_bytes;
     let mut skipped = vec![];
-    for (id, bytes) in cost {
-        if bytes <= room {
-            room -= bytes;
-        } else {
-            skipped.push(id);
+    for chat in chats {
+        let rows: Vec<_> = rows.iter().filter(|r| chat.contains(&r.0)).collect();
+        let budget = remaining.min(20 * 1024 * 1024) as i64;
+        let needed: i64 = rows
+            .iter()
+            .filter(|(_, _, kind, _, _)| kind != "file")
+            .map(|(_, _, _, bytes, _)| bytes)
+            .sum();
+        if needed > budget {
+            return Err(ApiError::bad("These attachments exceed the archive size limit. Export a smaller conversation branch."));
         }
-    }
-    let loaded = load_message_data(tx, owner, messages, true, &skipped).await?;
-    let mut left_out: HashMap<Uuid, Vec<AttachmentMeta>> = HashMap::new();
-    if !skipped.is_empty() {
-        for (message, metas) in metadata_for_messages(tx, owner, messages).await? {
-            let metas: Vec<_> = metas
-                .into_iter()
-                .filter(|m| skipped.contains(&m.id))
-                .collect();
-            if !metas.is_empty() {
-                left_out.insert(message, metas);
+        // Files in the order they were sent, each with every message it is in, while
+        // they fit.
+        let mut room = budget - needed;
+        let mut cost: Vec<(Uuid, i64)> = vec![];
+        for (_, id, _, bytes, _) in rows.iter().filter(|(_, _, kind, _, _)| kind == "file") {
+            match cost.iter_mut().find(|(seen, _)| seen == id) {
+                Some((_, total)) => *total += bytes,
+                None => cost.push((*id, *bytes)),
             }
         }
+        let mut left: Vec<Uuid> = vec![];
+        for (id, bytes) in cost {
+            if bytes <= room {
+                room -= bytes;
+            } else {
+                left.push(id);
+            }
+        }
+        // What the files that go in take, encoded, is spent from the budget.
+        let spent: i64 = rows
+            .iter()
+            .filter(|(_, id, _, _, _)| !left.contains(id))
+            .map(|(_, _, _, _, encoded)| encoded)
+            .sum();
+        remaining = remaining.saturating_sub(spent as usize);
+        skipped.push(left);
     }
-    Ok(ForArchive {
-        files: loaded,
-        left_out,
-    })
+    // Bytes are not read for a file that no chat takes.
+    let taken = |id: &Uuid| {
+        chats.iter().zip(&skipped).any(|(chat, left)| {
+            !left.contains(id) && rows.iter().any(|r| r.1 == *id && chat.contains(&r.0))
+        })
+    };
+    let mut never: Vec<Uuid> = skipped.iter().flatten().copied().collect();
+    never.retain(|id| !taken(id));
+    let mut loaded = load_message_data(tx, owner, &messages, true, &never).await?;
+    let mut metadata = if skipped.iter().any(|left| !left.is_empty()) {
+        metadata_rows(tx, owner, &messages).await?
+    } else {
+        HashMap::new()
+    };
+    let mut result = vec![];
+    for (chat, left) in chats.iter().zip(&skipped) {
+        let mut files = HashMap::new();
+        let mut left_out: HashMap<Uuid, Vec<AttachmentMeta>> = HashMap::new();
+        for message in chat {
+            if let Some(unread) = loaded.remove(message) {
+                files.insert(
+                    *message,
+                    unread
+                        .into_iter()
+                        .filter(|u| !left.contains(&u.meta().id))
+                        .collect(),
+                );
+            }
+            let metas: Vec<_> = metadata
+                .remove(message)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| left.contains(&m.id))
+                .collect();
+            if !metas.is_empty() {
+                left_out.insert(*message, metas);
+            }
+        }
+        result.push(ForArchive { files, left_out });
+    }
+    Ok(result)
 }
 
 /// `originals`: read documents' and files' own bytes too, which only an archive
@@ -1033,6 +1119,15 @@ pub async fn metadata_for_messages(
     if messages.len() > crate::store::MAX_HISTORY {
         return Err(ApiError::bad("Too many messages"));
     }
+    metadata_rows(tx, owner, messages).await
+}
+
+/// [`metadata_for_messages`] without its bound, for callers that bound each chat.
+async fn metadata_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    messages: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<AttachmentMeta>>, ApiError> {
     let rows: Vec<MessageMetaRow> = sqlx::query_as(
         "SELECT ma.message_id,a.id,a.name,a.mime_type,a.size,a.kind,a.parts,a.searched FROM message_attachments ma JOIN attachments a ON a.id=ma.attachment_id JOIN messages m ON m.id=ma.message_id JOIN conversations c ON c.id=m.conversation_id WHERE a.owner_id=$1 AND c.owner_id=$1 AND ma.message_id=ANY($2) ORDER BY ma.message_id,ma.position",
     ).bind(owner).bind(messages).fetch_all(&mut **tx).await?;
@@ -1305,6 +1400,14 @@ fn valid_image_header(mime: &str, data: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::test_support::Database;
+
+    #[test]
+    fn an_upload_takes_its_size_of_the_budget_and_at_most_all_of_it() {
+        assert_eq!(budget_share(0, 256), 1);
+        assert_eq!(budget_share(10 * MIB + 1, 256), 11);
+        assert_eq!(budget_share(2000 * MIB, 256), 256);
+        assert_eq!(budget_share(2000 * MIB, 1024), 1024);
+    }
 
     #[test]
     fn upload_names_are_one_plain_name_on_every_path() {

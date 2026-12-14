@@ -4,7 +4,8 @@
 // and work through. The Now row on top shows what is being worked on; below it the
 // columns Ideas, Up next (in order), Needs you and Done. Cards move by drag and by
 // their menu; Up next reorders the same ways. The accent marks only a card whose
-// chat is writing a reply right now.
+// chat is writing a reply right now. The header says whether the assistant picks up
+// the board's cards on its own (pickup.tsx), when Routines are on.
 
 import { useQueryClient } from "@tanstack/react-query";
 import { Plus, SquareKanban } from "lucide-react";
@@ -17,10 +18,12 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ago, count } from "@/lib/format";
 import { useUser } from "@/lib/session";
+import { usePickup } from "@/components/routines/api";
 import { cn } from "@/lib/utils";
 import { type Card, type CardStatus, DONE_SHOWN, LIMITS, alive, columns, createCard, refreshBoard, stepsLine, useBoard, useDoneCards, workerName } from "./api";
-import { Answer, type CardActions, CardMenu, StepList, WhoMark, useCardActions } from "./card-parts";
+import { Answer, type CardActions, CardMenu, QueuedMark, StepList, WhoMark, useCardActions } from "./card-parts";
 import { CardDialog } from "./card-dialog";
+import { PickupControl, PickupDialog } from "./pickup";
 
 /** The card being dragged, read by the drop targets. */
 const DRAG_TYPE = "application/x-obleth-card";
@@ -29,14 +32,30 @@ export function ProjectBoard() {
   const { detail } = useProjectFrame();
   const projectId = detail.project.id;
   const { data, error, isPending, refetch } = useBoard(projectId);
-  const actions = useCardActions(projectId);
-  const confirm = useConfirm();
+  const pickup = usePickup(projectId);
   const [open, setOpen] = useState<string | null>(null);
+  // The pickup dialog, and the card to hand over once it is saved.
+  const [setup, setSetup] = useState<{ then: Card | null } | null>(null);
+  const available = !!pickup.data?.available;
+  const mine = pickup.data?.routine;
+  const confirm = useConfirm();
+  const actions = useCardActions(projectId, {
+    on: available,
+    ready: !!mine,
+    going: !!mine && (mine.status === "on" || (mine.status === "paused" && mine.pausedReason === "person")),
+    setUp: (card) => {
+      setOpen(null);
+      setSetup({ then: card });
+    },
+    ask: confirm.ask,
+    changed: () => void pickup.refetch(),
+  });
   const [making, setMaking] = useState(false);
   const [dragging, setDragging] = useState<Card | null>(null);
 
   if (!data) return isPending ? <Loading /> : <ErrorBox error={error} onRetry={() => refetch()} />;
-  const cols = columns(data.cards);
+  // With Routines off, nothing about pickup shows, also on cards marked before.
+  const cols = columns(available ? data.cards : data.cards.map((c) => ({ ...c, queued: null, pickup: null })));
   const empty = data.cards.length === 0;
   const askDelete = (card: Card) =>
     confirm.ask({
@@ -48,15 +67,18 @@ export function ProjectBoard() {
         if (open === card.id) setOpen(null);
       },
     });
-  const ctx: BoardContext = { projectId, actions, open: setOpen, askDelete, dragging, setDragging };
+  const ctx: BoardContext = { projectId, actions, open: setOpen, askDelete, dragging, setDragging, pickupOn: available && !!pickup.data?.routine };
 
   return (
     <div className="grid gap-6" data-board>
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
         <p className="max-w-2xl text-sm text-muted-foreground">What this project needs doing. You and the assistant both add cards and move them along; start one with the assistant and its chat keeps the card up to date.</p>
-        <Button onClick={() => setMaking(true)}>
-          <Plus /> New card
-        </Button>
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+          {available && pickup.data && <PickupControl pickup={pickup.data} projectId={projectId} onOpen={() => setSetup({ then: null })} />}
+          <Button onClick={() => setMaking(true)}>
+            <Plus /> New card
+          </Button>
+        </div>
       </div>
       {empty && (
         <EmptyState
@@ -80,6 +102,7 @@ export function ProjectBoard() {
       </div>
       <NewCardDialog projectId={projectId} open={making} onOpenChange={setMaking} />
       <CardDialog projectId={projectId} cardId={open} onClose={() => setOpen(null)} actions={actions} onDelete={askDelete} />
+      {available && setup && <PickupDialog open onOpenChange={(o) => !o && setSetup(null)} projectId={projectId} pickup={pickup.data} then={setup.then} />}
       {confirm.element}
     </div>
   );
@@ -92,6 +115,8 @@ interface BoardContext {
   askDelete: (card: Card) => void;
   dragging: Card | null;
   setDragging: (card: Card | null) => void;
+  /** The person's pickup takes this board's cards. */
+  pickupOn: boolean;
 }
 
 /** Where a dragged card goes when it is dropped on a column: `before` names the card it lands above. */
@@ -157,7 +182,9 @@ function NowRow({ cards, ctx }: { cards: Card[]; ctx: BoardContext }) {
 
 /** What a card in Now says at its foot. */
 function nowStatus(card: Card, me: string) {
-  if (alive(card)) return card.chat?.waiting ? "Waiting for a yes or no in its chat" : card.progress || "Working in its chat";
+  if (alive(card)) return card.chat?.waiting ? "Waiting for a yes or no in its chat" : card.progress || (card.pickup ? "Working on its own" : "Working in its chat");
+  if (card.queued) return "";
+  if (card.pickup?.running) return card.progress || "Starting on its own";
   if (card.progress) return card.progress;
   if (card.worker === "assistant" && !card.chat) return "Its chat was deleted";
   // The assistant's chat is between replies: where the steps stand.
@@ -186,14 +213,15 @@ function NowCard({ card, ctx }: { card: Card; ctx: BoardContext }) {
       <div className="flex items-center gap-2 text-2xs font-medium tracking-wider text-muted-foreground uppercase">
         <span className="truncate">{card.kind || "Card"}</span>
         <span className="ml-auto" />
-        {card.worker && <WhoMark assistant={card.worker === "assistant"} name={card.workerUser?.name || ""} label={`${who} ${who === "You" ? "are" : "is"} on this`} />}
+        {card.pickup?.running && <span className="shrink-0 tracking-normal text-signal normal-case">On its own</span>}
+        {card.worker && <WhoMark assistant={card.worker === "assistant"} name={card.workerUser?.name || ""} label={`${who} ${who === "You" ? "are" : "is"} on this${card.pickup?.running ? ", working on its own" : ""}`} />}
         <CardMenu card={card} actions={ctx.actions} onOpen={() => ctx.open(card.id)} onDelete={() => ctx.askDelete(card)} />
       </div>
-      <h3 className="text-base leading-snug font-semibold text-pretty">{card.title}</h3>
+      <h3 className="text-base leading-snug font-semibold text-pretty [overflow-wrap:anywhere]">{card.title}</h3>
       <StepList steps={card.steps.slice(0, 6)} live={live} />
       {card.steps.length > 6 && <p className="text-xs text-muted-foreground">and {count(card.steps.length - 6, "more step")}</p>}
       <div className="mt-auto flex items-center gap-2 text-sm">
-        <span className={cn("min-w-0 grow truncate", live ? "text-signal" : "text-muted-foreground")}>{nowStatus(card, user.id)}</span>
+        {card.queued ? <QueuedMark card={card} className="grow text-sm" /> : <span className={cn("min-w-0 grow truncate", live ? "text-signal" : "text-muted-foreground")}>{nowStatus(card, user.id)}</span>}
         <Button variant="outline" size="sm" onClick={() => ctx.open(card.id)}>
           Open
         </Button>
@@ -275,11 +303,14 @@ function BoardCard({ card, ctx, number, onDropBefore, up, down }: { card: Card; 
         {!suggested && <WhoMark assistant={card.madeBy === "assistant"} name={card.maker?.name || ""} label={`Made by ${maker}`} />}
         <CardMenu card={card} actions={ctx.actions} onOpen={() => ctx.open(card.id)} onDelete={() => ctx.askDelete(card)} up={up} down={down} />
       </div>
-      <button type="button" onClick={() => ctx.open(card.id)} className={cn("text-left text-md leading-snug font-medium text-pretty hover:underline", done && "text-muted-foreground")}>
+      <button type="button" onClick={() => ctx.open(card.id)} className={cn("text-left text-md leading-snug font-medium text-pretty [overflow-wrap:anywhere] hover:underline", done && "text-muted-foreground")}>
         {card.title}
       </button>
       {card.notes && !done && <p className="line-clamp-2 text-sm text-muted-foreground">{card.notes}</p>}
       {card.steps.length > 0 && !done && <p className="text-xs text-muted-foreground">{stepsLine(card.steps)}</p>}
+      {card.progress && !done && card.status !== "waiting" && <p className="line-clamp-2 text-xs text-muted-foreground">{card.progress}</p>}
+      {ctx.pickupOn && card.status === "next" && card.nextBy === "assistant" && !card.queued && <p className="text-xs text-muted-foreground">The assistant put it here, so scheduled pickup skips it. Hand it over, or move it here yourself.</p>}
+      <QueuedMark card={card} />
       {card.status === "waiting" && <Answer card={card} actions={ctx.actions} />}
       {suggested && (
         <div className="flex flex-wrap gap-1.5">

@@ -9,7 +9,7 @@
 
 use super::quotes::{self, Source};
 use super::{guides, model_for, ticked_chars, usable, Meter, ModelState};
-use crate::background::{after_thinking, identity_of};
+use crate::background::{after_thinking, cut_while_thinking, identity_of, think_little};
 use crate::models::{self, ParameterOverrides};
 use crate::store::{self, Require};
 use crate::{auth::Identity, error::ApiError, gateway::Gateway};
@@ -43,7 +43,8 @@ pub const KINDS: [(&str, &str, &str); 4] = [
     ),
 ];
 
-/// The longest answer an item may take. With the model's instructions this fits in
+/// The longest answer an item may take. With the model's instructions and the room
+/// for thinking it cannot skip (background::THINKING_ROOM) this fits in
 /// super::ANSWER_ROOM, which the size check leaves free.
 const MAKE_TOKENS: i32 = 6000;
 /// How long the model may take; a replica holds an item a little longer.
@@ -323,26 +324,21 @@ pub(crate) async fn make(pool: &PgPool, gateway: &Gateway, id: Uuid) -> Result<M
     if !meter.fits() {
         return Err(too_long(&meter));
     }
-    let body = json!({
+    let mut body = json!({
         "model": resolved.model,
         "temperature": 0.2,
-        "max_tokens": MAKE_TOKENS,
         "stream": false,
         "messages": [
             {"role": "system", "content": format!("{RULES}\n\n{task}")},
             {"role": "user", "content": input},
         ],
     });
-    let response = guides::charged(
-        pool,
-        gateway,
-        &owner,
-        &resolved.model,
-        MAKE_TOKENS,
-        &body,
-        TIMEOUT,
-    )
-    .await?;
+    let most = think_little(&mut body, Some(&resolved.capabilities), MAKE_TOKENS);
+    let response =
+        guides::charged(pool, gateway, &owner, &resolved.model, most, &body, TIMEOUT).await?;
+    if cut_while_thinking(&response) {
+        return Err("The Notebook model spent its whole allowance thinking and wrote nothing. A model that can answer without thinking suits this better.".into());
+    }
     let text = after_thinking(
         response["choices"][0]["message"]["content"]
             .as_str()

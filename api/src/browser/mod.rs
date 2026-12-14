@@ -13,8 +13,8 @@ use crate::{
     auth::Identity,
     error::ApiError,
     sandbox::{
-        create_pod, kube::Kube, pod_state, quantity_bytes, release_image, waiting_reason, PodState,
-        SandboxConfig, SLOTS_FULL, START_OVERDUE,
+        create_pod, create_volume, kube::Kube, pod_state, quantity_bytes, refusal, release_image,
+        waiting_reason, PodState, Refusal, SandboxConfig, START_OVERDUE,
     },
     AppState,
 };
@@ -290,11 +290,10 @@ impl Browsers {
             Err(error) => {
                 let message: String = format!("{error:#}").chars().take(500).collect();
                 tracing::warn!(browser=%browser.id, "browser did not start: {message}");
-                let message = if message.contains("exceeded quota") || message.contains(SLOTS_FULL)
-                {
-                    "All browser and workspace slots are in use right now. Try again in a few minutes.".into()
-                } else {
-                    message
+                let message = match refusal(&message) {
+                    Some(Refusal::Storage) => "There is no storage left for a browser profile. This will not clear by waiting: an administrator needs to raise the storage quota or remove volumes nobody needs.".into(),
+                    Some(Refusal::Slots) => "All browser and workspace slots are in use right now. Try again in a few minutes.".into(),
+                    None => message,
                 };
                 let _ =
                     sqlx::query("UPDATE browsers SET status='error',error_message=$2 WHERE id=$1")
@@ -327,15 +326,17 @@ impl Browsers {
         }
         // The idle sweep stops 'starting' browsers not used for a while; a browser
         // last used hours ago would otherwise be stopped while its pod starts.
-        sqlx::query("UPDATE browsers SET status='starting',error_message=NULL,starting_since=NOW(),last_used_at=NOW() WHERE id=$1")
+        // A record the retention released meanwhile is not started: its profile is being
+        // deleted, and a new one would be deleted with it.
+        let starting = sqlx::query("UPDATE browsers SET status='starting',error_message=NULL,starting_since=NOW(),last_used_at=NOW() WHERE id=$1")
             .bind(browser.id)
             .execute(&self.inner.pool)
-            .await?;
-        kube.create(
-            "persistentvolumeclaims",
-            &self.volume_manifest(&browser.slug),
-        )
-        .await?;
+            .await?
+            .rows_affected();
+        if starting == 0 {
+            bail!("the browser profile was removed for being unused. Try again");
+        }
+        create_volume(kube, &self.volume_manifest(&browser.slug)).await?;
         create_pod(
             &self.inner.pool,
             kube,
@@ -574,7 +575,7 @@ impl Browsers {
             preview_scheme: "http".into(),
             chat_origin: "http://chat.example.org".into(),
             idle: Duration::from_secs(900),
-            retention: Duration::from_secs(86_400),
+            retention: Some(Duration::from_secs(86_400)),
         };
         let config = BrowserConfig {
             image: "browser".into(),
@@ -623,6 +624,31 @@ impl Browsers {
         }
     }
 
+    /// Releases a browser past the retention an administrator set, only while it is
+    /// still unused that long and neither starting nor running, in one statement so a
+    /// start begun meanwhile keeps it. Its site permissions go with it; the reconciler
+    /// then removes the pod and profile, which no record names any more.
+    async fn expire(&self, browser: &Browser, retention: Duration) -> Result<()> {
+        let mut tx = self.inner.pool.begin().await?;
+        let released = sqlx::query(
+            "DELETE FROM browsers WHERE id=$1 AND last_used_at<NOW()-make_interval(secs=>$2) \
+             AND status NOT IN ('starting','running')",
+        )
+        .bind(browser.id)
+        .bind(retention.as_secs() as f64)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if released > 0 {
+            sqlx::query("DELETE FROM browser_site_grants WHERE owner_id=$1")
+                .bind(browser.owner_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Deletes the person's browser: pod, profile (cookies, sign-ins, history), tabs
     /// and site permissions.
     pub async fn forget(&self, browser: &Browser) -> Result<()> {
@@ -656,8 +682,9 @@ impl Browsers {
     }
 
     /// One replica at a time: stop idle browsers, delete profiles unused past the
-    /// workspace retention, settle starts whose replica stopped before they finished,
-    /// and remove pods and volumes nobody owns.
+    /// workspace retention when an administrator set one, settle starts whose replica
+    /// stopped before they finished, and remove pods and volumes nobody owns. A profile
+    /// holds the person's saved sign-ins, so without a retention it is kept.
     async fn reconcile(&self) -> Result<()> {
         let pool = &self.inner.pool;
         let mut tx = pool.begin().await?;
@@ -670,14 +697,16 @@ impl Browsers {
             return Ok(());
         }
         let kube = &self.inner.kube;
-        let expired = sqlx::query_as::<_, Browser>(&format!(
-            "{BROWSER} WHERE last_used_at<NOW()-make_interval(secs=>$1)"
-        ))
-        .bind(self.inner.sandbox.retention.as_secs() as f64)
-        .fetch_all(&mut *tx)
-        .await?;
-        for browser in expired {
-            self.forget(&browser).await?;
+        if let Some(retention) = self.inner.sandbox.retention {
+            let expired = sqlx::query_as::<_, Browser>(&format!(
+                "{BROWSER} WHERE last_used_at<NOW()-make_interval(secs=>$1)"
+            ))
+            .bind(retention.as_secs() as f64)
+            .fetch_all(&mut *tx)
+            .await?;
+            for browser in expired {
+                self.expire(&browser, retention).await?;
+            }
         }
         let idle = sqlx::query_as::<_, Browser>(&format!(
             "{BROWSER} WHERE status IN ('running','error','starting') AND last_used_at<NOW()-make_interval(secs=>$1)"
@@ -713,17 +742,23 @@ impl Browsers {
                 None => settle.execute(pool).await?,
             };
         }
-        let known: Vec<String> = sqlx::query_scalar("SELECT slug FROM browsers")
-            .fetch_all(&mut *tx)
-            .await?;
+        let mut listed = Vec::new();
         for kind in ["pods", "persistentvolumeclaims"] {
-            for object in kube
+            let objects = kube
                 .list(
                     kind,
                     "app.kubernetes.io/managed-by=obleth-chat,obleth.io/browser",
                 )
-                .await?
-            {
+                .await?;
+            listed.push((kind, objects));
+        }
+        // Read after listing: a browser's record is made before its pod and volume, so
+        // one the list shows is on record here, however new it is.
+        let known: Vec<String> = sqlx::query_scalar("SELECT slug FROM browsers")
+            .fetch_all(&mut *tx)
+            .await?;
+        for (kind, objects) in listed {
+            for object in objects {
                 let slug = object
                     .pointer("/metadata/labels/obleth.io~1browser")
                     .and_then(Value::as_str);

@@ -26,6 +26,15 @@ const COLUMNS: &str = "s.id, s.owner_id, s.kind, s.title, s.body, s.language, s.
 /// Saved items person $1 may see: their own, and those in projects shared with them.
 const SEES: &str = "(s.owner_id = $1 OR s.project_id IN (SELECT p.id FROM projects p WHERE p.scope = 'group' AND p.group_id IN (SELECT group_id FROM user_group_members WHERE user_id = $1)))";
 
+/// What a Library list keeps to while it ranks: one kind, one tag, and (`listed`) only
+/// the person's own items, or only the project's when it names one.
+#[derive(Default, Clone, Copy)]
+struct Narrow<'a> {
+    kind: Option<&'a str>,
+    tag: Option<&'a str>,
+    listed: bool,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 #[serde(rename_all = "camelCase")]
@@ -303,6 +312,8 @@ impl Knowledge {
 
     /// Saved items that best match the query, by meaning and words, as ranked ids. The
     /// person's items are few enough (at most 5,000) to compare exactly, without an index.
+    /// `narrow` keeps to what a Library list shows before the best are taken.
+    #[allow(clippy::too_many_arguments)]
     async fn rank_saved(
         &self,
         gateway: &Gateway,
@@ -311,6 +322,7 @@ impl Knowledge {
         only_searchable: bool,
         project: Option<Uuid>,
         limit: usize,
+        narrow: Narrow<'_>,
     ) -> Result<Vec<(Uuid, bool, bool)>, ApiError> {
         let embedding = self.embedding().await?;
         let text: String = query.trim().chars().take(2000).collect();
@@ -324,14 +336,16 @@ impl Knowledge {
             .map(vector_literal)
             .ok_or_else(ApiError::internal)?;
         let rows = sqlx::query(
-            "WITH mine AS (SELECT id, embedding, tsv FROM saved_items WHERE (owner_id = $1 OR ($6::uuid IS NOT NULL AND project_id = $6)) AND (searchable OR NOT $5)),
+            "WITH mine AS (SELECT id, embedding, tsv FROM saved_items WHERE (owner_id = $1 OR ($6::uuid IS NOT NULL AND project_id = $6)) AND (searchable OR NOT $5)
+                AND ($7::text IS NULL OR kind = $7) AND ($8::text IS NULL OR $8 = ANY(tags))
+                AND (NOT $9 OR CASE WHEN $6::uuid IS NULL THEN owner_id = $1 ELSE project_id = $6 END)),
              vec AS (
                 SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> $2::halfvec) AS r
-                FROM (SELECT id, embedding FROM mine WHERE embedding IS NOT NULL ORDER BY embedding <=> $2::halfvec LIMIT 30) v
+                FROM (SELECT id, embedding FROM mine WHERE embedding IS NOT NULL ORDER BY embedding <=> $2::halfvec LIMIT GREATEST($4, 30)) v
              ), kw AS (
                 SELECT id, ROW_NUMBER() OVER (ORDER BY rank DESC) AS r FROM (
                     SELECT m.id, ts_rank_cd(m.tsv, q) AS rank FROM mine m, to_tsquery('english', $3) q
-                    WHERE $3 <> '' AND m.tsv @@ q ORDER BY rank DESC LIMIT 30) k
+                    WHERE $3 <> '' AND m.tsv @@ q ORDER BY rank DESC LIMIT GREATEST($4, 30)) k
              )
              SELECT id, SUM(1.0 / (60 + r)) AS score, BOOL_OR(src = 'v') AS by_meaning, BOOL_OR(src = 'k') AS by_words
              FROM (SELECT id, r, 'v' AS src FROM vec UNION ALL SELECT id, r, 'k' FROM kw) u
@@ -343,6 +357,9 @@ impl Knowledge {
         .bind(limit as i64)
         .bind(only_searchable)
         .bind(project)
+        .bind(narrow.kind)
+        .bind(narrow.tag)
+        .bind(narrow.listed)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
@@ -361,7 +378,15 @@ impl Knowledge {
         limit: usize,
     ) -> Result<Vec<Hit>, ApiError> {
         let ranked = self
-            .rank_saved(gateway, user, query, true, project, limit)
+            .rank_saved(
+                gateway,
+                user,
+                query,
+                true,
+                project,
+                limit,
+                Narrow::default(),
+            )
             .await?;
         let ids: Vec<Uuid> = ranked.iter().map(|r| r.0).collect();
         let rows = sqlx::query(
@@ -464,8 +489,10 @@ struct ListQuery {
     kind: Option<String>,
     tag: Option<String>,
     project: Option<Uuid>,
-    #[serde(flatten)]
-    page: PageQuery,
+    // Named here, not flattened: a flattened query reads every value as text, and a
+    // number then fails to read.
+    offset: Option<i64>,
+    limit: Option<i64>,
 }
 
 async fn list(
@@ -481,7 +508,11 @@ async fn list(
         .map(|t| clean_tags(&[t]))
         .and_then(|t| t.into_iter().next());
     let query = q.q.unwrap_or_default();
-    let page = q.page.page(LISTED);
+    let page = PageQuery {
+        offset: q.offset,
+        limit: q.limit,
+    }
+    .page(LISTED);
     // One project's items (anyone's, when it is shared), or all of the person's own.
     let project = match q.project {
         Some(p) => Some(usable_project(&k.pool, user.id, p).await?),
@@ -510,10 +541,29 @@ async fn list(
             .gateway
             .as_ref()
             .ok_or_else(crate::gateway::not_configured)?;
+        // Kind, tag and project narrow the ranking itself, so a page is cut from what
+        // the list shows; ranked past the page, to say whether more follow.
+        let narrow = Narrow {
+            kind: kind.as_deref(),
+            tag: tag.as_deref(),
+            listed: true,
+        };
         let ranked = k
-            .rank_saved(gateway, &user, &query, false, project, page.limit as usize)
+            .rank_saved(
+                gateway,
+                &user,
+                &query,
+                false,
+                project,
+                (page.offset + page.fetch()) as usize,
+                narrow,
+            )
             .await?;
-        let ids: Vec<Uuid> = ranked.iter().map(|r| r.0).collect();
+        let ids: Vec<Uuid> = ranked
+            .iter()
+            .skip(page.offset as usize)
+            .map(|r| r.0)
+            .collect();
         let rows = sqlx::query(&format!("{base} AND s.id = ANY($5)"))
             .bind(user.id)
             .bind(&kind)
@@ -530,7 +580,7 @@ async fn list(
                     .map(item_json)
             })
             .collect();
-        (items, false)
+        page.cut(items)
     };
     let tags: Vec<Value> = sqlx::query("SELECT t, COUNT(*)::bigint AS n FROM saved_items, UNNEST(tags) t WHERE owner_id=$1 GROUP BY t ORDER BY n DESC, t LIMIT 60")
         .bind(user.id)
@@ -612,6 +662,24 @@ async fn update(
     if !KINDS.contains(&kind.as_str()) {
         return Err(ApiError::bad("Kind must be code, note, link or excerpt"));
     }
+    // A link keeps its address, or the edited one. An item that stops being a link
+    // drops its address, so one left from the link never reaches a chat.
+    let url: Option<String> = if kind == "link" {
+        match body.url.map(|u| u.trim().to_owned()) {
+            Some(u) if u.is_empty() => None,
+            Some(u) => {
+                if u.len() > 2048 || !(u.starts_with("https://") || u.starts_with("http://")) {
+                    return Err(ApiError::bad("Links must be http(s) addresses"));
+                }
+                Some(u)
+            }
+            None => current["url"].as_str().map(str::to_owned),
+        }
+    } else if current["kind"] == json!("link") {
+        None
+    } else {
+        current["url"].as_str().map(str::to_owned)
+    };
     let tags = match body.tags {
         Some(tags) => clean_tags(&tags),
         None => serde_json::from_value(current["tags"].clone()).unwrap_or_default(),
@@ -630,7 +698,7 @@ async fn update(
     let changed =
         title != text("title") || item_body != text("body") || current["tags"] != json!(tags);
     sqlx::query(
-        "UPDATE saved_items SET title=$3, body=$4, kind=$5, tags=$6, searchable=$7, language=$8, project_id=$10, pinned=$11, updated_at=NOW(),
+        "UPDATE saved_items SET title=$3, body=$4, kind=$5, tags=$6, searchable=$7, language=$8, project_id=$10, pinned=$11, url=$12, updated_at=NOW(),
              embedding = CASE WHEN $9 THEN NULL ELSE embedding END,
              embedding_attempts = CASE WHEN $9 THEN 0 ELSE embedding_attempts END
          WHERE id=$1 AND owner_id=$2",
@@ -646,6 +714,7 @@ async fn update(
     .bind(changed)
     .bind(project)
     .bind(pinned)
+    .bind(&url)
     .execute(&k.pool)
     .await?;
     Ok(Json(json!({"item":k.item(user.id, id).await?})))

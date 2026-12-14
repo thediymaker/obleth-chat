@@ -1249,6 +1249,16 @@ fn pdf_outline(xml: &str) -> Vec<(usize, String, i32)> {
 /// PDF pages cut where each bookmark's title appears on its page; a bookmark whose
 /// title isn't found there starts at the top of its page.
 fn pdf_pages(pages: &[&str], outline: &[(usize, String, i32)]) -> Vec<Page> {
+    pdf_pages_within(pages, outline, &mut { TITLE_WORK })
+}
+
+/// `pdf_pages` with `work` bytes of text to compare while placing the bookmarks; what
+/// is left of it is left in `work`.
+fn pdf_pages_within(
+    pages: &[&str],
+    outline: &[(usize, String, i32)],
+    work: &mut usize,
+) -> Vec<Page> {
     let mut stack: Vec<(usize, String)> = Vec::new();
     // Each page's bookmarks in order, as (title, path).
     let mut starts: HashMap<i32, Vec<(&str, String)>> = HashMap::new();
@@ -1270,7 +1280,6 @@ fn pdf_pages(pages: &[&str], outline: &[(usize, String, i32)]) -> Vec<Page> {
     }
     let mut current: Option<String> = None;
     let mut out = Vec::new();
-    let mut work = TITLE_WORK;
     for (i, text) in pages.iter().enumerate() {
         let number = i as i32 + 1;
         let mut cut = 0;
@@ -1281,7 +1290,7 @@ fn pdf_pages(pages: &[&str], outline: &[(usize, String, i32)]) -> Vec<Page> {
             false => text.to_ascii_lowercase(),
         };
         for (title, path) in here {
-            let at = find_loose(&lower[cut..], title, &mut work).map_or(cut, |at| cut + at);
+            let at = find_loose(&lower[cut..], title, work).map_or(cut, |at| cut + at);
             if at > cut || (at == 0 && cut == 0) {
                 out.push(Page {
                     number: Some(number),
@@ -2510,10 +2519,18 @@ mod tests {
         let outline: Vec<(usize, String, i32)> =
             (0..MAX_BOOKMARKS).map(|_| (1, title.clone(), 1)).collect();
         let page = "a ".repeat(TITLE_WINDOW / 2);
+        // The budget is a count of bytes compared, so that is what is checked: a small
+        // one runs out part-way through the bookmarks, and the rest are not looked for.
+        let mut work = 8 * 1024 * 1024;
+        let read = pdf_pages_within(&[page.as_str()], &outline, &mut work);
+        assert_eq!(work, 0);
+        assert_eq!(read.len(), 1);
+        // The real budget ends the work too. How long that takes depends on the machine
+        // and the build, so the clock only tells minutes from hours.
         let started = Instant::now();
         let read = pdf_pages(&[page.as_str()], &outline);
         assert!(
-            started.elapsed() < Duration::from_secs(30),
+            started.elapsed() < Duration::from_secs(300),
             "{:?}",
             started.elapsed()
         );

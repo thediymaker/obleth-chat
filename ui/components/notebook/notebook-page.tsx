@@ -44,6 +44,7 @@ import {
   type PageRead,
   readAgain,
   removeRead,
+  retryGuide,
   retryRead,
   type Source,
   setOnlySources,
@@ -252,6 +253,7 @@ function SourcesPane({ projectId, n }: { projectId: string; n: Notebook }) {
                   onReadAgain={g.mine && n.webPages ? () => pages(() => readAgain(projectId, d.id)) : undefined}
                   onDismiss={d.reading ? () => pages(() => removeRead(d.reading!.id)) : undefined}
                   onRetry={d.reading && n.webPages ? () => pages(() => retryRead(d.reading!.id)) : undefined}
+                  onGuideAgain={d.guide?.canRetry ? () => pages(() => retryGuide(projectId, d.id)) : undefined}
                 />
               ))}
             </ul>
@@ -338,6 +340,7 @@ function SourceRow({
   onReadAgain,
   onRetry,
   onDismiss,
+  onGuideAgain,
 }: {
   d: Source;
   open: boolean;
@@ -348,6 +351,8 @@ function SourceRow({
   onReadAgain?: () => void;
   onRetry?: () => void;
   onDismiss?: () => void;
+  /** Tries a failed guide again; only for the document's owner. */
+  onGuideAgain?: () => void;
 }) {
   const ready = d.status === "ready";
   const name = sourceName(d);
@@ -357,24 +362,26 @@ function SourceRow({
     <li data-source={d.id}>
       <div className="flex items-start gap-2.5 rounded-md px-1.5 py-1.5 hover:bg-accent">
         <Checkbox className="mt-0.5" checked={d.ticked} onCheckedChange={(v) => onTick(v === true)} aria-label={`Use ${name}`} />
-        <button type="button" className="grid min-w-0 flex-1 gap-0.5 text-left" aria-expanded={open} onClick={onOpen}>
-          <span className={cn("line-clamp-2 text-md leading-snug break-words", d.ticked ? "text-foreground" : "text-text-2")} title={d.name}>
-            {name}
+        <button type="button" className="flex min-w-0 flex-1 items-start gap-2.5 text-left" aria-expanded={open} onClick={onOpen}>
+          <span className="grid min-w-0 flex-1 gap-0.5">
+            <span className={cn("line-clamp-2 text-md leading-snug break-words", d.ticked ? "text-foreground" : "text-text-2")} title={d.name}>
+              {name}
+            </span>
+            {again?.status === "reading" ? (
+              <span role="status" className="text-xs text-signal">
+                Reading the page again…
+              </span>
+            ) : ready ? (
+              <span className="text-xs text-muted-foreground">{sourceMeta(d)}</span>
+            ) : (
+              <span className="justify-self-start">
+                <Status d={d} />
+              </span>
+            )}
+            {again?.status === "failed" && <span className="text-xs text-amber">Could not read it again: {again.error || "the page did not load."}</span>}
           </span>
-          {again?.status === "reading" ? (
-            <span role="status" className="text-xs text-signal">
-              Reading the page again…
-            </span>
-          ) : ready ? (
-            <span className="text-xs text-muted-foreground">{sourceMeta(d)}</span>
-          ) : (
-            <span className="justify-self-start">
-              <Status d={d} />
-            </span>
-          )}
-          {again?.status === "failed" && <span className="text-xs text-amber">Could not read it again: {again.error || "the page did not load."}</span>}
+          <ChevronDown className={cn("mt-1 size-3.5 shrink-0 text-faint transition-transform", open && "rotate-180")} aria-hidden="true" />
         </button>
-        <ChevronDown className={cn("mt-1 size-3.5 shrink-0 text-faint transition-transform", open && "rotate-180")} aria-hidden="true" />
       </div>
       {open && (
         <div className="mb-1.5 ml-8 grid gap-2 rounded-md border bg-card px-3 py-2.5 text-sm" data-guide>
@@ -393,6 +400,18 @@ function SourceRow({
             </>
           ) : d.guide?.status === "running" ? (
             <p className="text-muted-foreground">A short guide to this source is being written.</p>
+          ) : d.guide?.status === "failed" ? (
+            <p className="text-muted-foreground">
+              No guide could be made for this source.{d.guide.error && <> {d.guide.error}</>}
+              {onGuideAgain && (
+                <>
+                  {" "}
+                  <button type="button" className="text-foreground underline-offset-2 hover:underline" onClick={onGuideAgain}>
+                    Try again
+                  </button>
+                </>
+              )}
+            </p>
           ) : ready ? (
             <p className="text-muted-foreground">No guide for this source.</p>
           ) : null}

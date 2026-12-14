@@ -219,7 +219,7 @@ export function ProjectDialog({ open, onOpenChange, project, asApp = false, from
             <div className="flex items-center gap-3 rounded-md border border-destructive/30 p-3">
               <div className="grow">
                 <strong className="block text-md font-medium">Delete project</strong>
-                <small className="text-xs text-muted-foreground">Its chats and saved items are kept, outside any project.</small>
+                <small className="text-xs text-muted-foreground">Its synced code, board, notebooks, log, papers and slides go with it. Its chats and saved items are kept, outside any project.</small>
               </div>
               <Button type="button" size="sm" variant="outline" className="text-destructive-foreground" onClick={() => setDeleting(true)}>
                 <Trash2 /> Delete
@@ -248,7 +248,7 @@ export function ProjectDialog({ open, onOpenChange, project, asApp = false, from
           open={deleting}
           onOpenChange={setDeleting}
           title="Delete this project?"
-          text="The project, its instructions and its collection choices are deleted. Its chats and saved items are kept, outside any project."
+          text="The project is deleted with its instructions, its collection choices, the code synced to it, its board, notebooks, log, papers and slides. Its chats and saved items are kept, outside any project, and each chat's workspace keeps its files."
           cancel="Keep project"
           label="Delete project"
           action={remove}

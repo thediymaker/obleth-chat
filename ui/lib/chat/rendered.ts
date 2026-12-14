@@ -321,7 +321,34 @@ function drawMermaid(source: string): Promise<Drawing> {
 }
 type SmilesDrawer = typeof import("smiles-drawer").default;
 const smilesLoading: { loading?: Promise<SmilesDrawer> } = {};
-// One molecule per line: a SMILES string, then an optional name.
+export interface Molecule {
+  smiles: string;
+  name: string;
+  tree: unknown;
+}
+/** The molecules of a SMILES block, one per line: a SMILES string, then an optional
+ *  name. A line that isn't SMILES right after a molecule with no name is that
+ *  molecule's name, as models often write it; any other line that isn't SMILES is
+ *  left out, with why. */
+export async function moleculesOf(lines: string[], parse: (smiles: string) => Promise<unknown>): Promise<{ molecules: Molecule[]; failed: { line: string; error: unknown }[] }> {
+  const molecules: Molecule[] = [],
+    failed: { line: string; error: unknown }[] = [];
+  let previous: Molecule | null = null;
+  for (const line of lines) {
+    const [smiles = "", ...name] = line.split(/\s+/);
+    try {
+      const molecule = { smiles, name: name.join(" "), tree: await parse(smiles) };
+      molecules.push(molecule);
+      previous = molecule;
+    } catch (error) {
+      if (previous && !previous.name) previous.name = line;
+      else failed.push({ line, error });
+      previous = null;
+    }
+  }
+  return { molecules, failed };
+}
+// Each molecule that parses is drawn; the lines that don't are named under them.
 async function drawSmiles(source: string): Promise<Drawing> {
   const SmilesDrawer = await once(smilesLoading, () => import("smiles-drawer").then((module) => module.default));
   const lines = source
@@ -329,23 +356,25 @@ async function drawSmiles(source: string): Promise<Drawing> {
     .map((l) => l.trim())
     .filter(Boolean);
   if (!lines.length) return { error: "There is no SMILES to draw." };
-  if (lines.length > 12) return { error: "Chat draws up to 12 molecules in one block." };
+  if (lines.length > 24) return { error: "Chat draws up to 12 molecules in one block." };
+  const { molecules, failed } = await moleculesOf(lines, (smiles) => new Promise<unknown>((resolve, reject) => SmilesDrawer.parse(smiles, resolve, reject)));
+  if (molecules.length > 12) return { error: "Chat draws up to 12 molecules in one block." };
+  if (!molecules.length) return { error: `Couldn’t draw this molecule: ${firstLine(failed[0]?.error)}` };
   // The drawer measures text, so it draws into the page, out of sight.
   const stage = document.createElement("div");
   stage.className = "drawing-stage";
   document.body.append(stage);
   try {
     const figures: string[] = [];
-    for (const line of lines) {
-      const [smiles = "", ...name] = line.split(/\s+/);
-      const tree = await new Promise<unknown>((resolve, reject) => SmilesDrawer.parse(smiles, resolve, reject));
+    for (const { smiles, name, tree } of molecules) {
       const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
       stage.append(svg);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any -- its typings name the tree type privately
       new (SmilesDrawer.SvgDrawer as any)({ width: 280, height: 220 }).draw(tree, svg, theme());
-      figures.push(`<figure>${svg.outerHTML}<figcaption>${escape(name.join(" ") || smiles)}</figcaption></figure>`);
+      figures.push(`<figure>${svg.outerHTML}<figcaption>${escape(name || smiles)}</figcaption></figure>`);
     }
-    return { html: figures.join("") };
+    const error = failed.length ? `Couldn’t draw ${failed.map((f) => `“${f.line.slice(0, 80)}”`).join(", ")}: ${firstLine(failed[0]!.error)}` : undefined;
+    return { html: figures.join(""), error };
   } catch (error) {
     return { error: `Couldn’t draw this molecule: ${firstLine(error)}` };
   } finally {

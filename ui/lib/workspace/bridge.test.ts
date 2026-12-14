@@ -149,6 +149,43 @@ describe("the workspace bridge", () => {
     expect(bridge.space("c1").workspace?.status).toBe("starting");
   });
 
+  it("says the app is starting, not that there is nothing to preview, while a woken workspace brings its server back", async () => {
+    vi.useFakeTimers();
+    try {
+      let n = 0;
+      const api = {
+        request: vi.fn(async (_path: string, options: any = {}) => {
+          if (options.method === "POST") return { workspace: { status: "stopped", previewPort: null } };
+          n++;
+          return { workspace: { status: "running", previewPort: n < 3 ? null : 3000 } };
+        }),
+      };
+      const bridge = createWorkspaceBridge({ api, enabled: () => true, changed: () => {}, showTab: () => {}, viewing: () => true });
+      await bridge.wake("c1");
+      expect(bridge.space("c1").appStarting).toBe(true);
+      await vi.advanceTimersByTimeAsync(2000);
+      // Running, its server not yet back.
+      expect(bridge.space("c1").workspace?.status).toBe("running");
+      expect(bridge.space("c1").appStarting).toBe(true);
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(bridge.space("c1").workspace?.previewPort).toBe(3000);
+      expect(bridge.space("c1").appStarting).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows a starting workspace running once a step has run in it", async () => {
+    const { bridge, calls } = setup(() => ({ workspace: { status: "starting", previewPort: null } }));
+    await bridge.load("c1");
+    bridge.onEvent(tool({ id: "t1", tool: "run_command", status: "running" }), assistant, "c1");
+    expect(bridge.space("c1").workspace?.status).toBe("starting");
+    bridge.onEvent(tool({ id: "t1", tool: "run_command", status: "completed" }), assistant, "c1");
+    expect(bridge.space("c1").workspace?.status).toBe("running");
+    // And Chat is asked again for the rest of its state.
+    await vi.waitFor(() => expect(calls.filter((c) => c.method === "GET")).toHaveLength(2));
+  });
+
   it("restarts the terminal from the reload button", async () => {
     const { bridge } = setup(() => ({ workspace: running }));
     await bridge.load("c1");

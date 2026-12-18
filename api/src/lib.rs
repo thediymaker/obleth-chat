@@ -1642,6 +1642,8 @@ async fn run_generation(
     }
     let work = async {
         let mut steps = 0;
+        // The thinking's length in UTF-16 units, as the browser counts, kept as it grows.
+        let mut thought_units = 0;
         // Every tool call id this turn has used, so no two calls share one.
         let mut call_ids = std::collections::HashSet::new();
         let mut checkpoint = tokio::time::interval(Duration::from_millis(750));
@@ -1676,7 +1678,7 @@ async fn run_generation(
             finish_reason = None;
             let step_start = content.len();
             // Where this step's thinking starts, in UTF-16 units as the browser counts.
-            let thought_from = reasoning_content.encode_utf16().count();
+            let thought_from = thought_units;
             let reasoning_start = reasoning_content.len();
             let mut overthought = false;
             let round_began = Instant::now();
@@ -1950,6 +1952,7 @@ async fn run_generation(
                             wrote_last = Some(now);
                             if channel == "reasoning" {
                                 reasoning_content.push_str(delta);
+                                thought_units += delta.encode_utf16().count();
                                 if tool_turn
                                     && reasoning_content.len() - reasoning_start
                                         > STEP_THINKING_BYTES
@@ -1968,7 +1971,7 @@ async fn run_generation(
                     }
                 }
             }
-            let thought_to = reasoning_content.encode_utf16().count();
+            let thought_to = thought_units;
             if tool_turn && thought_to > thought_from {
                 let entry = json!({"id":format!("thought-{steps}"),"kind":"thought","from":thought_from,"to":thought_to,"durationMs":round_began.elapsed().as_millis() as u64,"status":"completed"});
                 record(&mut activity, &entry, true);

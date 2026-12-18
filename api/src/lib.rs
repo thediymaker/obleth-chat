@@ -3278,16 +3278,21 @@ async fn run_generation(
             tokio::time::sleep(Duration::from_millis(150 * (attempt + 1))).await;
         }
     }
+    // The model the reply is stored under: Auto's choice once it is recorded. Work
+    // that follows the reply names this one, so it neither finds "auto" in place of
+    // the stored model nor routes a second time.
+    let mut recorded_model = resolved.model.clone();
     if persisted.is_err() {
         status = "error";
         tracing::error!("could not persist completed chat generation");
     } else if let Some(model) = &served {
-        if let Err(error) = s
+        match s
             .store
             .set_served_model(turn.assistant_id, model, auto_why.as_ref())
             .await
         {
-            tracing::warn!("could not record the model Auto chose: {error:?}");
+            Ok(()) => recorded_model = model.clone(),
+            Err(error) => tracing::warn!("could not record the model Auto chose: {error:?}"),
         }
     }
     for (key, kind) in [
@@ -3339,7 +3344,7 @@ async fn run_generation(
                     user.clone(),
                     id,
                     turn.assistant_id,
-                    resolved.model.clone(),
+                    recorded_model.clone(),
                 ),
             )
             .await

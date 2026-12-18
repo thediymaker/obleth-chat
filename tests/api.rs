@@ -63,7 +63,7 @@ fn verify(headers: &HeaderMap, f: &Fake) -> Value {
 async fn fake_models(State(f): State<Fake>, headers: HeaderMap) -> Json<Value> {
     let _ = verify(&headers, &f);
     *f.listed.lock().unwrap() += 1;
-    Json(json!({"data":[{"id":"fixture-model"}]}))
+    Json(json!({"data":[{"id":"fixture-model"},{"id":"routed-model"}]}))
 }
 async fn fake_chat(
     State(f): State<Fake>,
@@ -73,13 +73,16 @@ async fn fake_chat(
     let claims = verify(&headers, &f);
     assert!(headers.get("x-obleth-session-id").is_some());
     assert_eq!(body["stream_options"]["include_usage"], true);
-    // No output limit is sent unless someone set one: the model's own applies.
-    assert!(body.get("max_tokens").is_none(), "{body}");
     let messages = body["messages"].as_array().unwrap();
     let mode = messages.last().unwrap()["content"]
         .as_str()
         .unwrap()
         .to_string();
+    // No output limit is sent unless someone set one: the model's own applies. Follow-up
+    // questions, written after a reply from the question and answer, have a small one.
+    let follow_up =
+        serde_json::from_str::<Value>(&mode).is_ok_and(|v| v.get("userQuestion").is_some());
+    assert!(follow_up || body.get("max_tokens").is_none(), "{body}");
     // Chat's note after a dropped connection: the "model" carries on, or drops again.
     let dropped = mode.starts_with("[Chat: the connection to the model dropped");
     let always = messages.iter().any(|m| m["content"] == "always-broken");
@@ -172,12 +175,12 @@ async fn fake_chat(
         .into_response()
 }
 async fn fixture(pool: PgPool) -> (Router, AppState, Fake, tokio::task::JoinHandle<()>) {
-    fixture_stalling(pool, None).await
+    fixture_with(pool, |_| {}).await
 }
-/// The fixture, with turns that stop waiting after `stall` without output.
-async fn fixture_stalling(
+/// The fixture, with the app's state changed by `adjust` before it serves.
+async fn fixture_with(
     pool: PgPool,
-    stall: Option<Duration>,
+    adjust: impl FnOnce(&mut AppState),
 ) -> (Router, AppState, Fake, tokio::task::JoinHandle<()>) {
     let pem = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)
         .unwrap()
@@ -216,9 +219,7 @@ async fn fixture_stalling(
     .unwrap();
     let mut state = AppState::new(auth, pool, Some(gateway), 4);
     state.followups_enabled = false;
-    if let Some(stall) = stall {
-        state.stall = stall;
-    }
+    adjust(&mut state);
     (router(state.clone(), "branding".into()), state, fake, task)
 }
 fn req(method: &str, path: &str, body: Value, cookie: &str, csrf: &str) -> Request<Body> {
@@ -689,7 +690,7 @@ async fn a_gateway_failure_at_step_start_is_sent_again_like_a_drop(pool: PgPool)
 
 #[sqlx::test(migrations = "./migrations")]
 async fn a_model_that_keeps_the_connection_open_but_writes_nothing_stalls(pool: PgPool) {
-    let (app, state, fake, task) = fixture_stalling(pool, Some(Duration::from_secs(2))).await;
+    let (app, state, fake, task) = fixture_with(pool, |s| s.stall = Duration::from_secs(2)).await;
     let (cookie, csrf, session) = login(&app, "test-admin").await;
     let owner = Uuid::parse_str(session["user"]["id"].as_str().unwrap()).unwrap();
     let id = conversation(&app, &cookie, &csrf).await;
@@ -808,6 +809,47 @@ async fn auto_goes_to_the_gateway_router_and_records_the_model_it_chose(pool: Pg
     // Nobody turned comparing on: the reply stands alone.
     assert!(settings.get("compare").is_none());
     assert_eq!(fake.seen.lock().unwrap().len(), 2);
+    task.abort();
+}
+
+/// Follow-up questions for an Auto reply are written by the model that answered,
+/// under the name the reply is stored with.
+#[sqlx::test(migrations = "./migrations")]
+async fn an_auto_reply_gets_follow_ups_from_the_model_that_answered(pool: PgPool) {
+    let (app, _, fake, task) = fixture_with(pool.clone(), |s| s.followups_enabled = true).await;
+    let (cookie, csrf, _) = login(&app, "test-admin").await;
+    let id = conversation(&app, &cookie, &csrf).await;
+    let response = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/api/conversations/{id}/messages"),
+            json!({"content":"Question", "model":"auto"}),
+            &cookie,
+            &csrf,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await.unwrap();
+    let asked = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let models: Vec<Value> = fake
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|seen| seen["body"]["model"].clone())
+                .collect();
+            if models.len() > 1 {
+                return models;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the follow-up request was sent");
+    assert_eq!(asked, [json!("auto"), json!("routed-model")]);
     task.abort();
 }
 

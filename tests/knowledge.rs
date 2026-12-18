@@ -640,6 +640,74 @@ async fn indexing_rides_out_a_busy_gateway_and_resumes_where_it_stopped(pool: Pg
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_retry_still_queued_when_the_model_changes_embeds_every_passage_again(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = login(&f.app, "test-admin").await;
+    let (_, created) = call(
+        &f.app,
+        "POST",
+        "/api/knowledge/collections",
+        json!({"name":"Long"}),
+        &admin,
+    )
+    .await;
+    let collection = created["collection"]["id"].as_str().unwrap().to_owned();
+    // Fails at the sixth batch, after 80 passages are stored with the first model.
+    REFUSE.lock().unwrap().push(("driftq085".into(), u32::MAX));
+    let (_, uploaded) = upload(
+        &f.app,
+        &collection,
+        "drift.txt",
+        long_document("driftq", 120),
+        &admin,
+    )
+    .await;
+    let id = uploaded["document"]["id"].as_str().unwrap().to_owned();
+    let documents = settled(&f.app, &collection, &admin).await;
+    let drift = documents.iter().find(|d| d["id"] == id.as_str()).unwrap();
+    assert_eq!(drift["status"], "failed", "{drift}");
+    for (word, left) in REFUSE.lock().unwrap().iter_mut() {
+        if word == "driftq085" {
+            *left = 0;
+        }
+    }
+    // Retried, but not yet picked up, when the model changes.
+    sqlx::query(
+        "UPDATE knowledge_documents SET status='queued', attempts=0, error=NULL WHERE id=$1::uuid",
+    )
+    .bind(&id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = f.embedded.lock().unwrap().len();
+    let (status, changed) = call(
+        &f.app,
+        "PATCH",
+        "/api/admin/knowledge/embedding",
+        json!({"model":"fixture-embed-2"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    let documents = settled(&f.app, &collection, &admin).await;
+    let drift = documents.iter().find(|d| d["id"] == id.as_str()).unwrap();
+    assert_eq!(drift["status"], "ready", "{drift}");
+    let mut again: Vec<usize> = f.embedded.lock().unwrap()[before..]
+        .iter()
+        .filter(|b| b["model"] == "fixture-embed-2")
+        .flat_map(|b| b["input"].as_array().unwrap().clone())
+        .filter_map(|t| {
+            let text = t.as_str()?;
+            let at = text.find("driftq")? + "driftq".len();
+            text[at..at + 3].parse().ok()
+        })
+        .collect();
+    again.sort_unstable();
+    again.dedup();
+    assert_eq!(again, (0..120).collect::<Vec<usize>>());
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn an_upload_wakes_the_idle_worker(pool: PgPool) {
     let f = fixture(pool).await;
     let admin = login(&f.app, "test-admin").await;
@@ -1816,6 +1884,76 @@ async fn library_edits_keep_the_address_and_a_search_filters_before_it_pages(poo
     };
     assert_eq!(next["items"].as_array().unwrap().len(), 3);
     assert!(titles(&next).iter().all(|t| !titles(&first).contains(t)));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pinning_an_item_keeps_an_edit_that_lands_meanwhile(pool: PgPool) {
+    let f = fixture(pool).await;
+    let admin = login(&f.app, "test-admin").await;
+    let (status, made) = call(
+        &f.app,
+        "POST",
+        "/api/saved",
+        json!({"kind":"note","title":"HBM notes","body":"first draft"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let id: uuid::Uuid = made["item"]["id"].as_str().unwrap().parse().unwrap();
+
+    // An edit holds the row while the pin arrives; it commits only once the pin waits.
+    let mut edit = f.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM saved_items WHERE id=$1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *edit)
+        .await
+        .unwrap();
+    let pin = tokio::spawn({
+        let (app, admin) = (f.app.clone(), admin.clone());
+        async move {
+            call(
+                &app,
+                "PATCH",
+                &format!("/api/saved/{id}"),
+                json!({"pinned":true}),
+                &admin,
+            )
+            .await
+        }
+    });
+    for _ in 0..200 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sqlx::query("UPDATE saved_items SET body='second draft', embedding=NULL WHERE id=$1")
+        .bind(id)
+        .execute(&mut *edit)
+        .await
+        .unwrap();
+    edit.commit().await.unwrap();
+
+    let (status, pinned) = pin.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{pinned}");
+    assert_eq!(pinned["item"]["pinned"], true);
+    assert_eq!(pinned["item"]["body"], "second draft");
+    let (_, read) = call(
+        &f.app,
+        "GET",
+        &format!("/api/saved/{id}"),
+        Value::Null,
+        &admin,
+    )
+    .await;
+    assert_eq!(read["item"]["body"], "second draft");
+    assert_eq!(read["item"]["pinned"], true);
 }
 
 #[sqlx::test(migrations = "./migrations")]

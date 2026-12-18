@@ -2,6 +2,32 @@
 
 Each release's section is also its GitHub Release notes.
 
+## v1.11.1
+
+**Fixes**
+
+- **Choosing a side of a sync conflict a second time no longer deletes the file.** Keep mine or Keep the project's, pressed again from a tab still showing the conflict (or right after the first press), found the file's two versions gone and took that as a side that had deleted it, so finishing the sync deleted the file from the project. A file already settled is now turned away and left as it is, choices in one workspace take turns, and the buttons stay off until the list is current. A side that really deleted the file still keeps it deleted.
+- **Follow-up questions show under replies Auto wrote.** The reply was stored under the model Auto chose, but the follow-ups were asked for under "auto", which never matched, so Auto replies had none. They are now written by the model that answered.
+- **A suggested question, a source check's Ask the model, Carry on after the browser, answers to the model's questions and Resolve with the model no longer take what is in the composer.** Each sent the composer's unfinished text, files and picked context with it and cleared them. They now send only their own words, into the chat they belong to, and the composer keeps its draft.
+- **A new chat still being created no longer takes the next chat's project.** Starting another chat while the server created the first one gave the first one the second one's project, card, collections, starting code, workspace and browser, and cleared them from the second. Each chat now starts as it was when its message was sent.
+- **A notebook question asked before the notebook's chat has opened is no longer sent to a new, ordinary chat.** The composer, suggested questions and a source's questions wait for the notebook's chat (the send button is off until it has loaded, and a question says to ask again in a moment), and a message is never sent from a page whose chat has not loaded.
+- **In an app, a Response inside an If or Decide in For each ends that item.** It ended only its branch, so the item's later steps still ran, made their calls and replaced the item's result.
+- **A day of a project log is no longer written twice by two Chat servers.** A server that listed a day as due before another one wrote it could write it again, charging the person for a second model call. The day is checked again when it is claimed; Write again still rewrites it.
+- **A note sent with Steer that the reply never read goes back to its own chat.** It went into whichever composer was on screen when the reply ended, and only when the reply ended in the stream, not after reconnecting or Stop. It now returns to its own chat's composer, once, when that chat is open.
+- **Opening several chats at once no longer turns a workspace away.** Each chat asked the cluster for the person's container, and the cluster counts each request against the namespace's memory and CPU quota for a moment even when the container is already there, so some chats were told all workspace slots were in use while it started. Chat now asks once; the same holds for the browser.
+- **Pinning a Library item, or changing one thing about it, no longer undoes an edit made at the same moment.** The change read the item, filled in the rest from that copy and saved it all back, so a pin racing a body edit put the old text back. The item is now held while it is read and saved.
+- **A document waiting to be retried is indexed again from the start when the embedding model changes.** It kept the passages made with the old model and added the rest with the new one, mixing two models in one document.
+- **A routine is no longer skipped when a board pickup fails.** Its slot was used up but the run never started. Routines that are due now start first, and a card that could not be taken waits for the next pass.
+- **Memory works on a server without object storage.** It read chats only when the Library was set up, which needs a bucket. Only embeddings need one now.
+- **A research run keeps its objective however many other numbers it prints.** After 40 other names the objective was no longer recorded, and the run had no result.
+- **A batch's columns never end up with the same name.** A file with price, price and price_2 got two columns named price_2, so the preview showed the wrong values and the batch was refused. Short rows are no longer padded out, and a file wider than 200 columns is refused when it is uploaded.
+- **A quoted search finds required and excluded words anywhere in a long message.** With a phrase in quotes, the other words had to be in the same 8,000 characters as the phrase, so long messages were missed or wrongly matched.
+- **A model that only repeats its usage no longer keeps a reply waiting.** Usage counts as the model working only when its count goes up, so such a reply stops when nothing has been written for the usual time.
+- **A reply with a request that reported no usage is counted as incomplete.** Its known usage is kept as reported, and the daily allowance adds an estimate for the request that said nothing, where before it charged nothing for it.
+- **Exporting several chats that share a file is lighter.** The file is read only for the chats that include it.
+- **Importing a very large export holds less memory.** Messages that are shortened on import give back the memory they no longer use, and the import's size limit counts what is kept.
+- **A workspace or browser started from several chats at once starts once.** Starts of one pod wait for the first, and a start that finds its volume was just made by another uses it rather than reporting the storage as full.
+
 ## v1.11.0
 
 **Changes**

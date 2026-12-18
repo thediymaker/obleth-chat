@@ -212,12 +212,12 @@ test("the list under the reply opens each result, and green is only for what cod
 test("with nothing to check against, the owner can ask the model to find sources", async () => {
   const none: Check = { ...found, outcome: "no_sources", result: { findings: [], searched: [] } };
   const { store } = view([none]);
-  const send = vi.spyOn(store, "send").mockResolvedValue(undefined as never);
+  const say = vi.spyOn(store, "say").mockResolvedValue(true);
   const list = await screen.findByRole("region", { name: "Source checks" });
   fireEvent.click(within(list).getByRole("button", { name: /This chat has no sources to check against/ }));
   expect(screen.getByText(/It has no attached files, knowledge collections or research runs/)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Ask the model to find sources" }));
-  expect(send).toHaveBeenCalledWith(askForSources("the knee is at 320"));
+  expect(say).toHaveBeenCalledWith("c1", askForSources("the knee is at 320"));
   expect(askForSources("the knee is at 320")).toBe("Find sources for this statement and say where each comes from:\n\n> the knee is at 320");
 });
 

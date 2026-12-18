@@ -165,6 +165,70 @@ describe("sending from the home screen", () => {
     }
   });
 
+  it("sets a chat still being created up as it was drafted, and leaves the next draft alone", async () => {
+    const { api: shared } = await import("@/lib/api");
+    const { chatDraft } = await import("./chat-draft");
+    const puts: { path: string; body: unknown }[] = [];
+    const request = vi.spyOn(shared, "request").mockImplementation(async (path: string, init: any = {}) => {
+      if (init.method === "PUT") puts.push({ path, body: init.body });
+      return {} as never;
+    });
+    let create: (() => void) | undefined;
+    try {
+      const { store, calls, stream } = setup({
+        "POST /api/conversations": () => new Promise((done) => (create = () => done({ conversation: conversation() }))),
+        "PUT /api/conversations/c1/browser": () => ({ on: true }),
+        "POST /api/conversations/c1/messages": () => ({ body: null }),
+        "GET /api/conversations/c1": () => ({ conversation: conversation() }),
+      });
+      chatDraft.setProject("p-a");
+      chatDraft.setCollections(["k-a"]);
+      store.code.setStart({ sha: "a1" });
+      await store.toggleBrowser();
+      const sending = store.send("Hello");
+      await until(() => !!create);
+      // While the server creates it, the person drafts another chat, in another project.
+      store.newChat();
+      chatDraft.setProject("p-b");
+      chatDraft.setCollections(["k-b"]);
+      store.code.setStart({ sha: "b2" });
+      await store.toggleBrowser();
+      create!();
+      await until(() => calls.some((c) => c.path.endsWith("/messages")));
+      expect(puts).toEqual(
+        expect.arrayContaining([
+          { path: "/api/conversations/c1/project", body: { projectId: "p-a" } },
+          { path: "/api/conversations/c1/knowledge", body: { collectionIds: ["k-a"] } },
+          { path: "/api/conversations/c1/code/start", body: { sha: "a1" } },
+        ]),
+      );
+      expect(calls).toContainEqual(expect.objectContaining({ path: "/api/conversations/c1/browser", method: "PUT", body: { on: true } }));
+      expect(chatDraft.get()).toMatchObject({ project: "p-b", collections: ["k-b"] });
+      expect(store.code.start()).toEqual({ sha: "b2" });
+      expect(store.browserDraft).toBe(true);
+      stream.send("done", { status: "completed" });
+      await sending;
+    } finally {
+      request.mockRestore();
+      chatDraft.reset();
+    }
+  });
+
+  it("sends nothing while the chat in the address is still opening, and makes no other chat", async () => {
+    const { store, calls } = setup({ "GET /api/conversations/c9": () => new Promise(() => {}) });
+    // A notebook's chat, still loading: neither the composer nor a question goes anywhere.
+    store.setRoute(routeOf("/projects/p1/notebook/c9"));
+    store.draft = "Hello";
+    await store.send("Hello");
+    expect(await store.say("c9", "Which models were tried?")).toBe(false);
+    // The notebook before it has a chat at all.
+    store.setRoute(routeOf("/projects/p1/notebook"));
+    await store.send("Hello");
+    expect(store.ready).toBe(false);
+    expect(calls.filter((c) => c.method === "POST")).toEqual([]);
+    expect(store.draft).toBe("Hello");
+  });
+
   it("creates the chat, streams the reply and settles on the saved one", async () => {
     const { store, calls, go, chats, stream } = setup({
       "POST /api/conversations": () => ({ conversation: conversation() }),
@@ -260,6 +324,40 @@ describe("an open chat", () => {
     expect(t.store.active!.messages[3]!.status).toBe("cancelled");
     t.stream.end();
     await sending;
+  });
+
+  it("gives a note the reply never read back to its own chat, once, not to the chat on screen", async () => {
+    const finished = [...done("First answer"), { id: "u2", role: "user", content: "More", status: "completed" }, { id: "a2", role: "assistant", content: "Done", status: "completed" }] as Message[];
+    const t = await opened({
+      "POST /api/conversations/c1/messages": () => ({ body: null }),
+      "POST /api/conversations/c1/steer": () => ({}),
+      "GET /api/conversations/c2": () => ({ conversation: conversation({ id: "c2", title: "Other" }) }),
+    });
+    const sending = t.store.send("More");
+    await flush();
+    t.stream.send("meta", { messageId: "a2", userMessageId: "u2", generationId: "g2" });
+    await t.store.steer("Use the newer data");
+    // The person goes to another chat and types there while the first one finishes.
+    t.store.setRoute(routeOf("/chat/c2"));
+    await until(() => t.store.active?.id === "c2");
+    t.store.draft = "Half a thought";
+    t.save(conversation({ messages: finished }));
+    t.stream.send("done", { status: "completed" });
+    t.stream.end();
+    await sending;
+    await until(() => !t.store.operations.has("c1"));
+    expect(t.store.draft).toBe("Half a thought");
+    // Back in the first chat, the note is in its composer, and only the once.
+    t.store.draft = "";
+    t.store.setRoute(routeOf("/chat/c1"));
+    await until(() => t.store.active?.id === "c1" && !t.store.loadingChat);
+    expect(t.store.draft).toBe("Use the newer data");
+    t.store.draft = "";
+    t.store.setRoute(routeOf("/chat/c2"));
+    await until(() => t.store.active?.id === "c2");
+    t.store.setRoute(routeOf("/chat/c1"));
+    await until(() => t.store.active?.id === "c1" && !t.store.loadingChat);
+    expect(t.store.draft).toBe("");
   });
 
   it("reconnects to the saved reply after the stream drops", async () => {

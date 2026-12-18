@@ -1496,6 +1496,68 @@ async fn a_chat_with_a_file_too_large_to_export_still_exports(pool: PgPool) {
     assert_eq!(json["leftOut"], json!(["weights.npy"]));
 }
 
+#[sqlx::test(migrations = "./migrations")]
+async fn two_chats_sharing_a_file_that_fits_once_export_it_once(pool: PgPool) {
+    use obleth_chat::store::Store;
+    let app = fixture(&pool).await;
+    let alice = session(&pool).await;
+    let (status, file) = json_of(
+        app.clone()
+            .oneshot(raw_upload(
+                &alice,
+                "weights.npy",
+                Body::from(vec![7u8; 6 * 1024 * 1024]),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{file}");
+    let file: Uuid = file["id"].as_str().unwrap().parse().unwrap();
+    let store = Store::new(pool.clone());
+    let mut chats = vec![];
+    for title in ["First", "Second"] {
+        let chat = store.create(alice.id, title, "text").await.unwrap();
+        let turn = store
+            .start_turn_attached(
+                alice.id,
+                chat.id,
+                "Load this",
+                "text",
+                "",
+                0.7,
+                256,
+                None,
+                1.0,
+                "text",
+                &[file],
+                false,
+            )
+            .await
+            .unwrap();
+        store
+            .finish_turn(
+                alice.id,
+                chat.id,
+                turn.generation_id,
+                "Loaded",
+                "completed",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        chats.push(chat.id);
+    }
+    let archive = store.export(alice.id, &chats).await.unwrap();
+    assert_eq!(archive.left_out, ["weights.npy"]);
+    let attached = |i: usize| archive.conversations[i].messages[0].attachments.len();
+    assert_eq!((attached(0), attached(1)), (1, 0));
+    assert!(archive.conversations[1].messages[0]
+        .content
+        .contains("[Attached file \"weights.npy\" was left out of this export"));
+}
+
 thread_local! {
     static QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

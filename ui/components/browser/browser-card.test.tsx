@@ -23,7 +23,7 @@ describe("the browser cards", () => {
     expect(screen.getByText("This needs the web")).toBeInTheDocument();
     expect(screen.getByText("To read the paper")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Turn on browser" }));
-    await waitFor(() => expect(store.send).toHaveBeenCalledWith("The browser is on. Go ahead."));
+    await waitFor(() => expect(store.say).toHaveBeenCalledWith("c1", "The browser is on. Go ahead."));
     expect(calls).toContainEqual({ path: "/api/conversations/c1/browser", method: "PUT", body: { on: true } });
     expect(await screen.findByText("Turned on for this chat.")).toBeInTheDocument();
   });
@@ -46,7 +46,7 @@ describe("the browser cards", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show browser" }));
     expect(store.showTab).toHaveBeenCalledWith("c1", "browser");
     fireEvent.click(screen.getByRole("button", { name: "Hand back" }));
-    await waitFor(() => expect(store.send).toHaveBeenCalledWith("I’m done in the browser. Carry on."));
+    await waitFor(() => expect(store.say).toHaveBeenCalledWith("c1", "I’m done in the browser. Carry on."));
     expect(calls).toContainEqual({ path: "/api/conversations/c1/browser/control", method: "POST", body: { controller: "model" } });
     expect(await screen.findByText("Handed back.")).toBeInTheDocument();
   });

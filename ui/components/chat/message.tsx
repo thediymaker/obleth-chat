@@ -272,7 +272,7 @@ function FollowUps({ m, index }: { m: ChatMessage; index: number }) {
               key={i}
               type="button"
               disabled={store.streaming || store.switchingVersion}
-              onClick={() => store.send(q)}
+              onClick={() => store.say(store.active?.id, q)}
               className="flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-left text-md hover:bg-accent disabled:opacity-50"
             >
               <span>{q}</span>

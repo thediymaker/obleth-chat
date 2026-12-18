@@ -173,7 +173,7 @@ export function QuestionCard({ m, index }: { m: Message; index: number }) {
     form.step = Math.min(form.step + 1, questions.length - 1);
     update();
   };
-  const submit = () => store.send(answersText(questions, form));
+  const submit = () => store.say(store.active?.id, answersText(questions, form));
   return (
     <section className="mt-3 grid gap-3 rounded-lg border bg-card p-3" aria-label="Questions from the model">
       <div className="flex items-center justify-between gap-2">

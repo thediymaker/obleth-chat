@@ -253,7 +253,10 @@ struct Inner {
     /// Pod name to the address last confirmed for it, and when.
     confirmed: Mutex<HashMap<String, (String, Instant)>>,
     /// One pod check at a time per pod name; requests arriving meanwhile wait for it.
-    checks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    checks: Turns,
+    /// One start at a time per pod: chats starting the same pod at once wait for the
+    /// first, then find it running, rather than each taking the slot lock.
+    starts: Turns,
     /// Preview sign-ins confirmed live, and when.
     sign_ins: Mutex<HashMap<preview::Grant, Instant>>,
     /// Provider grants, when sign-ins follow them (OBLETH_CHAT_GATEWAY_AUTH=forward).
@@ -269,6 +272,43 @@ struct Inner {
 
 /// CPU in millicores and memory in bytes, by pod name.
 type PodUsage = HashMap<String, (i64, i64)>;
+
+/// One at a time per key, within this replica: callers for a key held wait their
+/// turn, and a key nobody holds or waits for is forgotten.
+#[derive(Default)]
+pub(crate) struct Turns(Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>);
+
+pub(crate) struct Turn<'a> {
+    turns: &'a Turns,
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Turns {
+    pub(crate) async fn take(&self, key: &str) -> Turn<'_> {
+        let lock = self
+            .0
+            .lock()
+            .unwrap()
+            .entry(key.to_owned())
+            .or_default()
+            .clone();
+        Turn {
+            turns: self,
+            held: Some(lock.lock_owned().await),
+        }
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.held.take();
+        self.turns
+            .0
+            .lock()
+            .unwrap()
+            .retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+}
 
 /// How long one reading of the pods' CPU and memory answers for.
 const USAGE_FRESH: Duration = Duration::from_secs(15);
@@ -288,7 +328,8 @@ impl Sandboxes {
                 http,
                 key: OnceCell::new(),
                 confirmed: Mutex::default(),
-                checks: Mutex::default(),
+                checks: Turns::default(),
+                starts: Turns::default(),
                 sign_ins: Mutex::default(),
                 grants: std::sync::OnceLock::new(),
                 password_sessions: std::sync::atomic::AtomicBool::new(true),
@@ -517,15 +558,7 @@ impl Sandboxes {
         if confirmed_within(POD_CHECK) {
             return Ok(true);
         }
-        let check = self
-            .inner
-            .checks
-            .lock()
-            .unwrap()
-            .entry(name.clone())
-            .or_default()
-            .clone();
-        let _turn = check.lock().await;
+        let _turn = self.inner.checks.take(&name).await;
         if confirmed_within(POD_CHECK) {
             return Ok(true);
         }
@@ -541,11 +574,6 @@ impl Sandboxes {
                 ));
             }
         };
-        self.inner
-            .checks
-            .lock()
-            .unwrap()
-            .retain(|_, check| Arc::strong_count(check) > 1);
         let serving = pod.is_some_and(|pod| serves(&pod, &sandbox.pod_slug, ip));
         {
             let mut confirmed = self.inner.confirmed.lock().unwrap();
@@ -759,6 +787,7 @@ impl Sandboxes {
 
     /// Starts the pod of record `pod` when it is not running, and records the outcome.
     async fn run_pod(&self, pod: Uuid, slug: &str) -> Result<(), String> {
+        let _turn = self.inner.starts.take(slug).await;
         let result = self.start(pod, slug).await;
         let pool = &self.inner.pool;
         match result {
@@ -1337,12 +1366,30 @@ pub(crate) async fn create_volume(kube: &Kube, manifest: &Value) -> Result<()> {
         .and_then(Value::as_str)
         .and_then(quantity_bytes)
         .unwrap_or(0);
-    if let Ok(quotas) = kube.list("resourcequotas", "").await {
-        if quotas.iter().any(|quota| !volume_fits(quota, bytes)) {
-            bail!("{STORAGE_FULL}");
+    // Another start of the same workspace or browser may make the volume between the
+    // look above and the quota read or the create, and its volume then fills the
+    // quota or takes the name: a refusal with that volume there is no refusal.
+    let fits = match kube.list("resourcequotas", "").await {
+        Ok(quotas) => quotas.iter().all(|quota| volume_fits(quota, bytes)),
+        Err(_) => true,
+    };
+    let refused = if fits {
+        match kube.create("persistentvolumeclaims", manifest).await {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
         }
+    } else {
+        anyhow::anyhow!("{STORAGE_FULL}")
+    };
+    if usable(kube.get("persistentvolumeclaims", name).await?.as_ref()) {
+        return Ok(());
     }
-    kube.create("persistentvolumeclaims", manifest).await
+    Err(refused)
+}
+
+/// Whether a volume read back after a refusal can be used: there, and not going.
+fn usable(volume: Option<&Value>) -> bool {
+    volume.is_some_and(|v| v.pointer("/metadata/deletionTimestamp").is_none())
 }
 
 /// Whether a quota leaves room for one more volume of `bytes`. A limit it does not set,
@@ -1361,8 +1408,8 @@ fn volume_fits(quota: &Value, bytes: u64) -> bool {
         && left("persistentvolumeclaims").is_none_or(|left| left >= 1)
 }
 
-/// Creates a workspace or browser pod unless `slots` of Chat's pods already run.
-/// Replicas take turns, so together they never go over.
+/// Creates a workspace or browser pod unless it is already there or `slots` of Chat's
+/// pods already run. Replicas take turns, so together they never go over.
 pub(crate) async fn create_pod(
     pool: &PgPool,
     kube: &Kube,
@@ -1373,20 +1420,37 @@ pub(crate) async fn create_pod(
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('obleth-chat-workspace-slots'))")
         .execute(&mut *tx)
         .await?;
-    let name = pod.pointer("/metadata/name");
-    let running = kube
+    let name = pod.pointer("/metadata/name").unwrap_or(&Value::Null);
+    let pods = kube
         .list("pods", "app.kubernetes.io/managed-by=obleth-chat")
-        .await?
+        .await?;
+    if to_create(&pods, name, slots)? {
+        kube.create("pods", pod).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Whether the pod `name` is still to be created, given Chat's pods: not when it is
+/// already there, and an error when `slots` others run. Several chats of one person
+/// start their pod at once, and the cluster counts each create against the quota
+/// before it finds the name taken, so asking again could fill the quota for a moment
+/// and turn the others away.
+fn to_create(pods: &[Value], name: &Value, slots: usize) -> Result<bool> {
+    if pods
         .iter()
-        .filter(|p| p.pointer("/metadata/name") != name)
-        .filter(|p| !matches!(pod_state(p), PodState::Finished | PodState::Deleting))
+        .any(|pod| pod.pointer("/metadata/name") == Some(name))
+    {
+        return Ok(false);
+    }
+    let running = pods
+        .iter()
+        .filter(|pod| !matches!(pod_state(pod), PodState::Finished | PodState::Deleting))
         .count();
     if running >= slots {
         bail!("{SLOTS_FULL}");
     }
-    kube.create("pods", pod).await?;
-    tx.commit().await?;
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) enum PodState {
@@ -1993,6 +2057,66 @@ mod tests {
         assert_eq!(refusal(pods), Some(Refusal::Slots));
         assert_eq!(refusal(SLOTS_FULL), Some(Refusal::Slots));
         assert_eq!(refusal("the workspace pod exited"), None);
+    }
+
+    #[test]
+    fn a_pod_already_there_is_not_created_again() {
+        let pod = |name: &str, phase: &str| serde_json::json!({"metadata": {"name": name}, "status": {"phase": phase}});
+        let name = serde_json::json!("sbx-a");
+        assert!(to_create(&[], &name, 1).unwrap());
+        // Starting, running or on its way out, the pod is there: a second create
+        // would only be counted against the quota.
+        for phase in ["Pending", "Running", "Failed"] {
+            assert!(!to_create(&[pod("sbx-a", phase)], &name, 1).unwrap());
+        }
+        // Its own pod holds its slot, so a full house does not turn it away.
+        assert!(!to_create(
+            &[pod("sbx-a", "Pending"), pod("sbx-b", "Running")],
+            &name,
+            1
+        )
+        .unwrap());
+        // Others count against the slots unless they have finished.
+        assert!(to_create(&[pod("sbx-b", "Succeeded")], &name, 1).unwrap());
+        let full = to_create(&[pod("sbx-b", "Running")], &name, 1).unwrap_err();
+        assert_eq!(full.to_string(), SLOTS_FULL);
+    }
+
+    #[tokio::test]
+    async fn starts_of_one_pod_take_turns_and_leave_nothing_behind() {
+        let turns = Arc::new(Turns::default());
+        let inside = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let (turns, inside, most) = (turns.clone(), inside.clone(), most.clone());
+                tokio::spawn(async move {
+                    let _turn = turns.take("sbx-a").await;
+                    let now = inside.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    most.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    inside.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                })
+            })
+            .collect();
+        // Another pod is not held up meanwhile.
+        drop(turns.take("sbx-b").await);
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(turns.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_volume_read_back_after_a_refusal_is_used_unless_it_is_going() {
+        assert!(!usable(None));
+        assert!(usable(Some(
+            &serde_json::json!({"metadata":{"name":"sbx-a"}})
+        )));
+        assert!(!usable(Some(
+            &serde_json::json!({"metadata":{"name":"sbx-a","deletionTimestamp":"2026-12-18T10:00:00Z"}})
+        )));
     }
 
     #[test]

@@ -265,13 +265,23 @@ pub async fn tick(s: &AppState) -> Result<Vec<Uuid>, sqlx::Error> {
         return Ok(vec![]);
     }
     let mut runs = claim(pool, room as i64).await?;
-    // Then the cards waiting for a board's pickup, in the room that is left.
-    let left = room.saturating_sub(runs.len());
-    if left > 0 {
-        runs.extend(pickup::claim_cards(pool, left as i64, settings.idle_days, None).await?);
-    }
+    // Claimed runs are committed: start them before anything else can fail.
     for run in &runs {
         start(s, gateway.clone(), *run, s.routines.take());
+    }
+    // Then the cards waiting for a board's pickup, in the room that is left. A card
+    // not taken stays queued for the next pass.
+    let left = room.saturating_sub(runs.len());
+    if left > 0 {
+        match pickup::claim_cards(pool, left as i64, settings.idle_days, None).await {
+            Ok(cards) => {
+                for run in &cards {
+                    start(s, gateway.clone(), *run, s.routines.take());
+                }
+                runs.extend(cards);
+            }
+            Err(error) => tracing::warn!("routines: could not take board cards: {error}"),
+        }
     }
     Ok(runs)
 }

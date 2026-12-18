@@ -237,3 +237,38 @@ async fn multi_word_search_finds_only_the_searchers_chats(pool: PgPool) {
     );
     assert!(matches(&store, bob, "harbor -lighthouse").await.is_empty());
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_quoted_phrase_combines_with_words_anywhere_in_the_message(pool: PgPool) {
+    let owner = user(&pool).await;
+    let store = Store::new(pool.clone());
+    let content = format!(
+        "solar wind measurements {}plasma density",
+        "padding ".repeat(4096)
+    );
+    let (chat, _) = answer(&store, owner, &content).await;
+    let (near, _) = answer(&store, owner, "the solar wind carries plasma").await;
+    let sorted = |mut ids: Vec<Uuid>| {
+        ids.sort();
+        ids
+    };
+    assert_eq!(
+        sorted(matches(&store, owner, "\"solar wind\" plasma").await),
+        sorted(vec![chat, near])
+    );
+    assert!(matches(&store, owner, "\"solar wind\" -plasma")
+        .await
+        .is_empty());
+    assert_eq!(
+        sorted(matches(&store, owner, "plasma \"solar wind\" -carries").await),
+        vec![chat]
+    );
+    assert_eq!(
+        sorted(matches(&store, owner, "\"plasma density\" OR \"absent phrase\"").await),
+        vec![chat]
+    );
+    assert!(matches(&store, owner, "\"wind plasma\" solar")
+        .await
+        .is_empty());
+    assert_eq!(matches(&store, owner, "\"wind carries\"").await, vec![near]);
+}

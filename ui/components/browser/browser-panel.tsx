@@ -211,7 +211,7 @@ export function BrowserPanel({ conversationId: id }: { conversationId: string })
     }
     const messages = handle.active?.messages || [];
     const last = messages[messages.length - 1];
-    if (!handle.streaming && last?.activity?.some((e) => e.kind === "browser-handoff")) void handle.send("I’m done in the browser. Carry on.");
+    if (!handle.streaming && last?.activity?.some((e) => e.kind === "browser-handoff")) void handle.say(handle.active?.id, "I’m done in the browser. Carry on.");
   }
   function wake() {
     bridge.update(id, { status: "starting" });

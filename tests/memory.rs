@@ -450,6 +450,25 @@ async fn a_request_to_remember_is_read_at_once_and_other_chats_wait_until_quiet(
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn quiet_chats_are_read_without_object_storage(pool: PgPool) {
+    let (mut state, _, seen) = fixture(&pool).await;
+    state.knowledge = None;
+    enable(&pool).await;
+    let person = session(&pool, "user").await;
+    let (id, _) = chat(&pool, person.id, &["I study hydrology"], false).await;
+    memory::pass(&state, Duration::ZERO).await;
+    settled(&pool, id).await;
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let read: Option<i32> =
+        sqlx::query_scalar("SELECT read_through FROM memory_reads WHERE conversation_id = $1")
+            .bind(id)
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert!(read.is_some_and(|n| n >= 0), "{read:?}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn without_the_memory_check_what_the_model_picks_is_kept(pool: PgPool) {
     let ((state, _, _), asked) = fixture_asked(&pool).await;
     enable(&pool).await;

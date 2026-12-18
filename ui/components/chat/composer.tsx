@@ -80,7 +80,7 @@ function SendButton() {
     level = use.share > 0.9 ? "text-destructive-foreground" : use.share > 0.75 ? "text-amber" : store.streaming ? "text-signal" : "text-foreground";
   const amount = use.unknown ? "—" : use.windowSize ? `${compact(use.used)} / ${compact(use.windowSize)}` : use.used ? compact(use.used) : "—";
   const stopping = store.streaming;
-  const disabled = stopping ? !!op?.stopRequested : store.switchingVersion || !store.available || store.attachments.busy();
+  const disabled = stopping ? !!op?.stopRequested : store.switchingVersion || !store.available || !store.ready || store.attachments.busy();
   return (
     <HoverCard openDelay={300} closeDelay={100}>
       <HoverCardTrigger asChild>

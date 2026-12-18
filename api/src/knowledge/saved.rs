@@ -13,7 +13,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::Row;
+use sqlx::{PgExecutor, Row};
 use uuid::Uuid;
 
 pub const KINDS: [&str; 4] = ["code", "note", "link", "excerpt"];
@@ -251,15 +251,7 @@ impl Knowledge {
     }
 
     pub async fn item(&self, owner: Uuid, id: Uuid) -> Result<Value, ApiError> {
-        let row = sqlx::query(&format!(
-            "SELECT {COLUMNS} FROM saved_items s LEFT JOIN conversations c ON c.id = s.source_conversation_id AND c.owner_id = $1 WHERE s.id=$2 AND {SEES}"
-        ))
-        .bind(owner)
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
-        Ok(item_json(&row))
+        item_on(&self.pool, owner, id).await
     }
 
     /// Makes missing embeddings, a few at a time. Returns whether there was work.
@@ -603,6 +595,20 @@ async fn list(
     ))
 }
 
+/// One item as `owner` sees it, read on `db` (the pool, or a transaction that holds
+/// the row).
+async fn item_on<'e>(db: impl PgExecutor<'e>, owner: Uuid, id: Uuid) -> Result<Value, ApiError> {
+    let row = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM saved_items s LEFT JOIN conversations c ON c.id = s.source_conversation_id AND c.owner_id = $1 WHERE s.id=$2 AND {SEES}"
+    ))
+    .bind(owner)
+    .bind(id)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    Ok(item_json(&row))
+}
+
 async fn create(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -632,15 +638,26 @@ async fn update(
 ) -> Result<Json<Value>, ApiError> {
     let user = s.auth.require(&headers, true).await?;
     let k = knowledge(&s)?;
-    let current = k.item(user.id, id).await?;
+    let moved_to = match body.project_id {
+        Some(Some(p)) => Some(Some(usable_project(&k.pool, user.id, p).await?)),
+        other => other,
+    };
+    // Fields left out keep their stored values, so read, merge and write while holding
+    // the row: an edit landing meanwhile (say, a pin racing a body edit) is kept, and
+    // the embedding is dropped by comparison with what is really stored.
+    let mut tx = k.pool.begin().await?;
+    sqlx::query("SELECT 1 FROM saved_items WHERE id=$1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let current = item_on(&mut *tx, user.id, id).await?;
     if current["ownerId"] != json!(user.id) {
         return Err(ApiError::denied(
             "Only the person who saved it can change it",
         ));
     }
-    let project: Option<Uuid> = match body.project_id {
-        Some(Some(p)) => Some(usable_project(&k.pool, user.id, p).await?),
-        Some(None) => None,
+    let project: Option<Uuid> = match moved_to {
+        Some(chosen) => chosen,
         None => serde_json::from_value(current["projectId"].clone()).unwrap_or(None),
     };
     let pinned = body
@@ -715,9 +732,11 @@ async fn update(
     .bind(project)
     .bind(pinned)
     .bind(&url)
-    .execute(&k.pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(Json(json!({"item":k.item(user.id, id).await?})))
+    let item = item_on(&mut *tx, user.id, id).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"item":item})))
 }
 
 async fn remove(

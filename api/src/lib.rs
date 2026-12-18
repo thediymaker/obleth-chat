@@ -1261,6 +1261,8 @@ async fn run_generation(
     let mut content = String::new();
     let mut reasoning_content = String::new();
     let mut usage = None;
+    // Requests of the turn whose stream reported no usage: `usage` is then a part.
+    let mut unmeasured: u64 = 0;
     let mut request_id = None;
     // With Auto the gateway picks the model; the stream says which one it was.
     let mut served: Option<String> = None;
@@ -1640,6 +1642,8 @@ async fn run_generation(
     }
     let work = async {
         let mut steps = 0;
+        // The thinking's length in UTF-16 units, as the browser counts, kept as it grows.
+        let mut thought_units = 0;
         // Every tool call id this turn has used, so no two calls share one.
         let mut call_ids = std::collections::HashSet::new();
         let mut checkpoint = tokio::time::interval(Duration::from_millis(750));
@@ -1674,7 +1678,7 @@ async fn run_generation(
             finish_reason = None;
             let step_start = content.len();
             // Where this step's thinking starts, in UTF-16 units as the browser counts.
-            let thought_from = reasoning_content.encode_utf16().count();
+            let thought_from = thought_units;
             let reasoning_start = reasoning_content.len();
             let mut overthought = false;
             let round_began = Instant::now();
@@ -1746,6 +1750,10 @@ async fn run_generation(
             let mut decoder = Decoder::default();
             let mut done = false;
             let mut heard = Instant::now();
+            let mut progress = gateway::Progress::default();
+            // Unmeasured until its stream reports usage, however it ends.
+            unmeasured += 1;
+            let mut measured = false;
             'outer: loop {
                 let chunk = tokio::select! {
                     chunk=stream.next()=>match chunk {Some(chunk)=>chunk,None=>break},
@@ -1804,9 +1812,10 @@ async fn run_generation(
                         }
                         gateway::Event::Chunk(v) => v,
                     };
-                    // Only what the model writes keeps the step from stalling: comments
-                    // and empty chunks an upstream sends while it waits do not.
-                    if gateway::progressed(&v) {
+                    // Only what the model writes keeps the step from stalling: comments,
+                    // empty chunks and unchanged usage an upstream sends while it waits
+                    // do not.
+                    if progress.made(&v) {
                         heard = Instant::now();
                     }
                     if resolved.model == "auto" && served.is_none() {
@@ -1828,6 +1837,10 @@ async fn run_generation(
                         }
                     }
                     if let Some(u) = gateway::usage_of(&v) {
+                        if !measured {
+                            measured = true;
+                            unmeasured -= 1;
+                        }
                         // Agent steps are separate requests; the turn reports their sum.
                         let mut clean = match before_step.clone() {
                             Some(previous) if steps > 1 => previous,
@@ -1939,6 +1952,7 @@ async fn run_generation(
                             wrote_last = Some(now);
                             if channel == "reasoning" {
                                 reasoning_content.push_str(delta);
+                                thought_units += delta.encode_utf16().count();
                                 if tool_turn
                                     && reasoning_content.len() - reasoning_start
                                         > STEP_THINKING_BYTES
@@ -1957,7 +1971,7 @@ async fn run_generation(
                     }
                 }
             }
-            let thought_to = reasoning_content.encode_utf16().count();
+            let thought_to = thought_units;
             if tool_turn && thought_to > thought_from {
                 let entry = json!({"id":format!("thought-{steps}"),"kind":"thought","from":thought_from,"to":thought_to,"durationMs":round_began.elapsed().as_millis() as u64,"status":"completed"});
                 record(&mut activity, &entry, true);
@@ -3252,6 +3266,10 @@ async fn run_generation(
     store::fit_response(&mut cleaned, reasoning_content.len());
     let rewritten = (cleaned != content).then(|| cleaned.clone());
     content = cleaned;
+    // Usage some requests did not report is a part: settlement estimates the rest.
+    if let Some(u) = usage.as_mut().filter(|_| unmeasured > 0) {
+        u["unmeasured_requests"] = json!(unmeasured);
+    }
     let mut persisted = Err(ApiError::internal());
     for attempt in 0..3 {
         persisted = tokio::time::timeout(
@@ -3278,16 +3296,21 @@ async fn run_generation(
             tokio::time::sleep(Duration::from_millis(150 * (attempt + 1))).await;
         }
     }
+    // The model the reply is stored under: Auto's choice once it is recorded. Work
+    // that follows the reply names this one, so it neither finds "auto" in place of
+    // the stored model nor routes a second time.
+    let mut recorded_model = resolved.model.clone();
     if persisted.is_err() {
         status = "error";
         tracing::error!("could not persist completed chat generation");
     } else if let Some(model) = &served {
-        if let Err(error) = s
+        match s
             .store
             .set_served_model(turn.assistant_id, model, auto_why.as_ref())
             .await
         {
-            tracing::warn!("could not record the model Auto chose: {error:?}");
+            Ok(()) => recorded_model = model.clone(),
+            Err(error) => tracing::warn!("could not record the model Auto chose: {error:?}"),
         }
     }
     for (key, kind) in [
@@ -3339,7 +3362,7 @@ async fn run_generation(
                     user.clone(),
                     id,
                     turn.assistant_id,
-                    resolved.model.clone(),
+                    recorded_model.clone(),
                 ),
             )
             .await

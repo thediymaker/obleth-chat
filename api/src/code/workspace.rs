@@ -110,6 +110,23 @@ async fn run(
     ))
 }
 
+/// Settling a paused sync goes one step at a time in each workspace. Two tabs, or a
+/// person and the model, acting on the same conflict at once would each find it
+/// still open, and the second would act on a file the first had already settled.
+/// The lock lives in .git, so it ends with the step that holds it.
+const ONE_AT_A_TIME: &str =
+    "[ -d .git ] && exec 9>.git/obleth-sync.lock && { command -v flock >/dev/null && flock 9 || :; }\n";
+
+/// [`run`], waiting for any other step that settles this workspace's sync.
+async fn run_serial(
+    sh: &impl Shell,
+    author: &Author,
+    script: &str,
+    args: &[&str],
+) -> Result<(String, String, Option<i32>), ApiError> {
+    run(sh, author, &format!("{ONE_AT_A_TIME}{script}"), args, None).await
+}
+
 /// Makes the chat's folder a git repository if it is not one yet. repos/ holds other
 /// people's repositories checked out to read, and uploads/ the chat's attached files,
 /// which stay out of the project.
@@ -458,7 +475,7 @@ left=$(g diff --name-only -z --diff-filter=U | xargs -0 -r grep -lsE '^(<<<<<<<|
 [ -n "$left" ] && { printf '%s' "$left"; exit 21; }
 g add -A || exit 11
 g commit -q --no-edit --cleanup=strip || exit 13"#;
-    let (out, err, code) = run(sh, author, script, &[], None).await?;
+    let (out, err, code) = run_serial(sh, author, script, &[]).await?;
     match code {
         Some(0) => Ok(()),
         Some(21) => Err(super::ApiError::conflict(format!(
@@ -474,12 +491,11 @@ g commit -q --no-edit --cleanup=strip || exit 13"#;
 
 /// Stops a paused sync and puts every file back as it was before it.
 pub async fn abort(sh: &impl Shell, author: &Author) -> Result<(), ApiError> {
-    let (_, err, code) = run(
+    let (_, err, code) = run_serial(
         sh,
         author,
         "[ -f .git/MERGE_HEAD ] || exit 0\ng merge --abort",
         &[],
-        None,
     )
     .await?;
     if code != Some(0) {
@@ -500,14 +516,21 @@ pub async fn choose(
         "theirs" => "--theirs",
         _ => return Err(ApiError::bad("Choose ours or theirs")),
     };
-    // A side that deleted the file keeps it deleted.
+    // Only a file still in conflict is settled here: once settled, its versions are
+    // gone, and a missing side would read as a deletion. While it is in conflict, a
+    // side without the file is one that deleted it, and keeping that side keeps it
+    // deleted.
     let script = r#"[ -f .git/MERGE_HEAD ] || exit 15
+g ls-files -u -- "$2" | grep -q . || exit 16
 stage=2; [ "$1" = --theirs ] && stage=3
 if g cat-file -e ":$stage:$2" 2>/dev/null; then g checkout -q "$1" -- "$2" && g add -- "$2"; else g rm -q --cached -- "$2" >/dev/null; rm -f -- "$2"; fi"#;
-    let (_, err, code) = run(sh, author, script, &[flag, path], None).await?;
+    let (_, err, code) = run_serial(sh, author, script, &[flag, path]).await?;
     match code {
         Some(0) => Ok(()),
         Some(15) => Err(super::ApiError::conflict("There is no sync in progress")),
+        Some(16) => Err(super::ApiError::conflict(
+            "That file is already settled. Refresh to see what is left",
+        )),
         _ => Err(gateway(format!(
             "Could not keep that version: {}",
             err.trim()

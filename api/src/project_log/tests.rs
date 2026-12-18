@@ -674,7 +674,8 @@ async fn the_worker_notes_days_with_work_and_writes_them_once_quiet() {
     let due = write::due(pool).await.unwrap();
     assert_eq!(due.len(), 1);
     // Claimed once only; while claimed it is being written.
-    let claimed = write::claim(pool, due[0]).await.unwrap().unwrap();
+    let claimed = write::claim_due(pool, due[0]).await.unwrap().unwrap();
+    assert!(write::claim_due(pool, due[0]).await.unwrap().is_none());
     assert!(write::claim(pool, due[0]).await.unwrap().is_none());
     assert_eq!(
         day_list(pool, p, ana, PageQuery::default().page(30))
@@ -699,6 +700,14 @@ async fn the_worker_notes_days_with_work_and_writes_them_once_quiet() {
         .await
         .unwrap();
     assert!(write::due(pool).await.unwrap().is_empty());
+    // Another replica that listed it before it was written does not write it again; a
+    // person asking to have it written again still can.
+    assert!(write::claim_due(pool, claimed.id).await.unwrap().is_none());
+    assert!(write::claim(pool, claimed.id).await.unwrap().is_some());
+    sqlx::query("UPDATE project_log_days SET claimed_until = NULL")
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE project_log_days SET work_at = written_through + INTERVAL '1 second'")
         .execute(pool)
         .await

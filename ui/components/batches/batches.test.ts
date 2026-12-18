@@ -44,11 +44,23 @@ describe("csv", () => {
     expect(parseCsv("a\tb\n1\t2")).toEqual([["a", "b"], ["1", "2"]]);
   });
 
-  it("names columns and pads short rows", () => {
+  it("names columns and leaves short rows short", () => {
     const sheet = toSheet([["id", "", "id", "{x}"], ["1"], ["2", "b", "c", "d"]], true);
     expect(sheet.columns).toEqual(["id", "column_2", "id_2", "x"]);
-    expect(sheet.rows[0]).toEqual(["1", "", "", ""]);
+    expect(sheet.rows[0]).toEqual(["1"]);
+    expect(renderPrompt("{id}|{x}", sheet.columns, sheet.rows[0])).toBe("1|");
     expect(toSheet([["1", "2"]], false).columns).toEqual(["column_1", "column_2"]);
+  });
+
+  it("never gives two columns one name", () => {
+    const named = (header: string[]) => toSheet([header, header.map(() => "v")], true).columns;
+    expect(named(["price", "price", "price_2"])).toEqual(["price", "price_3", "price_2"]);
+    expect(named(["", "column_1", "a", "a", "a_2", "a_3"])).toEqual(["column_1", "column_1_2", "a", "a_4", "a_2", "a_3"]);
+    expect(named(["{a}", "a", " a "])).toEqual(["a", "a_2", "a_3"]);
+    for (const header of [["price", "price", "price_2"], ["", "column_1", "column_1"], ["x", "x_2", "x", "x"]]) {
+      const columns = named(header);
+      expect(new Set(columns).size).toBe(columns.length);
+    }
   });
 
   it("fills prompts the way the server does", () => {

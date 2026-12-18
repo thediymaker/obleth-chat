@@ -1406,7 +1406,7 @@ mod tests {
         assert_eq!((out.trim(), code), ("started", 0));
         let (state, log) = wait_exit(&dir, &runs, "1");
         assert_eq!(state, "exit 0", "{log}");
-        assert_eq!(super::super::parse_metrics(&log)["score"], 160.0);
+        assert_eq!(super::super::parse_metrics(&log, "score")["score"], 160.0);
         assert!(
             runs.join("demo/runs/1/src/node_modules")
                 .symlink_metadata()
@@ -1469,7 +1469,7 @@ mod tests {
         );
         let (state, log) = wait_exit(&dir, &runs, "2");
         assert_eq!(state, "exit 0");
-        assert_eq!(super::super::parse_metrics(&log)["score"], 320.0);
+        assert_eq!(super::super::parse_metrics(&log, "score")["score"], 320.0);
 
         // A long run stops when cancelled.
         local(

@@ -309,7 +309,7 @@ async fn reserve_kind_in(
     if counted && active >= limits.concurrent_requests {
         return Err(ApiError::too_many(format!("Your account allows {} responses at once. Stop or wait for a response before starting another.",limits.concurrent_requests)).with_code(crate::error::code::AT_ONCE));
     }
-    let (requests,tokens,reserved):(i64,i64,i64)=sqlx::query_as(&format!("SELECT COUNT(*),COALESCE(SUM(COALESCE(total_tokens,charged_tokens)),0)::bigint,COALESCE(SUM(CASE WHEN status='reserved' AND {LIVE} THEN reserved_output_tokens ELSE 0 END),0)::bigint FROM generation_usage g WHERE user_id=$1 AND created_at >= (date_trunc('day',NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')")).bind(owner).fetch_one(&mut **tx).await?;
+    let (requests,tokens,reserved):(i64,i64,i64)=sqlx::query_as(&format!("SELECT COUNT(*),COALESCE(SUM(COALESCE(charged_tokens,total_tokens)),0)::bigint,COALESCE(SUM(CASE WHEN status='reserved' AND {LIVE} THEN reserved_output_tokens ELSE 0 END),0)::bigint FROM generation_usage g WHERE user_id=$1 AND created_at >= (date_trunc('day',NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')")).bind(owner).fetch_one(&mut **tx).await?;
     if limits.daily_requests.is_some_and(|limit| requests >= limit) {
         return Err(ApiError::too_many(
             "Your daily Chat request limit has been reached. It resets at 00:00 UTC.",
@@ -366,16 +366,24 @@ pub async fn finish_with_output_in(
     let prompt = counter("prompt_tokens");
     let completion = counter("completion_tokens");
     let reported = counter("total_tokens");
+    // Requests of a turn that reported no usage: the totals are only a part.
+    let unmeasured = counter("unmeasured_requests").unwrap_or(0);
     let sum = prompt.zip(completion).map(|(a, b)| a + b);
     let total = match (reported, sum) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
     };
-    let complete =
-        prompt.is_some() && completion.is_some() && reported.is_some() && reported == sum;
+    let complete = prompt.is_some()
+        && completion.is_some()
+        && reported.is_some()
+        && reported == sum
+        && unmeasured == 0;
     let output_bytes = output_bytes.and_then(|n| i64::try_from(n).ok());
     let charge = charge_estimate("$7::bigint");
-    sqlx::query(&format!("UPDATE generation_usage SET status=CASE WHEN status='interrupted' THEN status ELSE $2 END,prompt_tokens=$3,completion_tokens=$4,total_tokens=$5,usage_complete=$6,charged_tokens=CASE WHEN $5::bigint IS NULL THEN {charge} END,finished_at=NOW() WHERE generation_id=$1 AND (status='reserved' OR (purpose='follow_up' AND status='interrupted' AND NOT usage_complete))")).bind(generation).bind(status).bind(prompt).bind(completion).bind(total).bind(complete).bind(output_bytes).execute(&mut **tx).await?;
+    // The token columns keep only what was reported. The allowance counts
+    // `charged_tokens` when set: an estimate without a total, or the total plus an
+    // estimate of the context each unreported request sent.
+    sqlx::query(&format!("UPDATE generation_usage SET status=CASE WHEN status='interrupted' THEN status ELSE $2 END,prompt_tokens=$3,completion_tokens=$4,total_tokens=$5,usage_complete=$6,charged_tokens=CASE WHEN $5::bigint IS NULL THEN {charge} WHEN $8::bigint>0 THEN $5::bigint+$8::bigint*CEIL(context_bytes/4.0)::bigint END,finished_at=NOW() WHERE generation_id=$1 AND (status='reserved' OR (purpose='follow_up' AND status='interrupted' AND NOT usage_complete))")).bind(generation).bind(status).bind(prompt).bind(completion).bind(total).bind(complete).bind(output_bytes).bind(unmeasured).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -714,7 +722,7 @@ async fn admin_overview(
     // Today's use against each person's own allowance, for everyone in the group who used
     // Chat today, whatever the model filter.
     // Tokens as admission counts them: reported, or estimated when a provider did not say.
-    let today_sql = format!("SELECT t.user_id,t.requests,t.charged,t.reserved_tokens FROM (SELECT g.user_id,COALESCE(SUM(COALESCE(g.total_tokens,g.charged_tokens)),0)::bigint AS charged,{AGGREGATES} FROM generation_usage g WHERE {SCOPE} GROUP BY g.user_id) t");
+    let today_sql = format!("SELECT t.user_id,t.requests,t.charged,t.reserved_tokens FROM (SELECT g.user_id,COALESCE(SUM(COALESCE(g.charged_tokens,g.total_tokens)),0)::bigint AS charged,{AGGREGATES} FROM generation_usage g WHERE {SCOPE} GROUP BY g.user_id) t");
     let (used_today, overrides, defaults) = tokio::try_join!(
         sqlx::query_as::<_, (Uuid, i64, i64, i64)>(&today_sql)
             .bind(today)

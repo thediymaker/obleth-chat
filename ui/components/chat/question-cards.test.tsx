@@ -19,18 +19,18 @@ const reply: Message = { id: "a1", role: "assistant", content: "", status: "comp
 function card(m = reply) {
   const store = new ChatStore({ api: { request: vi.fn(), send: vi.fn() } as never, toast: vi.fn(), go: vi.fn(), chats: { upsert: vi.fn(), remove: vi.fn(), refresh: vi.fn(), find: vi.fn() } });
   store.active = { id: "c1", title: "Plan", model: "m1", messages: [{ id: "u1", role: "user", content: "Help", status: "completed" }, m] } as never;
-  const send = vi.spyOn(store, "send").mockResolvedValue(undefined);
+  const say = vi.spyOn(store, "say").mockResolvedValue(true);
   renderWithQueries(
     <ChatStoreProvider store={store}>
       <QuestionCard m={m} index={1} />
     </ChatStoreProvider>,
   );
-  return { store, send };
+  return { store, say };
 }
 
 describe("QuestionCard", () => {
   it("walks the questions and sends the answers", () => {
-    const { send } = card();
+    const { say } = card();
     expect(screen.getByText("Which framework?")).toBeTruthy();
     expect(screen.getByText("Recommended")).toBeTruthy();
     fireEvent.click(screen.getByRole("radio", { name: /React/ }));
@@ -39,14 +39,14 @@ describe("QuestionCard", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: /Tests/ }));
     fireEvent.click(screen.getByRole("checkbox", { name: /Docs/ }));
     fireEvent.click(screen.getByRole("button", { name: "Submit answers" }));
-    expect(send).toHaveBeenCalledWith("**Which framework?**\nReact\n\n**Anything else?**\nTests, Docs");
+    expect(say).toHaveBeenCalledWith("c1", "**Which framework?**\nReact\n\n**Anything else?**\nTests, Docs");
   });
 
   it("can be skipped, leaving the questions as a note", () => {
-    const { send } = card();
+    const { say } = card();
     fireEvent.click(screen.getByRole("button", { name: "Skip all" }));
     expect(screen.getByText("Skipped. Answer in your own words below.")).toBeTruthy();
-    expect(send).not.toHaveBeenCalled();
+    expect(say).not.toHaveBeenCalled();
   });
 
   it("is closed on an older reply", () => {

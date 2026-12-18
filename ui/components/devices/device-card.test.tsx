@@ -29,7 +29,7 @@ describe("the device card", () => {
     const name = await screen.findByLabelText("Name");
     expect(name).toHaveValue("BeagleBone");
     await userEvent.click(screen.getByRole("button", { name: "Add device" }));
-    await waitFor(() => expect(store.send).toHaveBeenCalledWith("BeagleBone is attached. Go ahead."));
+    await waitFor(() => expect(store.say).toHaveBeenCalledWith("c1", "BeagleBone is attached. Go ahead."));
     expect(calls).toContainEqual({ path: "/api/connections", method: "POST", body: { kind: "device", name: "BeagleBone", url: "", confirmActions: true, options: { transport: "serial", vendorId: 0x1d6b, productId: 0x0104, label: "USB 1d6b:0104" } } });
     expect(store.devices.attached("d1")?.device.port).toBe(asPort(port));
     expect(await screen.findByText("Attached for your chats.")).toBeInTheDocument();

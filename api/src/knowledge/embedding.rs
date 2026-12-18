@@ -187,9 +187,11 @@ async fn reconcile_in(
     let reindex = indexed.is_some();
     if reindex {
         tracing::info!(settings = %current, "embedding settings changed; indexing every document, saved item and memory again");
+        // Queued ones too: a retry resumes after the passages already stored, which
+        // were made with the old settings.
         sqlx::query(
             "UPDATE knowledge_documents SET status='queued', stage='', error=NULL, attempts=0, progress_done=0, claimed_at=NULL, updated_at=NOW()
-             WHERE status IN ('ready', 'processing', 'failed')",
+             WHERE status IN ('queued', 'ready', 'processing', 'failed')",
         )
         .execute(&mut **tx)
         .await?;

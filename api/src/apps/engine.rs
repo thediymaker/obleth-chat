@@ -603,17 +603,18 @@ impl Run<'_> {
             item: Value::Null,
             index: Value::Null,
         };
-        match self.steps(&definition.steps, &mut scope, false).await? {
+        match self.steps(&definition.steps, &mut scope).await? {
             Flow::Next(v) | Flow::Respond(v) => Ok(v),
         }
     }
 
-    /// One list of steps; inside For each, a Response is the item's result.
+    /// One list of steps. A Response, however deep in branches, ends the list it is in
+    /// and every list around it up to the run, or inside For each up to the item, whose
+    /// result it is.
     fn steps<'s>(
         &'s self,
         list: &'s [Step],
         scope: &'s mut Scope,
-        in_item: bool,
     ) -> BoxFuture<'s, Result<Flow, String>> {
         Box::pin(async move {
             let mut last = Value::Null;
@@ -622,7 +623,7 @@ impl Run<'_> {
                     return Err(format!("The run took more than {MAX_RUN_STEPS} steps"));
                 }
                 let started = Instant::now();
-                let outcome = self.step(step, scope, in_item).await;
+                let outcome = self.step(step, scope).await;
                 let ms = started.elapsed().as_millis() as u64;
                 let (flow, path) = match outcome {
                     Ok(done) => done,
@@ -642,8 +643,7 @@ impl Run<'_> {
                 self.note(step, ms, Ok(&value), path);
                 scope.steps.insert(step.id().to_owned(), value.clone());
                 match flow {
-                    Flow::Respond(v) if !in_item => return Ok(Flow::Respond(v)),
-                    Flow::Respond(v) => return Ok(Flow::Next(v)),
+                    Flow::Respond(v) => return Ok(Flow::Respond(v)),
                     Flow::Next(v) => last = v,
                 }
             }
@@ -685,12 +685,7 @@ impl Run<'_> {
     }
 
     /// One step: its flow, and for a branch the path that ran.
-    async fn step(
-        &self,
-        step: &Step,
-        scope: &mut Scope,
-        in_item: bool,
-    ) -> Result<(Flow, Option<String>), String> {
+    async fn step(&self, step: &Step, scope: &mut Scope) -> Result<(Flow, Option<String>), String> {
         let view = scope.view();
         let next = |v: Value| Ok((Flow::Next(v), None));
         match step {
@@ -785,7 +780,7 @@ impl Run<'_> {
                     Some(p) => (p.name.clone(), &p.steps),
                     None => ("Otherwise".to_owned(), otherwise),
                 };
-                let flow = self.steps(list, scope, in_item).await?;
+                let flow = self.steps(list, scope).await?;
                 Ok((flow, Some(name)))
             }
             Step::If {
@@ -814,7 +809,7 @@ impl Run<'_> {
                     Some(i) => (format!("Path {}", i + 1), &paths[i].steps),
                     None => ("Otherwise".to_owned(), otherwise),
                 };
-                let flow = self.steps(list, scope, in_item).await?;
+                let flow = self.steps(list, scope).await?;
                 Ok((flow, Some(name)))
             }
             Step::ForEach {
@@ -842,7 +837,7 @@ impl Run<'_> {
                         each.item = item;
                         each.index = json!(i);
                         async move {
-                            match self.steps(steps, &mut each, true).await? {
+                            match self.steps(steps, &mut each).await? {
                                 Flow::Next(v) | Flow::Respond(v) => Ok::<_, String>(v),
                             }
                         }

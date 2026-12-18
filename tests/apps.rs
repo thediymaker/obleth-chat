@@ -726,3 +726,58 @@ async fn a_run_of_loops_inside_loops_stops_at_its_step_limit(pool: PgPool) {
             .unwrap();
     assert_eq!((status.as_str(), recorded as usize), ("failed", kept));
 }
+
+/// A Response in a branch inside For each is that item's result: the item's later steps
+/// do not run, and the other items run as before, in order.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_response_in_a_branch_ends_its_item(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let admin = session(&pool, "admin").await;
+    let lab = project(&pool, admin.id).await;
+    let (_, created) = call(
+        &app,
+        &admin,
+        "POST",
+        &format!("/api/projects/{lab}/app"),
+        Value::Null,
+    )
+    .await;
+    let path = format!("/api/apps/{}", created["app"]["id"].as_str().unwrap());
+    let definition = json!({
+        "inputs": [{"name": "samples", "type": "json"}],
+        "steps": [{"type": "for_each", "id": "each", "items": "{{inputs.samples}}", "steps": [
+            {"type": "if", "id": "check", "paths": [
+                {"when": [{"value": "{{item}}", "test": "equals", "to": "early"}], "steps": [
+                    {"type": "response", "id": "answer", "value": "answered early"}
+                ]}
+            ]},
+            {"type": "code", "id": "late", "code": "return 'late ' + item;"}
+        ]}]
+    });
+    let (status, saved) = call(
+        &app,
+        &admin,
+        "PUT",
+        &path,
+        json!({"name": "Assay Lab", "definition": definition}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (_, tried) = call(
+        &app,
+        &admin,
+        "POST",
+        &format!("{path}/test"),
+        json!({"inputs": {"samples": ["early", "b"]}}),
+    )
+    .await;
+    assert_eq!(tried["status"], "completed", "{tried}");
+    assert_eq!(tried["output"], json!(["answered early", "late b"]));
+    let late = tried["trace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["id"] == "late")
+        .count();
+    assert_eq!(late, 1, "{tried}");
+}

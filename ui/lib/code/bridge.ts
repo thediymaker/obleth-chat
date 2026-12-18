@@ -15,8 +15,9 @@ export interface CodeStart {
 }
 
 export interface CodeBridge {
-  /** A new chat was created: start its workspace from the chosen code. */
-  applyStart(id: string): Promise<void>;
+  /** A new chat was created: start its workspace from `chosen`, the start as it was
+   *  when the chat was sent (by default as it is now). */
+  applyStart(id: string, chosen?: CodeStart | null): Promise<void>;
   resetDraft(): void;
   /** Files changed in the chat's workspace. */
   changed(id: string): void;
@@ -40,12 +41,12 @@ export function createCodeBridge({ api = defaultApi, toast = (m) => sonner(m) }:
     listeners.forEach((l) => l());
   };
   return {
-    /** After the new chat is created and in its project: where its workspace starts. */
-    async applyStart(id) {
-      const s = start;
-      set(null);
-      if (!s) return;
-      await api.request(`${chatCodePath(id)}/start`, { method: "PUT", body: { sha: s.sha } }).catch((e: Error) => toast(e.message));
+    /** After the new chat is created and in its project: where its workspace starts. The
+     *  start is cleared only when it is still `chosen`, not one picked for the next chat. */
+    async applyStart(id, chosen = start) {
+      if (start === chosen) set(null);
+      if (!chosen) return;
+      await api.request(`${chatCodePath(id)}/start`, { method: "PUT", body: { sha: chosen.sha } }).catch((e: Error) => toast(e.message));
     },
     resetDraft: () => set(null),
     changed: (id) => codeEvents.emit({ id, kind: "changed" }),

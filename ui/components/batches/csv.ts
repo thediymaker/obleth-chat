@@ -67,24 +67,33 @@ export interface Sheet {
   rows: string[][];
 }
 
+/** The most columns a batch may have, as the server allows. */
+export const MAX_COLUMNS = 200;
+
+/** How many columns the widest row of a parsed file has. */
+export function widthOf(cells: string[][]): number {
+  return cells.reduce((w, r) => Math.max(w, r.length), 0);
+}
+
 /**
  * Columns and rows of a parsed file. With `headers`, the first row names the
- * columns (blank or repeated names get a number); without, they are named
- * column_1, column_2 and so on. Every row is padded to the same width.
+ * columns (blank or repeated names get a number no other column has); without,
+ * they are named column_1, column_2 and so on. Short rows stay short: a missing
+ * cell is empty, here and on the server.
  */
 export function toSheet(cells: string[][], headers: boolean): Sheet {
-  const width = cells.reduce((w, r) => Math.max(w, r.length), 0);
   const first = headers ? cells[0] ?? [] : [];
-  const seen = new Map<string, number>();
-  const columns = Array.from({ length: width }, (_, i) => {
-    let name = (first[i] ?? "").trim().replace(/[{}]/g, "") || `column_${i + 1}`;
-    const n = seen.get(name) ?? 0;
-    seen.set(name, n + 1);
-    if (n > 0) name = `${name}_${n + 1}`;
-    return name;
+  const named = Array.from({ length: widthOf(cells) }, (_, i) => (first[i] ?? "").trim().replace(/[{}]/g, "") || `column_${i + 1}`);
+  // A number added to a repeated name never makes a name the file already has.
+  const inFile = new Set(named);
+  const used = new Set<string>();
+  const columns = named.map((name) => {
+    let unique = name;
+    for (let n = 2; used.has(unique) || (unique !== name && inFile.has(unique)); n++) unique = `${name}_${n}`;
+    used.add(unique);
+    return unique;
   });
-  const rows = (headers ? cells.slice(1) : cells).map((r) => (r.length === width ? r : [...r, ...Array(width - r.length).fill("")]));
-  return { columns, rows };
+  return { columns, rows: headers ? cells.slice(1) : cells };
 }
 
 /** `template` with each `{column}` replaced by the row's value, as the server does. */

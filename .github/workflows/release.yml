@@ -48,8 +48,37 @@ jobs:
       - name: installers name this version's images
         run: sh scripts/check-versions.sh
 
+  # Only a commit ci passed on is published: its rust, ui and prometheus checks
+  # (from the push to main or dev, or a pull request), waited for while they run.
+  tested:
+    runs-on: ubuntu-latest
+    permissions:
+      checks: read
+    steps:
+      - name: ci passed on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          need='["prometheus","rust","ui"]'
+          for attempt in $(seq 1 90); do
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?filter=latest&per_page=100" \
+              --jq '[.check_runs[] | select(.name == "rust" or .name == "ui" or .name == "prometheus") | {name, status, conclusion}]')
+            failed=$(printf '%s' "$runs" | jq -r '[.[] | select(.status == "completed" and .conclusion != "success") | "\(.name) (\(.conclusion))"] | join(", ")')
+            if [ -n "$failed" ]; then
+              echo "error: ci did not pass on $GITHUB_SHA: $failed" >&2
+              exit 1
+            fi
+            if printf '%s' "$runs" | jq -e --argjson need "$need" '[.[] | select(.conclusion == "success") | .name] | unique == $need' >/dev/null; then
+              echo "ci passed on $GITHUB_SHA"
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "error: ci has not passed on $GITHUB_SHA after 45 minutes; push the commit to main or dev first" >&2
+          exit 1
+
   build:
-    needs: verify
+    needs: [verify, tested]
     strategy:
       matrix:
         image: [chat, chat-ui]
@@ -92,7 +121,7 @@ jobs:
   # The workspace and browser images of this commit's sources, built only if
   # missing (or when forced).
   sidecars:
-    needs: verify
+    needs: [verify, tested]
     permissions:
       contents: read
       packages: write

@@ -640,6 +640,74 @@ async fn indexing_rides_out_a_busy_gateway_and_resumes_where_it_stopped(pool: Pg
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_retry_still_queued_when_the_model_changes_embeds_every_passage_again(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = login(&f.app, "test-admin").await;
+    let (_, created) = call(
+        &f.app,
+        "POST",
+        "/api/knowledge/collections",
+        json!({"name":"Long"}),
+        &admin,
+    )
+    .await;
+    let collection = created["collection"]["id"].as_str().unwrap().to_owned();
+    // Fails at the sixth batch, after 80 passages are stored with the first model.
+    REFUSE.lock().unwrap().push(("driftq085".into(), u32::MAX));
+    let (_, uploaded) = upload(
+        &f.app,
+        &collection,
+        "drift.txt",
+        long_document("driftq", 120),
+        &admin,
+    )
+    .await;
+    let id = uploaded["document"]["id"].as_str().unwrap().to_owned();
+    let documents = settled(&f.app, &collection, &admin).await;
+    let drift = documents.iter().find(|d| d["id"] == id.as_str()).unwrap();
+    assert_eq!(drift["status"], "failed", "{drift}");
+    for (word, left) in REFUSE.lock().unwrap().iter_mut() {
+        if word == "driftq085" {
+            *left = 0;
+        }
+    }
+    // Retried, but not yet picked up, when the model changes.
+    sqlx::query(
+        "UPDATE knowledge_documents SET status='queued', attempts=0, error=NULL WHERE id=$1::uuid",
+    )
+    .bind(&id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = f.embedded.lock().unwrap().len();
+    let (status, changed) = call(
+        &f.app,
+        "PATCH",
+        "/api/admin/knowledge/embedding",
+        json!({"model":"fixture-embed-2"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    let documents = settled(&f.app, &collection, &admin).await;
+    let drift = documents.iter().find(|d| d["id"] == id.as_str()).unwrap();
+    assert_eq!(drift["status"], "ready", "{drift}");
+    let mut again: Vec<usize> = f.embedded.lock().unwrap()[before..]
+        .iter()
+        .filter(|b| b["model"] == "fixture-embed-2")
+        .flat_map(|b| b["input"].as_array().unwrap().clone())
+        .filter_map(|t| {
+            let text = t.as_str()?;
+            let at = text.find("driftq")? + "driftq".len();
+            text[at..at + 3].parse().ok()
+        })
+        .collect();
+    again.sort_unstable();
+    again.dedup();
+    assert_eq!(again, (0..120).collect::<Vec<usize>>());
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn an_upload_wakes_the_idle_worker(pool: PgPool) {
     let f = fixture(pool).await;
     let admin = login(&f.app, "test-admin").await;

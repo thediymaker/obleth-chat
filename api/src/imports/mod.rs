@@ -230,17 +230,18 @@ impl Collector {
         parsed.messages_left_out += shaped.messages_left_out;
         match shaped.chat {
             Some(chat) => {
-                self.text += chat.title.len()
-                    + chat.key.as_ref().map_or(0, String::len)
+                self.text += chat.title.capacity()
+                    + chat.key.as_ref().map_or(0, String::capacity)
                     + chat
                         .messages
                         .iter()
                         .map(|m| {
+                            // What each text holds on to, not only what it says.
                             std::mem::size_of::<ImportedMessage>()
-                                + m.content.len()
-                                + m.reasoning.len()
-                                + m.error.as_ref().map_or(0, String::len)
-                                + m.model.as_ref().map_or(0, String::len)
+                                + m.content.capacity()
+                                + m.reasoning.capacity()
+                                + m.error.as_ref().map_or(0, String::capacity)
+                                + m.model.as_ref().map_or(0, String::capacity)
                         })
                         .sum::<usize>();
                 if self.text > MAX_IMPORT_TEXT {
@@ -727,6 +728,16 @@ fn clip(node: &mut Node) {
         node.reasoning.clear();
         cut(&mut node.content, MAX_RESPONSE_BYTES);
     }
+    compact(&mut node.reasoning);
+    compact(&mut node.content);
+}
+
+/// Gives back the room a clipped text no longer uses, so what an import keeps is no
+/// more than what it counts. An ordinary text is left as it is.
+fn compact(text: &mut String) {
+    if text.capacity() > text.len().saturating_mul(2).max(4096) {
+        text.shrink_to_fit();
+    }
 }
 
 fn cut(text: &mut String, max: usize) {
@@ -752,4 +763,40 @@ fn title_text(text: &str) -> String {
         .filter(|c| !c.is_control())
         .take(160)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(content: String, reasoning: String) -> Node {
+        Node {
+            content,
+            reasoning,
+            ..Node::folded()
+        }
+    }
+
+    #[test]
+    fn a_clipped_message_keeps_no_more_room_than_it_uses() {
+        let mut long = node("a".repeat(MAX_RESPONSE_BYTES * 3), "r".repeat(1024));
+        clip(&mut long);
+        assert!(size(&long) <= MAX_RESPONSE_BYTES);
+        assert!(
+            long.content.capacity() <= MAX_RESPONSE_BYTES,
+            "{}",
+            long.content.capacity()
+        );
+        assert!(long.reasoning.is_empty() && long.reasoning.capacity() <= 4096);
+        // Reasoning cut to make room for the answer gives its room back too.
+        let mut thought = node("a".repeat(1024), "r".repeat(MAX_RESPONSE_BYTES * 3));
+        clip(&mut thought);
+        assert!(thought.reasoning.capacity() <= MAX_RESPONSE_BYTES);
+        // A message that fits is not copied.
+        let mut short = String::with_capacity(64);
+        short.push_str("hello");
+        let mut fits = node(short, String::new());
+        clip(&mut fits);
+        assert_eq!(fits.content.capacity(), 64);
+    }
 }

@@ -253,7 +253,10 @@ struct Inner {
     /// Pod name to the address last confirmed for it, and when.
     confirmed: Mutex<HashMap<String, (String, Instant)>>,
     /// One pod check at a time per pod name; requests arriving meanwhile wait for it.
-    checks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    checks: Turns,
+    /// One start at a time per pod: chats starting the same pod at once wait for the
+    /// first, then find it running, rather than each taking the slot lock.
+    starts: Turns,
     /// Preview sign-ins confirmed live, and when.
     sign_ins: Mutex<HashMap<preview::Grant, Instant>>,
     /// Provider grants, when sign-ins follow them (OBLETH_CHAT_GATEWAY_AUTH=forward).
@@ -269,6 +272,43 @@ struct Inner {
 
 /// CPU in millicores and memory in bytes, by pod name.
 type PodUsage = HashMap<String, (i64, i64)>;
+
+/// One at a time per key, within this replica: callers for a key held wait their
+/// turn, and a key nobody holds or waits for is forgotten.
+#[derive(Default)]
+pub(crate) struct Turns(Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>);
+
+pub(crate) struct Turn<'a> {
+    turns: &'a Turns,
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Turns {
+    pub(crate) async fn take(&self, key: &str) -> Turn<'_> {
+        let lock = self
+            .0
+            .lock()
+            .unwrap()
+            .entry(key.to_owned())
+            .or_default()
+            .clone();
+        Turn {
+            turns: self,
+            held: Some(lock.lock_owned().await),
+        }
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.held.take();
+        self.turns
+            .0
+            .lock()
+            .unwrap()
+            .retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+}
 
 /// How long one reading of the pods' CPU and memory answers for.
 const USAGE_FRESH: Duration = Duration::from_secs(15);
@@ -288,7 +328,8 @@ impl Sandboxes {
                 http,
                 key: OnceCell::new(),
                 confirmed: Mutex::default(),
-                checks: Mutex::default(),
+                checks: Turns::default(),
+                starts: Turns::default(),
                 sign_ins: Mutex::default(),
                 grants: std::sync::OnceLock::new(),
                 password_sessions: std::sync::atomic::AtomicBool::new(true),
@@ -517,15 +558,7 @@ impl Sandboxes {
         if confirmed_within(POD_CHECK) {
             return Ok(true);
         }
-        let check = self
-            .inner
-            .checks
-            .lock()
-            .unwrap()
-            .entry(name.clone())
-            .or_default()
-            .clone();
-        let _turn = check.lock().await;
+        let _turn = self.inner.checks.take(&name).await;
         if confirmed_within(POD_CHECK) {
             return Ok(true);
         }
@@ -541,11 +574,6 @@ impl Sandboxes {
                 ));
             }
         };
-        self.inner
-            .checks
-            .lock()
-            .unwrap()
-            .retain(|_, check| Arc::strong_count(check) > 1);
         let serving = pod.is_some_and(|pod| serves(&pod, &sandbox.pod_slug, ip));
         {
             let mut confirmed = self.inner.confirmed.lock().unwrap();
@@ -759,6 +787,7 @@ impl Sandboxes {
 
     /// Starts the pod of record `pod` when it is not running, and records the outcome.
     async fn run_pod(&self, pod: Uuid, slug: &str) -> Result<(), String> {
+        let _turn = self.inner.starts.take(slug).await;
         let result = self.start(pod, slug).await;
         let pool = &self.inner.pool;
         match result {
@@ -2051,6 +2080,32 @@ mod tests {
         assert!(to_create(&[pod("sbx-b", "Succeeded")], &name, 1).unwrap());
         let full = to_create(&[pod("sbx-b", "Running")], &name, 1).unwrap_err();
         assert_eq!(full.to_string(), SLOTS_FULL);
+    }
+
+    #[tokio::test]
+    async fn starts_of_one_pod_take_turns_and_leave_nothing_behind() {
+        let turns = Arc::new(Turns::default());
+        let inside = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let (turns, inside, most) = (turns.clone(), inside.clone(), most.clone());
+                tokio::spawn(async move {
+                    let _turn = turns.take("sbx-a").await;
+                    let now = inside.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    most.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    inside.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                })
+            })
+            .collect();
+        // Another pod is not held up meanwhile.
+        drop(turns.take("sbx-b").await);
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(turns.0.lock().unwrap().is_empty());
     }
 
     #[test]

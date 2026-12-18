@@ -14,7 +14,7 @@ use crate::{
     error::ApiError,
     sandbox::{
         create_pod, create_volume, kube::Kube, pod_state, quantity_bytes, refusal, release_image,
-        waiting_reason, PodState, Refusal, SandboxConfig, START_OVERDUE,
+        waiting_reason, PodState, Refusal, SandboxConfig, Turns, START_OVERDUE,
     },
     AppState,
 };
@@ -125,6 +125,8 @@ struct Inner {
     http: reqwest::Client,
     /// host:port of a browser to use instead of pods, for tests.
     fixed: Option<String>,
+    /// One start at a time per browser: requests meanwhile wait, then find it running.
+    starts: Turns,
 }
 
 impl Browsers {
@@ -143,6 +145,7 @@ impl Browsers {
                 pool,
                 http,
                 fixed,
+                starts: Turns::default(),
             }),
         })
     }
@@ -278,6 +281,7 @@ impl Browsers {
                     .await;
             return Ok(fixed.clone());
         }
+        let _turn = self.inner.starts.take(&browser.slug).await;
         match self.start(browser).await {
             Ok(ip) => {
                 let _ = sqlx::query("UPDATE browsers SET status='running',pod_ip=$2,error_message=NULL,last_used_at=NOW() WHERE id=$1")
@@ -592,6 +596,7 @@ impl Browsers {
                 pool,
                 http: reqwest::Client::new(),
                 fixed: Some(address),
+                starts: Turns::default(),
             }),
         }
     }

@@ -25,7 +25,8 @@ use crate::{
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use sqlx::{PgPool, Row};
+use sqlx::postgres::{PgArguments, PgRow};
+use sqlx::{PgPool, Postgres, Row};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -120,7 +121,7 @@ pub async fn tick(s: &AppState) -> Result<usize, sqlx::Error> {
         .map(|id| {
             let writer = &writer;
             async move {
-                let Some(day) = claim(&writer.pool, id).await? else {
+                let Some(day) = claim_due(&writer.pool, id).await? else {
                     return Ok(false);
                 };
                 let result = writer.write(&day, true).await;
@@ -209,13 +210,12 @@ pub async fn note_work(pool: &PgPool) -> Result<usize, sqlx::Error> {
     Ok(noted)
 }
 
-/// Days to write now: newer work than their entry, quiet for QUIET or past their end,
-/// no reply still being written in the person's chats there, not written too often,
-/// and not failed moments ago.
-pub async fn due(pool: &PgPool) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT d.id FROM project_log_days d JOIN users u ON u.id = d.owner_id AND u.enabled
-         WHERE (d.written_through IS NULL OR d.written_through < d.work_at)
+/// When a day is due to be written on its own: newer work than its entry, quiet for
+/// QUIET or past its end, no reply still being written in the person's chats there, not
+/// written too often, not failed moments ago, and not claimed. Binds $1 QUIET and $2
+/// REWRITE_GAP in seconds, $3 MAX_WRITES and $4 OLDEST_DAYS; see [`bind_due`].
+const DUE: &str = "EXISTS (SELECT 1 FROM users u WHERE u.id = d.owner_id AND u.enabled)
+           AND (d.written_through IS NULL OR d.written_through < d.work_at)
            AND d.work_at > NOW() - make_interval(days => $4)
            AND d.writes < $3
            AND (d.claimed_until IS NULL OR d.claimed_until < NOW())
@@ -225,16 +225,29 @@ pub async fn due(pool: &PgPool) -> Result<Vec<Uuid>, sqlx::Error> {
                 OR (d.work_at < NOW() - make_interval(secs => $1)
                     AND (d.written_at IS NULL OR d.written_at < NOW() - make_interval(secs => $2))))
            AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.project_id = d.project_id AND c.owner_id = d.owner_id
-                           AND c.active_generation IS NOT NULL AND c.generation_expires > NOW())
-         ORDER BY d.work_at LIMIT $5",
-    )
-    .bind(QUIET.as_secs_f64())
-    .bind(REWRITE_GAP.as_secs_f64())
-    .bind(MAX_WRITES)
-    .bind(OLDEST_DAYS)
-    .bind(BATCH)
-    .fetch_all(pool)
-    .await
+                           AND c.active_generation IS NOT NULL AND c.generation_expires > NOW())";
+
+fn bind_due<'q>(
+    query: sqlx::query::Query<'q, Postgres, PgArguments>,
+) -> sqlx::query::Query<'q, Postgres, PgArguments> {
+    query
+        .bind(QUIET.as_secs_f64())
+        .bind(REWRITE_GAP.as_secs_f64())
+        .bind(MAX_WRITES)
+        .bind(OLDEST_DAYS)
+}
+
+/// Days to write now, oldest work first.
+pub async fn due(pool: &PgPool) -> Result<Vec<Uuid>, sqlx::Error> {
+    let sql =
+        format!("SELECT d.id FROM project_log_days d WHERE {DUE} ORDER BY d.work_at LIMIT $5");
+    bind_due(sqlx::query(&sql))
+        .bind(BATCH)
+        .fetch_all(pool)
+        .await?
+        .iter()
+        .map(|row| row.try_get("id"))
+        .collect()
 }
 
 /// A day claimed for writing.
@@ -249,25 +262,45 @@ pub struct Claimed {
     pub work_at: DateTime<Utc>,
 }
 
-/// Claims a day for this replica; None when another pass holds it.
+/// Claims a day someone asked to have written again; None when another pass holds it.
 pub async fn claim(pool: &PgPool, id: Uuid) -> Result<Option<Claimed>, sqlx::Error> {
     let row = sqlx::query(
         "UPDATE project_log_days SET claimed_until = NOW() + make_interval(secs => $2)
          WHERE id = $1 AND (claimed_until IS NULL OR claimed_until < NOW())
-         RETURNING project_id, owner_id, day, time_zone, work_at",
+         RETURNING id, project_id, owner_id, day, time_zone, work_at",
     )
     .bind(id)
     .bind(CLAIM_SECS)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|r| Claimed {
-        id,
-        project: r.get("project_id"),
-        owner: r.get("owner_id"),
-        day: r.get("day"),
-        zone: r.get("time_zone"),
-        work_at: r.get("work_at"),
-    }))
+    Ok(row.map(claimed))
+}
+
+/// Claims a day for this replica to write on its own, when it is still due: None when
+/// another pass holds it or has written it since [`due`] listed it.
+pub(super) async fn claim_due(pool: &PgPool, id: Uuid) -> Result<Option<Claimed>, sqlx::Error> {
+    let sql = format!(
+        "UPDATE project_log_days d SET claimed_until = NOW() + make_interval(secs => $6)
+         WHERE d.id = $5 AND {DUE}
+         RETURNING d.id, d.project_id, d.owner_id, d.day, d.time_zone, d.work_at"
+    );
+    let row = bind_due(sqlx::query(&sql))
+        .bind(id)
+        .bind(CLAIM_SECS)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(claimed))
+}
+
+fn claimed(row: PgRow) -> Claimed {
+    Claimed {
+        id: row.get("id"),
+        project: row.get("project_id"),
+        owner: row.get("owner_id"),
+        day: row.get("day"),
+        zone: row.get("time_zone"),
+        work_at: row.get("work_at"),
+    }
 }
 
 /// Ends a pass over a day: a failure lets go of the claim and is counted, so the day

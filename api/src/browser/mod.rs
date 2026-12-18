@@ -560,6 +560,17 @@ impl Browsers {
         Ok((cdp, session, target))
     }
 
+    /// A DevTools connection of its own to the person's browser, starting it when
+    /// needed, for work in a browser context of its own that no chat watches (see
+    /// sandbox::check). Events on it go only to its holder.
+    pub(crate) async fn devtools(&self, owner: Uuid) -> Result<Cdp, String> {
+        let browser = self.record(owner).await.map_err(|e| e.1)?;
+        let address = self.ensure_running(&browser).await?;
+        let cdp = self.connect(&address).await?;
+        self.touch(browser.id).await;
+        Ok(cdp)
+    }
+
     /// Browsers that use the browser at `address` instead of pods, for tests.
     #[cfg(test)]
     pub(crate) fn fixed(pool: PgPool, address: String) -> Self {

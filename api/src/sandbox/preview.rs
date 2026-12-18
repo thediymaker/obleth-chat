@@ -46,11 +46,19 @@ const PICK_PATH: &str = "/__obleth/pick.js";
 /// A tag after the end of the document is still run, and adding it there keeps the
 /// page streaming as the app sends it.
 const PICK_TAG: &str = "\n<script src=\"/__obleth/pick.js\" defer data-obleth></script>";
+/// Where the preview's own origin serves Chat's console script (see `console.js`).
+const CONSOLE_PATH: &str = "/__obleth/console.js";
+/// Added at the start of a page opened in Chat's frame, right after its doctype, so
+/// it runs before the app's own scripts and sees the errors they throw as they start.
+const CONSOLE_TAG: &[u8] = b"<script src=\"/__obleth/console.js\" data-obleth></script>";
+/// How much of a page's start is held back to find its doctype; past this the page
+/// streams on as it is.
+const HEAD_SCAN: usize = 1024;
 
-/// The picker script, set to talk to this Chat's page and no other.
-fn pick_script(sb: &Sandboxes) -> Response {
+/// One of Chat's scripts for the frame, set to talk to this Chat's page and no other.
+fn chat_script(sb: &Sandboxes, source: &str) -> Response {
     let origin = serde_json::to_string(&sb.config().chat_origin).unwrap_or_default();
-    let script = include_str!("pick.js").replace("\"__CHAT_ORIGIN__\"", &origin);
+    let script = source.replace("\"__CHAT_ORIGIN__\"", &origin);
     (
         [
             (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
@@ -308,7 +316,7 @@ fn upstream_cookies(headers: &HeaderMap) -> Option<String> {
 
 /// A dev server's Set-Cookie made host-only, so it never reaches other hosts under
 /// the preview domain. Cookies named like Chat's own are dropped.
-fn app_cookie(value: &str) -> Option<String> {
+pub(super) fn app_cookie(value: &str) -> Option<String> {
     let mut parts = value.split(';').map(str::trim);
     let pair = parts.next()?;
     let name = pair
@@ -470,9 +478,12 @@ async fn serve(sb: &Sandboxes, slug: &str, request: Request) -> Result<Response,
     if !signed_in(sb, grant).await? {
         return Err(signed_out());
     }
-    // Chat's own script for the frame; the app never sees this path.
+    // Chat's own scripts for the frame; the app never sees these paths.
     if request.uri().path() == PICK_PATH {
-        return Ok(pick_script(sb));
+        return Ok(chat_script(sb, include_str!("pick.js")));
+    }
+    if request.uri().path() == CONSOLE_PATH {
+        return Ok(chat_script(sb, include_str!("console.js")));
     }
     let sandbox = sb
         .by_slug(slug)
@@ -527,7 +538,7 @@ async fn serve(sb: &Sandboxes, slug: &str, request: Request) -> Result<Response,
     Ok(response)
 }
 
-const HOP: [&str; 9] = [
+pub(super) const HOP: [&str; 9] = [
     "connection",
     "keep-alive",
     "proxy-authenticate",
@@ -596,15 +607,143 @@ async fn proxy(sb: &Sandboxes, target: &str, request: Request) -> Result<Respons
         builder = builder.header(name, value);
     }
     let body = if pick {
-        Body::from_stream(response.bytes_stream().chain(futures_util::stream::once(
-            std::future::ready(Ok(axum::body::Bytes::from_static(PICK_TAG.as_bytes()))),
-        )))
+        Body::from_stream(
+            with_console(response.bytes_stream()).chain(futures_util::stream::once(
+                std::future::ready(Ok(axum::body::Bytes::from_static(PICK_TAG.as_bytes()))),
+            )),
+        )
     } else {
         Body::from_stream(response.bytes_stream())
     };
     let mut out = builder.body(body).map_err(|_| ApiError::internal())?;
     frame_headers(out.headers_mut(), sb);
     Ok(out)
+}
+
+/// Where the console's tag goes in the start of a page.
+#[derive(Debug, PartialEq, Eq)]
+enum Spot {
+    /// Before this byte.
+    At(usize),
+    /// Not known yet: wait for more of the page.
+    More,
+    /// Nowhere: the page's start is not one Chat can safely add to.
+    Nowhere,
+}
+
+/// Finds where the console's tag goes in `head`, the start of a page: right after
+/// a doctype, after a byte order mark, whitespace, comments and an XML declaration
+/// before it, or before the first other content when there is no doctype. A tag
+/// before the doctype would put the page in quirks mode, so a doctype or comment
+/// that does not end within `HEAD_SCAN` bytes leaves the page alone. `complete` says
+/// the page holds no more than `head`.
+fn console_spot(head: &[u8], complete: bool) -> Spot {
+    const BOM: &[u8] = b"\xEF\xBB\xBF";
+    let undecided = || {
+        if complete || head.len() >= HEAD_SCAN {
+            Spot::Nowhere
+        } else {
+            Spot::More
+        }
+    };
+    let find = |from: usize, needle: &[u8]| {
+        head[from..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .map(|at| from + at)
+    };
+    let mut i = 0;
+    if head.starts_with(BOM) {
+        i = BOM.len();
+    } else if BOM.starts_with(head) && !head.is_empty() {
+        return undecided();
+    }
+    loop {
+        while i < head.len() && head[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= head.len() {
+            return if complete || head.len() >= HEAD_SCAN {
+                Spot::At(i)
+            } else {
+                Spot::More
+            };
+        }
+        let rest = &head[i..];
+        let lower: Vec<u8> = rest.iter().take(9).map(u8::to_ascii_lowercase).collect();
+        if rest.starts_with(b"<!--") {
+            match find(i + 4, b"-->") {
+                Some(end) => i = end + 3,
+                None => return undecided(),
+            }
+        } else if rest.starts_with(b"<?") {
+            match find(i + 2, b">") {
+                Some(end) => i = end + 1,
+                None => return undecided(),
+            }
+        } else if lower.starts_with(b"<!doctype") {
+            return match find(i, b">") {
+                Some(end) => Spot::At(end + 1),
+                None => undecided(),
+            };
+        } else if rest.len() < 9
+            && (b"<!doctype".starts_with(&lower) || b"<!--".starts_with(&lower))
+        {
+            // The start of a doctype or comment, cut off by the end of a chunk.
+            return undecided();
+        } else {
+            return Spot::At(i);
+        }
+    }
+}
+
+/// A page's body with the console's tag added near its start. Only the start is held
+/// back, until the place is found or `HEAD_SCAN` bytes have passed; the rest streams
+/// through as the app sends it.
+fn with_console<S, E>(
+    stream: S,
+) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, E>> + Send
+where
+    S: futures_util::Stream<Item = Result<axum::body::Bytes, E>> + Send + Unpin,
+    E: Send,
+{
+    let place = |mut head: Vec<u8>, spot: Spot| {
+        if let Spot::At(at) = spot {
+            head.splice(at..at, CONSOLE_TAG.iter().copied());
+        }
+        axum::body::Bytes::from(head)
+    };
+    futures_util::stream::unfold(
+        (stream, Some(Vec::new())),
+        move |(mut stream, mut looking)| async move {
+            let Some(head) = looking.as_mut() else {
+                return stream.next().await.map(|item| (item, (stream, None)));
+            };
+            loop {
+                match stream.next().await {
+                    Some(Ok(chunk)) => {
+                        head.extend_from_slice(&chunk);
+                        match console_spot(head, false) {
+                            Spot::More => continue,
+                            spot => {
+                                let head = std::mem::take(head);
+                                return Some((Ok(place(head, spot)), (stream, None)));
+                            }
+                        }
+                    }
+                    Some(Err(error)) => return Some((Err(error), (stream, None))),
+                    None => {
+                        let head = std::mem::take(head);
+                        if head.is_empty() {
+                            return None;
+                        }
+                        let spot = console_spot(&head, true);
+                        return Some((Ok(place(head, spot)), (stream, None)));
+                    }
+                }
+            }
+        },
+    )
 }
 
 /// Relays a WebSocket to the dev server until either side closes it, the sign-in it
@@ -903,6 +1042,72 @@ mod tests {
         assert_eq!(upstream_cookies(&headers).as_deref(), Some("theme=dark"));
         assert_eq!(cookie(&headers, COOKIE).as_deref(), Some("secret"));
         assert_eq!(cookie(&headers, HOST_COOKIE).as_deref(), Some("other"));
+    }
+
+    /// The page `chunks` make once the console's tag is added.
+    async fn with_tag(chunks: &[&[u8]]) -> String {
+        let stream = futures_util::stream::iter(
+            chunks
+                .iter()
+                .map(|c| Ok::<_, std::convert::Infallible>(axum::body::Bytes::copy_from_slice(c)))
+                .collect::<Vec<_>>(),
+        );
+        let parts: Vec<_> = with_console(stream).collect().await;
+        let bytes: Vec<u8> = parts
+            .into_iter()
+            .flat_map(|p| p.unwrap().to_vec())
+            .collect();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_console_goes_right_after_the_doctype() {
+        let tag = std::str::from_utf8(CONSOLE_TAG).unwrap();
+        assert_eq!(
+            with_tag(&[b"<!doctype html><title>A</title>"]).await,
+            format!("<!doctype html>{tag}<title>A</title>")
+        );
+        // Upper case, a byte order mark, whitespace and a comment before it.
+        assert_eq!(
+            with_tag(&[b"\xEF\xBB\xBF \n<!-- built --><!DOCTYPE HTML PUBLIC \"x\">\n<html>"]).await,
+            format!("\u{feff} \n<!-- built --><!DOCTYPE HTML PUBLIC \"x\">{tag}\n<html>")
+        );
+        // Split across chunks, even inside the doctype and the mark.
+        assert_eq!(
+            with_tag(&[b"\xEF", b"\xBB\xBF<!DOC", b"TYPE ht", b"ml>", b"<p>hi</p>"]).await,
+            format!("\u{feff}<!DOCTYPE html>{tag}<p>hi</p>")
+        );
+        // No doctype: at the start, before any content.
+        assert_eq!(
+            with_tag(&[b"<html><body>x"]).await,
+            format!("{tag}<html><body>x")
+        );
+        assert_eq!(with_tag(&[b"  plain"]).await, format!("  {tag}plain"));
+        assert_eq!(with_tag(&[b"<", b"p>x"]).await, format!("{tag}<p>x"));
+        // A page that ends before anything else.
+        assert_eq!(
+            with_tag(&[b"<!doctype html>"]).await,
+            format!("<!doctype html>{tag}")
+        );
+        assert_eq!(with_tag(&[]).await, "");
+        // A doctype that never ends is left alone rather than put in quirks mode.
+        let open = format!("<!doctype {}", "x".repeat(2000));
+        assert_eq!(with_tag(&[open.as_bytes(), b">"]).await, format!("{open}>"));
+        assert_eq!(with_tag(&[b"<!-- never ends"]).await, "<!-- never ends");
+    }
+
+    #[test]
+    fn the_console_spot_waits_only_for_the_start_of_the_page() {
+        assert_eq!(console_spot(b"", false), Spot::More);
+        assert_eq!(console_spot(b"<!doc", false), Spot::More);
+        assert_eq!(console_spot(b"<!--", false), Spot::More);
+        assert_eq!(console_spot(b"<!doctype html", false), Spot::More);
+        assert_eq!(console_spot(b"<!doctype html>", false), Spot::At(15));
+        assert_eq!(console_spot(b"<div>", false), Spot::At(0));
+        assert_eq!(console_spot(&[b' '; HEAD_SCAN], false), Spot::At(HEAD_SCAN));
+        let mut long = b"<!doctype ".to_vec();
+        long.resize(HEAD_SCAN, b'x');
+        assert_eq!(console_spot(&long, false), Spot::Nowhere);
     }
 
     #[test]

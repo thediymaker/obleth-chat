@@ -1,9 +1,9 @@
 "use client";
 
 // Compute › one workspace: the chat's
-// workspace full width, with its Preview, Files, Terminal and Git tabs.
+// workspace full width, with its Preview, Files, Terminal, Console and Git tabs.
 
-import { ArrowLeft, FileText, GitBranch, MessageSquare, Play, Terminal } from "lucide-react";
+import { ArrowLeft, FileText, GitBranch, MessageSquare, Play, ScrollText, Terminal } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { usePageChrome } from "@/components/app-shell/chrome";
@@ -13,6 +13,7 @@ import { CodePanel, CodeTabLabel } from "@/components/code/code-panel";
 import { Button } from "@/components/ui/button";
 import { useConversations, useFeature } from "@/lib/queries";
 import { ComputeOff } from "./compute";
+import { ConsoleTabLabel } from "./console-tab";
 import { usePreviewsFlag } from "./workspace-panel";
 import { type HostTab, WorkspaceTabs } from "./workspace-tabs";
 import { useWorkspaceList } from "./workspaces-page";
@@ -36,6 +37,7 @@ export function WorkspacePage({ conversationId }: { conversationId: string }) {
     ...(previews ? [{ id: "preview", label: "Preview", icon: Play }] : []),
     { id: "files", label: "Files", icon: FileText },
     { id: "terminal", label: "Terminal", icon: Terminal },
+    ...(previews ? [{ id: "console", label: <ConsoleTabLabel conversationId={conversationId} />, icon: ScrollText }] : []),
     ...(code ? [{ id: "code", label: <CodeTabLabel conversationId={conversationId} />, icon: GitBranch }] : []),
   ];
   const [tab, setTab] = useState("preview");

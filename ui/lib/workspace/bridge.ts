@@ -8,6 +8,7 @@ import { toast as sonner } from "sonner";
 import type { StreamEvent } from "@/lib/api";
 import type { Message } from "@/lib/chat/types";
 import { SETTLE_MS, codeEvents } from "@/lib/code/events";
+import { PreviewConsole } from "./console";
 import { type FileEntry, type OpenFile, type Workspace, downloadUrl, imageFile, previewReload, rawUrl, startDownload, workspacePath } from "./model";
 
 export type { Workspace } from "./model";
@@ -69,6 +70,8 @@ export interface WorkspaceBridge {
 
   // ---- For the panel and the Compute pages ----
   space(id: string): Space;
+  /** What the chat's preview logged, for the Console tab; it also goes to Chat for the model. */
+  console(id: string): PreviewConsole;
   /** Disk all of the person's workspaces may use, in bytes (0 when unknown). */
   diskLimit(): number;
   setDiskLimit(bytes: number | undefined): void;
@@ -118,7 +121,7 @@ interface Context {
 /** Tools that change what the Files tab lists. */
 const FILE_TOOLS = new Set(["start_server", "write_file", "edit_file"]);
 /** Tools that run in the workspace pod, so they wake an asleep one. */
-const WORKSPACE_TOOLS = new Set(["read_file", "write_file", "edit_file", "run_command", "start_server", "server_logs", "sync_code"]);
+const WORKSPACE_TOOLS = new Set(["read_file", "write_file", "edit_file", "run_command", "start_server", "server_logs", "check_preview", "sync_code"]);
 const CODE_TOOLS = new Set(["write_file", "edit_file", "run_command", "run_in_terminal", "sync_code"]);
 
 /** The chat or its Compute page is the one on screen. */
@@ -145,6 +148,7 @@ async function enter(link: { enter: string; ticket: string }) {
 
 export function createWorkspaceBridge({ api, enabled, changed, showTab, toast = (m) => sonner(m), viewing = viewingFromAddress, wait = (ms) => new Promise((done) => setTimeout(done, ms)) }: Context): WorkspaceBridge {
   const spaces = new Map<string, Space>();
+  const consoles = new Map<string, PreviewConsole>();
   const commandListeners = new Map<string, Set<() => void>>();
   let diskLimit = 0;
   let previews = true;
@@ -444,10 +448,23 @@ export function createWorkspaceBridge({ api, enabled, changed, showTab, toast = 
       clearTimeout(polling);
       clearTimeout(reloading);
       spaces.clear();
+      consoles.clear();
       dialog = null;
     },
 
     space: entry,
+    console(id) {
+      let log = consoles.get(id);
+      if (!log)
+        consoles.set(
+          id,
+          (log = new PreviewConsole({
+            send: (page, entries) => api.request(`${path(id)}/console`, { method: "POST", body: { page, entries } }),
+            clear: () => api.request(`${path(id)}/console`, { method: "DELETE" }),
+          })),
+        );
+      return log;
+    },
     diskLimit: () => diskLimit,
     setDiskLimit(bytes) {
       if (bytes) diskLimit = bytes;
@@ -505,6 +522,7 @@ export function createWorkspaceBridge({ api, enabled, changed, showTab, toast = 
     async remove(id) {
       await api.request(path(id), { method: "DELETE" });
       spaces.delete(id);
+      consoles.delete(id);
       changed();
     },
     restoreDialog: () => dialog,

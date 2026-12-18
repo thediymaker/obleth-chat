@@ -1,7 +1,7 @@
 "use client";
 
 // The tab bar over a workspace, in a chat's side pane and on its Compute page. The
-// workspace panel (preview, files and terminal) stays mounted and hidden while another
+// workspace panel (preview, files, terminal and console) stays mounted and hidden while another
 // tab such as Git, Browser or Details shows, so its terminal session and preview page
 // carry on; it goes away with the host.
 
@@ -16,7 +16,7 @@ export interface HostTab {
   icon?: React.ComponentType<{ className?: string }>;
 }
 
-const isWorkspaceTab = (tab: string | null | undefined): tab is WorkspaceTab => tab === "preview" || tab === "files" || tab === "terminal";
+const isWorkspaceTab = (tab: string | null | undefined): tab is WorkspaceTab => tab === "preview" || tab === "files" || tab === "terminal" || tab === "console";
 
 export function WorkspaceTabs({
   conversationId,

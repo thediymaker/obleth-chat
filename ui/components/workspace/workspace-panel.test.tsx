@@ -1,6 +1,8 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { mockApi, renderPage } from "@/components/manage/test-utils";
+import { ConsoleTabLabel } from "./console-tab";
 import { fakeStore } from "./test-store";
 import { WorkspacePanel } from "./workspace-panel";
 import { WorkspacesPage } from "./workspaces-page";
@@ -182,6 +184,77 @@ describe("the Build view over the preview", () => {
     say({ source: "obleth-preview", type: "ready" });
     await waitFor(() => expect(document.querySelector("[data-versions]")).toBeNull());
     expect(screen.queryByRole("button", { name: /Point/ })).toBeNull();
+  });
+});
+
+describe("the preview's console", () => {
+  const ORIGIN = "https://abc.preview.example.org";
+  const open = async () => {
+    fakeStore();
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => ({}) })));
+    const calls = mockApi(
+      (path) => (path.endsWith("/workspace/preview") ? { url: `${ORIGIN}/`, origin: ORIGIN, enter: `${ORIGIN}/__obleth/enter`, ticket: "t" } : path.endsWith("/workspace/console") ? null : { workspace: { status: "running", previewPort: 3000 }, diskLimit: 10 * 2 ** 30 }),
+      { workspaces: true, previews: true },
+    );
+    const page = renderPage(<WorkspacePanel conversationId="c1" tab="preview" />);
+    const frame = (await screen.findByTitle("Workspace preview")) as HTMLIFrameElement;
+    const say = (data: unknown, origin = ORIGIN, source: unknown = frame.contentWindow) => fireEvent(window, new MessageEvent("message", { data, origin, source: source as MessageEventSource }));
+    const show = (tab: "preview" | "console") =>
+      page.rerender(
+        <QueryClientProvider client={page.client}>
+          <WorkspacePanel conversationId="c1" tab={tab} />
+        </QueryClientProvider>,
+      );
+    return { calls, say, show };
+  };
+  const logged = (page: string, entries: { level: string; text: string }[]) => ({ source: "obleth-preview", type: "console", page, entries: entries.map((e, n) => ({ ...e, at: 1_700_000_000_000 + n })) });
+
+  it("shows what the preview frame logged, as text, and sends it on for the model", async () => {
+    const { calls, say, show } = await open();
+    // Not from the chat's own frame: not heard.
+    say(logged("p0", [{ level: "error", text: "forged" }]), "https://elsewhere.example.org");
+    say(logged("p0", [{ level: "error", text: "forged" }]), ORIGIN, window);
+    say(
+      logged("p1", [
+        { level: "log", text: "hello" },
+        { level: "error", text: "<b>boom</b>" },
+        { level: "error", text: "<b>boom</b>" },
+      ]),
+    );
+    say(logged("p2", [{ level: "warning", text: "careful" }]));
+    show("console");
+    const log = await screen.findByRole("log", { name: "Preview console" });
+    expect(log).toHaveTextContent("hello");
+    expect(screen.queryByText("forged")).toBeNull();
+    // Markup in a message is shown as it was written, never drawn.
+    expect(screen.getByText("<b>boom</b>")).toBeInTheDocument();
+    expect(log.querySelector("b")).toBeNull();
+    expect(screen.getByTitle("Logged 2 times in a row")).toHaveTextContent("2");
+    expect(screen.getByRole("separator")).toHaveTextContent("Page loaded");
+    expect(screen.getByText("<b>boom</b>").closest("[data-level]")).toHaveAttribute("data-level", "error");
+    expect(screen.getByRole("button", { name: "Errors (2)" })).toHaveAttribute("aria-pressed", "true");
+    // The level filter hides logs.
+    fireEvent.click(screen.getByRole("button", { name: "Logs" }));
+    expect(screen.queryByText("hello")).toBeNull();
+    // About a second later the entries go to Chat, a page at a time.
+    await waitFor(() => expect(calls.filter((c) => c.path === "/api/conversations/c1/workspace/console" && c.method === "POST")).toHaveLength(2), { timeout: 3000 });
+    const sent = calls.filter((c) => c.method === "POST" && c.path.endsWith("/console")).map((c) => c.body as { page: string; entries: { text: string }[] });
+    expect(sent.map((b) => [b.page, b.entries.map((e) => e.text)])).toEqual([
+      ["p1", ["hello", "<b>boom</b>", "<b>boom</b>"]],
+      ["p2", ["careful"]],
+    ]);
+    // Clear empties the tab and what Chat keeps.
+    fireEvent.click(screen.getByRole("button", { name: /Clear/ }));
+    expect(await screen.findByText("Nothing logged yet")).toBeInTheDocument();
+    expect(calls.some((c) => c.method === "DELETE" && c.path === "/api/conversations/c1/workspace/console")).toBe(true);
+  });
+
+  it("counts the errors on the tab's name", async () => {
+    const { say } = await open();
+    render(<ConsoleTabLabel conversationId="c1" />);
+    expect(screen.queryByLabelText(/error/)).toBeNull();
+    say(logged("p1", [{ level: "error", text: "boom" }, { level: "log", text: "fine" }, { level: "error", text: "again" }]));
+    expect(await screen.findByLabelText("2 errors")).toHaveTextContent("2");
   });
 });
 

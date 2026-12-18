@@ -61,7 +61,7 @@ pub mod workspace_usage;
 use turn::{
     no_such_tool,
     parse::{accumulate_tool_calls, draft_of, text_tool_calls, unique_call_ids, ToolCall},
-    tool_result,
+    show_preview_shot, tool_result,
     trim::{drop_old_steps, trim_tool_history},
     ONE_AT_A_TIME,
 };
@@ -2209,6 +2209,8 @@ async fn run_generation(
                 running = Some((sandbox, sandboxes));
             }
             let (mut wrote, mut broken, mut asked) = (false, false, false);
+            // The screenshot check_preview took this round, for a model that takes images.
+            let mut preview_shot: Option<String> = None;
             for call in &calls {
                 if call.name == pause::TOOL {
                     let output = match offers_pause.then(|| pause::parse(&call.arguments)) {
@@ -3019,6 +3021,20 @@ async fn run_generation(
                         };
                         research::tools::run(&ctx, &call.name, &call.arguments).await
                     }
+                    None if call.name == sandbox::check::TOOL => {
+                        let ctx = sandbox::check::Ctx {
+                            sb: sandboxes,
+                            sandbox,
+                            browsers: s.browsers.as_ref().filter(|b| b.allowed(&user)),
+                            owner: user.id,
+                            vision: resolved.capabilities.supports_vision == Some(true),
+                        };
+                        let checked = sandbox::check::run(&ctx, &call.arguments).await;
+                        if checked.screenshot.is_some() {
+                            preview_shot = checked.screenshot;
+                        }
+                        checked.outcome
+                    }
                     None => {
                         sandbox::tools::run(sandboxes, sandbox, &call.name, &call.arguments).await
                     }
@@ -3039,7 +3055,11 @@ async fn run_generation(
                     watch.step(&call.name, &args);
                 } else if matches!(
                     call.name.as_str(),
-                    "run_command" | "run_in_terminal" | "start_server" | "experiment_run"
+                    "run_command"
+                        | "run_in_terminal"
+                        | "start_server"
+                        | "experiment_run"
+                        | sandbox::check::TOOL
                 ) {
                     unchecked = false;
                     watch.ran();
@@ -3050,11 +3070,19 @@ async fn run_generation(
                     broken = false;
                 }
                 record(&mut activity, &entry, false);
+                // A check's picture counts with the browser steps' pictures.
+                if entry.get("thumb").is_some() {
+                    browser::keep_recent_thumbnails(&mut activity);
+                }
                 emit(&mut tx, "tool", entry);
                 if let Some(port) = outcome.preview {
                     emit(&mut tx, "preview", json!({"port":port}));
                 }
                 tool_result(&mut payload, &call.id, outcome.output);
+            }
+            // After all of the round's tool results, which must follow its calls.
+            if let Some(shot) = preview_shot {
+                show_preview_shot(&mut payload, &shot);
             }
             // A round that changed files and left the app compiling is a checkpoint.
             if let (true, false, Some((sandbox, sandboxes))) = (wrote, broken, &running) {

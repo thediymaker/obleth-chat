@@ -16,7 +16,7 @@ export function WorkspaceToggle() {
   if (!store.workspace.enabled()) return null;
   const id = store.route.id;
   const on = id ? store.workspace.has(id) : store.workspaceDraft;
-  const shown = on && !!id && ["preview", "files", "terminal"].some((tab) => store.showing(id, tab));
+  const shown = on && !!id && ["preview", "files", "terminal", "console"].some((tab) => store.showing(id, tab));
   return (
     <>
     <Button

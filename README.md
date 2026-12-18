@@ -50,7 +50,7 @@ obleth-chat runs on your own servers in front of [obleth](https://github.com/the
   <tr>
     <td width="50%" valign="top">
       <h3>Workspaces</h3>
-      Describe an app and the model writes, runs and fixes it in a private Linux pod. The running app appears in a preview next to the chat, with files, a terminal and checkpoints.
+      Describe an app and the model writes, runs and fixes it in a private Linux pod. The running app appears in a preview next to the chat, with files, a terminal, its console and checkpoints, and the model checks the page for errors itself.
       <br><a href="https://www.obleth.com/docs/chat/workspaces">Workspaces →</a>
     </td>
     <td width="50%" valign="top">

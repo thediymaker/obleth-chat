@@ -43,6 +43,7 @@ pub fn definitions() -> Value {
         tool("run_in_terminal", "Open the person's Terminal tab and run a command there, for programs they use with the keyboard: terminal UIs (ratatui, crossterm, curses, Textual, bubbletea), games, REPLs and prompts. Build and test with run_command first. You do not see the output.", json!({"command":{"type":"string","description":"One line, such as `cargo run --release` or `python app.py`. A program already running in the terminal is stopped first."}}), &["command"]),
         tool("server_logs", "Show the latest output of the server started with start_server.", json!({"lines":{"type":"integer","minimum":1,"maximum":400}}), &[]),
         tool("plan", "Say which files you are about to create or change, before writing several. The user sees the list while you work. Call it again if the plan changes.", json!({"files":{"type":"array","items":{"type":"string"},"description":"Paths relative to the project folder"}}), &["files"]),
+        super::check::definition(),
     ])
 }
 
@@ -66,7 +67,7 @@ You are a careful software engineer working for the person in this chat. Act thr
 - Do not add comments that only narrate the code.
 
 ## Before you reply
-- Verify your work: check the tool results for compile and syntax errors, run the project's tests or a quick command that exercises the change when there is one, and fix what fails.
+- Verify your work: check the tool results for compile and syntax errors, run the project's tests or a quick command that exercises the change when there is one, check a web app with check_preview, and fix what fails.
 - Stop only when the request is done or you are truly blocked.
 - Keep the final reply short and plain: what you built or changed, the files that matter, anything that did not work, and what the person can try next. Do not paste the code you wrote or repeat tool output.";
 
@@ -82,13 +83,14 @@ pub fn system_prompt(sandbox: &Sandbox, instructions: Option<&str>, context: &st
 - Chat runs the dev server for you: once the project holds a Next.js or Vite app with its dependencies installed, Chat starts `npm run dev` on port {port} and the person sees it live in a preview pane next to the chat. It reloads on file changes. A plain HTML site (an HTML file in the project folder and no package.json dev script) needs no server either: Chat serves the folder on port {port} and reloads the preview after each change.
 - Never start, stop or kill the dev server yourself (no `npm run dev`, kill or pkill). Call start_server only for other kinds of servers (on port {port}) or to restart after changing package.json or the framework config.
 - After every file change the tool result says whether the preview still compiles, or for a plain HTML site whether the script parses. If it reports an error, fix it before replying.
+- Compiling is not the same as working: what happens in the page shows only in a browser. After starting or changing a web app, and before saying it works, call check_preview: it opens the app in a headless browser and returns its console messages, uncaught errors with file and line, files that failed to load, a screenshot when you can see images, and what the person's own open preview logged. Read the errors there and fix their cause instead of guessing, then check again. Do not ask the person to open the browser's developer tools for you.
 - The preview pane shows any web server, in any language: Flask, FastAPI (uvicorn), Streamlit or Gradio in Python, axum or actix in Rust, net/http in Go, and so on. It must listen on 0.0.0.0 port {port}; start it with start_server. For a Jupyter notebook, start `jupyter lab --ip 0.0.0.0 --port {port} --no-browser --IdentityProvider.token= --ServerApp.tornado_settings='{{\"headers\":{{\"Content-Security-Policy\":\"frame-ancestors *\"}}}}'` with start_server.
 - Terminal apps (TUIs with ratatui, crossterm, curses, Textual or bubbletea, terminal games, REPLs, anything that reads the keyboard) run in the person's Terminal tab: build and test them with run_command, then call run_in_terminal with the command so they can use the app there. Never run them with run_command, which has no keyboard and would wait until it times out, and never rebuild a terminal app as a web page unless asked.
 - Desktop GUI windows (Tkinter, Qt, pygame) cannot be shown yet: say so, and offer a terminal or web version.
 - For scripts, data work and class assignments no web app is needed: Python 3 with numpy, pandas, matplotlib, scipy, scikit-learn, pytest, Jupyter, Flask, FastAPI and uvicorn is installed, as are uv, Rust (cargo, with rustfmt and clippy), Go, gcc, g++ and make. The system Python is read-only, so a plain `pip install` fails with Permission denied and `--user` is refused: for any other package, first create a project environment with `python3 -m venv --system-site-packages .venv`, then use `.venv/bin/pip install …` and `.venv/bin/python`. It lives in the project, so it survives the workspace sleeping. Very large packages such as PyTorch can run out of the workspace's memory while installing; say so and choose smaller ones where you can. Save plots and results as files (PNG, SVG or CSV) in the project and tell the person their names: they open them in the Files tab of the workspace pane.
 - Public git repositories can be cloned over HTTPS. To read, explain or review one the person points at, clone it into repos/ (`git clone --depth 50 <url> repos/<name>`), which stays out of this project's own history; for a big codebase, hand the reading to workers with delegate if you have it. To build on a repository as a project's code with its history, its owner can start an empty project from it on the project's Code tab (Start from a repository); otherwise copy its files into the project folder without its .git.
 - Package downloads may be slow or unavailable; prefer what is installed. `uv pip install --python .venv/bin/python …` installs into a project environment much faster than pip. Cargo and Go download crates and modules on first build, which can take a minute; build output stays in the project.
-- Only tell the person an app is running or visible after the dev server or start_server reported success; if something failed, say what failed.
+- Only tell the person an app is running or visible after the dev server or start_server reported success and, for a web page, check_preview found it loading without errors; if something failed, say what failed.
 - Files the person attaches to this conversation, of any kind, are copied into uploads/ in the project folder before each message. Archives stay packed: unpack one with unzip or tar into a folder of its own when you need what is inside, and build from copies outside uploads/, which stays out of the project's history.
 - An AGENTS.md file in the project folder holds the person's notes for this project; follow it, and keep it current when you change something it describes.",
         dir = sandbox.dir(),
@@ -391,6 +393,7 @@ pub fn summary(name: &str, args: &Value) -> String {
             args.get("port").and_then(Value::as_u64).unwrap_or(0)
         ),
         "server_logs" => "Checked the server logs".into(),
+        super::check::TOOL => super::check::summary(args),
         "run_in_terminal" => format!(
             "Opened {} in the terminal",
             one_line(arg(args, "command"), 90)
@@ -2178,7 +2181,11 @@ mod tests {
             summary("plan", &json!({"files":["a.js","b.js"]})),
             "Planned 2 files"
         );
-        assert!(definitions().as_array().unwrap().len() == 9);
+        assert_eq!(
+            summary("check_preview", &json!({"path":"/about"})),
+            "Checked the preview at /about"
+        );
+        assert!(definitions().as_array().unwrap().len() == 10);
     }
 
     #[test]

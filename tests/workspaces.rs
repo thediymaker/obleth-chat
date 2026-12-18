@@ -679,10 +679,12 @@ async fn a_page_in_the_frame_gets_the_picker_and_nothing_else_changes(pool: PgPo
     // Longer than the app said, so its length is not passed on.
     assert!(framed.headers().get("content-length").is_none());
     let body = text(framed).await;
-    assert!(body.starts_with(PAGE), "{body}");
-    assert!(
-        body.ends_with("<script src=\"/__obleth/pick.js\" defer data-obleth></script>"),
-        "{body}"
+    // The console's script right after the doctype, before the app's own, and the
+    // picker after the page.
+    assert_eq!(
+        body,
+        "<!doctype html><script src=\"/__obleth/console.js\" data-obleth></script>\
+         <title>App</title><h1>Hello</h1>\n<script src=\"/__obleth/pick.js\" defer data-obleth></script>"
     );
 
     // The app's own fetch of the same address, data, and an error page: untouched.
@@ -716,12 +718,22 @@ async fn a_page_in_the_frame_gets_the_picker_and_nothing_else_changes(pool: PgPo
         "{script}"
     );
     assert!(!script.contains("__CHAT_ORIGIN__"));
-    let response = app
-        .clone()
-        .oneshot(preview_request("/__obleth/pick.js", None))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let console = ask("/__obleth/console.js", Some("script")).await;
+    assert_eq!(console.status(), StatusCode::OK);
+    let console = text(console).await;
+    assert!(
+        console.contains(&format!("const CHAT = \"{ORIGIN}\";")),
+        "{console}"
+    );
+    assert!(console.contains("window.parent === window"));
+    for path in ["/__obleth/pick.js", "/__obleth/console.js"] {
+        let response = app
+            .clone()
+            .oneshot(preview_request(path, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+    }
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -2373,4 +2385,149 @@ async fn a_start_refused_for_storage_counts_as_refused(pool: PgPool) {
             ("workspace".to_owned(), Some("full".to_owned()))
         ]
     );
+}
+
+fn console_request(conversation: Uuid, session: &(String, String), body: &Value) -> Request<Body> {
+    req(
+        &format!("/api/conversations/{conversation}/workspace/console"),
+        "localhost:8085",
+        session,
+        Some(body.clone()),
+    )
+}
+
+async fn kept_console(pool: &PgPool) -> Vec<(String, String, String)> {
+    let entries: Option<Value> = sqlx::query_scalar("SELECT entries FROM sandbox_consoles")
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+    entries
+        .and_then(|e| e.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .map(|e| {
+            (
+                e["page"].as_str().unwrap().to_owned(),
+                e["level"].as_str().unwrap().to_owned(),
+                e["text"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// What the person's open preview logged reaches Chat only for their own workspace,
+/// checked and clipped, a bounded number of times a minute, and Clear empties it.
+#[sqlx::test(migrations = "./migrations")]
+async fn the_preview_console_is_kept_for_the_owner_only(pool: PgPool) {
+    let app = app(pool.clone(), Some(DOMAIN)).await;
+    let admin = login(&app).await;
+    let conversation = workspace(&pool, 3000, "running").await;
+    let send = |body: Value| {
+        let app = app.clone();
+        let request = console_request(conversation, &admin, &body);
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+    let long = "x".repeat(5000);
+    assert_eq!(
+        send(json!({"page":"p1","entries":[
+            {"level":"log","text":"hello","at":1.7e12},
+            {"level":"error","text":long,"at":1.7e12}
+        ]}))
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let kept = kept_console(&pool).await;
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[0], ("p1".into(), "log".into(), "hello".into()));
+    assert!(kept[1].2.chars().count() <= 2000, "{}", kept[1].2.len());
+    // Anything but the page's own shape is refused.
+    for bad in [
+        json!({"page":"p1","entries":[{"level":"fatal","text":"x"}]}),
+        json!({"page":"../x","entries":[{"level":"log","text":"x"}]}),
+        json!({"page":"p1","entries":[{"level":"log","text":"x"}],"extra":1}),
+    ] {
+        assert!(send(bad.clone()).await.is_client_error(), "{bad}");
+    }
+    assert_eq!(kept_console(&pool).await.len(), 2);
+
+    // Someone else's workspace in another chat is not found.
+    let other = Uuid::new_v4();
+    sqlx::query("INSERT INTO users(id,username,display_name) VALUES($1,'other','Other')")
+        .bind(other)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let theirs = Uuid::new_v4();
+    sqlx::query("INSERT INTO conversations(id,owner_id,title,model) VALUES($1,$2,'Theirs','m')")
+        .bind(theirs)
+        .bind(other)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let pod = Uuid::new_v4();
+    sqlx::query("INSERT INTO sandbox_pods(id,owner_id,slug,status) VALUES($1,$2,'podslug000000002','stopped')")
+        .bind(pod)
+        .bind(other)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sandboxes(id,conversation_id,owner_id,slug,pod_id,port) VALUES($1,$2,$3,'qrstuvwxyzabcdef',$4,3000)")
+        .bind(Uuid::new_v4())
+        .bind(theirs)
+        .bind(other)
+        .bind(pod)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = app
+        .clone()
+        .oneshot(console_request(
+            theirs,
+            &admin,
+            &json!({"page":"p1","entries":[{"level":"log","text":"mine now"}]}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sandbox_consoles")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+    let response = app
+        .clone()
+        .oneshot(delete_request(
+            &format!("/api/conversations/{theirs}/workspace/console"),
+            &admin,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // A page that never stops logging is held to a number of writes a minute.
+    let mut refused = 0;
+    for n in 0..130 {
+        let status =
+            send(json!({"page":"p2","entries":[{"level":"log","text":format!("tick {n}")}]})).await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            refused += 1;
+        } else {
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+    }
+    assert!(refused > 0);
+    let kept = kept_console(&pool).await;
+    assert!(kept.len() <= 200, "{}", kept.len());
+
+    // Clear empties what the model would read.
+    let response = app
+        .clone()
+        .oneshot(delete_request(
+            &format!("/api/conversations/{conversation}/workspace/console"),
+            &admin,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(kept_console(&pool).await.is_empty());
 }

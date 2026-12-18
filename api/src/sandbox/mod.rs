@@ -2,6 +2,8 @@
 //! volume in a dedicated namespace; each conversation's workspace is a project
 //! folder in it with its own dev server port and preview origin. Agent tools run
 //! through exec.
+pub mod check;
+pub mod console;
 pub mod kube;
 pub mod preview;
 pub mod terminal;
@@ -1546,6 +1548,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/conversations/{id}/workspace/terminal",
             get(terminal::open),
+        )
+        .route(
+            "/api/conversations/{id}/workspace/console",
+            post(console::append_route).delete(console::clear_route),
         )
         .with_state(state)
 }

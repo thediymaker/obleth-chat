@@ -939,7 +939,7 @@ pub async fn load_messages(
     {
         return Err(ApiError::bad("Attached files exceed the conversation context limit. Start a new conversation or branch an earlier message."));
     }
-    load_message_data(tx, owner, messages, false, &[]).await
+    load_message_data(tx, owner, messages, false, &(vec![], vec![])).await
 }
 
 /// The files of exported messages, by message, and the files left out of them.
@@ -978,10 +978,11 @@ pub async fn load_for_archives(
     let rows: Vec<(Uuid, Uuid, String, i64, i64)> = sqlx::query_as(
         "SELECT ma.message_id,a.id,a.kind,((a.size::BIGINT+2)/3)*4+OCTET_LENGTH(a.name)+OCTET_LENGTH(a.mime_type)+128,((a.size::BIGINT+2)/3)*4 FROM message_attachments ma JOIN attachments a ON a.id=ma.attachment_id JOIN messages m ON m.id=ma.message_id JOIN conversations c ON c.id=m.conversation_id WHERE a.owner_id=$1 AND c.owner_id=$1 AND ma.message_id=ANY($2) ORDER BY m.created_at,m.id,ma.position",
     ).bind(owner).bind(&messages).fetch_all(&mut **tx).await?;
+    let members: Vec<HashSet<Uuid>> = chats.iter().map(|c| c.iter().copied().collect()).collect();
     let mut remaining = max_bytes;
-    let mut skipped = vec![];
-    for chat in chats {
-        let rows: Vec<_> = rows.iter().filter(|r| chat.contains(&r.0)).collect();
+    let mut skipped: Vec<HashSet<Uuid>> = vec![];
+    for member in &members {
+        let rows: Vec<_> = rows.iter().filter(|r| member.contains(&r.0)).collect();
         let budget = remaining.min(20 * 1024 * 1024) as i64;
         let needed: i64 = rows
             .iter()
@@ -1001,12 +1002,12 @@ pub async fn load_for_archives(
                 None => cost.push((*id, *bytes)),
             }
         }
-        let mut left: Vec<Uuid> = vec![];
+        let mut left = HashSet::new();
         for (id, bytes) in cost {
             if bytes <= room {
                 room -= bytes;
             } else {
-                left.push(id);
+                left.insert(id);
             }
         }
         // What the files that go in take, encoded, is spent from the budget.
@@ -1018,15 +1019,9 @@ pub async fn load_for_archives(
         remaining = remaining.saturating_sub(spent as usize);
         skipped.push(left);
     }
-    // Bytes are not read for a file that no chat takes.
-    let taken = |id: &Uuid| {
-        chats.iter().zip(&skipped).any(|(chat, left)| {
-            !left.contains(id) && rows.iter().any(|r| r.1 == *id && chat.contains(&r.0))
-        })
-    };
-    let mut never: Vec<Uuid> = skipped.iter().flatten().copied().collect();
-    never.retain(|id| !taken(id));
-    let mut loaded = load_message_data(tx, owner, &messages, true, &never).await?;
+    let pairs: Vec<(Uuid, Uuid)> = rows.iter().map(|r| (r.0, r.1)).collect();
+    let unread = unread_pairs(&pairs, &members, &skipped);
+    let mut loaded = load_message_data(tx, owner, &messages, true, &unread).await?;
     let mut metadata = if skipped.iter().any(|left| !left.is_empty()) {
         metadata_rows(tx, owner, &messages).await?
     } else {
@@ -1061,18 +1056,39 @@ pub async fn load_for_archives(
     Ok(result)
 }
 
+/// The (message, file) pairs whose bytes no archive needs: those where no chat that
+/// holds the message takes the file. `members` holds each chat's messages and
+/// `skipped` the files each chat leaves out.
+fn unread_pairs(
+    pairs: &[(Uuid, Uuid)],
+    members: &[HashSet<Uuid>],
+    skipped: &[HashSet<Uuid>],
+) -> (Vec<Uuid>, Vec<Uuid>) {
+    pairs
+        .iter()
+        .filter(|(message, file)| {
+            !members
+                .iter()
+                .zip(skipped)
+                .any(|(chat, left)| chat.contains(message) && !left.contains(file))
+        })
+        .copied()
+        .unzip()
+}
+
 /// `originals`: read documents' and files' own bytes too, which only an archive
-/// needs. Files in `skip` are left out.
+/// needs. The (message, file) pairs in `skip`, as two lists, are left out.
 async fn load_message_data(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
     messages: &[Uuid],
     originals: bool,
-    skip: &[Uuid],
+    skip: &(Vec<Uuid>, Vec<Uuid>),
 ) -> Result<HashMap<Uuid, Vec<Unread>>, ApiError> {
     let rows: Vec<MessageAttachmentRow> = sqlx::query_as(&format!(
-        "SELECT ma.message_id,{CONTEXT_COLUMNS} FROM message_attachments ma JOIN attachments a ON a.id=ma.attachment_id JOIN messages m ON m.id=ma.message_id JOIN conversations c ON c.id=m.conversation_id WHERE a.owner_id=$1 AND c.owner_id=$1 AND ma.message_id=ANY($2) AND NOT a.id=ANY($4) ORDER BY ma.message_id,ma.position",
-    )).bind(owner).bind(messages).bind(originals).bind(skip).fetch_all(&mut **tx).await?;
+        "SELECT ma.message_id,{CONTEXT_COLUMNS} FROM message_attachments ma JOIN attachments a ON a.id=ma.attachment_id JOIN messages m ON m.id=ma.message_id JOIN conversations c ON c.id=m.conversation_id WHERE a.owner_id=$1 AND c.owner_id=$1 AND ma.message_id=ANY($2)
+           AND (ma.message_id,a.id) NOT IN (SELECT * FROM unnest($4::uuid[],$5::uuid[])) ORDER BY ma.message_id,ma.position",
+    )).bind(owner).bind(messages).bind(originals).bind(&skip.0).bind(&skip.1).fetch_all(&mut **tx).await?;
     let (rows, stored): (Vec<_>, Vec<_>) = rows
         .into_iter()
         .map(
@@ -1399,6 +1415,25 @@ fn valid_image_header(mime: &str, data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_read_only_for_the_messages_of_chats_that_take_it() {
+        let [a1, a2, b1, file, other] = [0; 5].map(|_| Uuid::new_v4());
+        let members: Vec<HashSet<Uuid>> = vec![[a1, a2].into(), [b1].into()];
+        // The first chat takes the file; the second has no room left for it.
+        let skipped: Vec<HashSet<Uuid>> = vec![HashSet::new(), [file].into()];
+        let pairs = [(a1, file), (a2, file), (b1, file), (b1, other)];
+        assert_eq!(
+            unread_pairs(&pairs, &members, &skipped),
+            (vec![b1], vec![file])
+        );
+        // A message in both chats is read while either takes the file.
+        let members: Vec<HashSet<Uuid>> = vec![[a1].into(), [a1].into()];
+        assert_eq!(
+            unread_pairs(&[(a1, file)], &members, &skipped),
+            (vec![], vec![])
+        );
+    }
     use crate::test_support::Database;
 
     #[test]

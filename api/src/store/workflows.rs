@@ -91,6 +91,50 @@ const USAGE_MEASURES: [&str; 2] = ["energy_wh", "co2_g"];
 /// Conversations per export, import, or bulk history action.
 pub const MAX_ARCHIVE_CONVERSATIONS: usize = 50;
 
+/// A search with each quoted phrase replaced by a word of its own, as
+/// `websearch_to_tsquery` reads quotes: an unclosed quote runs to the end, a quote
+/// also separates words, and a phrase with no word in it is left out.
+#[derive(Debug, PartialEq)]
+struct Phrased {
+    query: String,
+    phrases: Vec<String>,
+    words: Vec<String>,
+}
+
+impl Phrased {
+    fn from(query: &str) -> Self {
+        // A stand-in no word of the search contains.
+        let lower = query.to_lowercase();
+        let mut stem = String::from("oblethphrase");
+        while lower.contains(&stem) {
+            stem.push('x');
+        }
+        let mut out = Phrased {
+            query: String::new(),
+            phrases: vec![],
+            words: vec![],
+        };
+        for (i, part) in query.split('"').enumerate() {
+            if i % 2 == 0 {
+                out.query.push_str(part);
+            } else if part.chars().any(char::is_alphanumeric) {
+                let word = format!("{stem}{}", out.words.len());
+                // `-"a b"` stays a negation.
+                if !out.query.ends_with('-') {
+                    out.query.push(' ');
+                }
+                out.query.push_str(&word);
+                out.query.push(' ');
+                out.phrases.push(part.to_owned());
+                out.words.push(word);
+            } else {
+                out.query.push(' ');
+            }
+        }
+        out
+    }
+}
+
 impl Store {
     pub async fn history(&self, owner: Uuid, q: HistoryQuery) -> Result<HistoryPage, ApiError> {
         let query = q.query.unwrap_or_default().trim().to_owned();
@@ -124,15 +168,18 @@ impl Store {
             .await?;
         // Never create a full-message tsvector: valid stored messages can exceed
         // PostgreSQL's vector-size limit. Each hits branch is gated on the query
-        // shape and runs once, not per conversation. Single terms and positional
-        // phrases match the overlapping chunk vectors in one join that can use the
-        // GIN index. For
-        // non-phrase Boolean queries, gather only matching query lexemes into a
-        // bounded vector so AND/NOT still work when words lie in different chunks;
-        // only messages with a lexeme hit can match unless an empty vector
-        // satisfies the query (pure negation). The lexemes are looked up in the
-        // searcher's own messages' chunks, by message id, never in every user's.
-        // Lexeme-free queries match substrings.
+        // shape and runs once, not per conversation. A single term or a single
+        // quoted phrase matches the overlapping chunk vectors in one join that can
+        // use the GIN index. Other queries are judged per message: each quoted
+        // phrase stands as one word ($4, with the phrases in $5 and their words in
+        // $6), and a bounded vector gathers the query words found in the message's
+        // chunks plus the words of the phrases found whole in one chunk, so
+        // AND/OR/NOT hold across chunks while a phrase's words stay adjacent. Only
+        // messages with a hit can match unless an empty vector satisfies the query
+        // (pure negation). Words are looked up in the searcher's own messages'
+        // chunks, by message id, never in every user's. Lexeme-free queries match
+        // substrings.
+        let phrased = Phrased::from(&query);
         let matching = "WITH owned AS (
               SELECT id FROM conversations WHERE owner_id=$1 AND NOT temporary AND ($3::boolean IS NULL OR archived=$3)
             ), hits AS (
@@ -143,30 +190,41 @@ impl Store {
               SELECT m.conversation_id FROM message_search_chunks s
                 JOIN messages m ON m.id=s.message_id JOIN owned o ON o.id=m.conversation_id
                 WHERE numnode(websearch_to_tsquery('simple',$2))>0
-                  AND (numnode(websearch_to_tsquery('simple',$2))=1 OR strpos($2,'\"')>0)
+                  AND numnode(websearch_to_tsquery('simple',$4))=1
                   AND s.document @@ websearch_to_tsquery('simple',$2)
               UNION ALL
               SELECT m.conversation_id FROM messages m JOIN owned o ON o.id=m.conversation_id
-                WHERE numnode(websearch_to_tsquery('simple',$2))>1 AND strpos($2,'\"')=0
-                  AND (''::tsvector @@ websearch_to_tsquery('simple',$2) OR EXISTS(
-                    SELECT 1 FROM unnest(tsvector_to_array(to_tsvector('simple',$2))) AS words(lexeme)
+                WHERE numnode(websearch_to_tsquery('simple',$4))>1
+                  AND (''::tsvector @@ websearch_to_tsquery('simple',$4) OR EXISTS(
+                    SELECT 1 FROM unnest(tsvector_to_array(to_tsvector('simple',$4))) AS words(lexeme)
                       JOIN message_search_chunks s ON s.message_id=m.id
-                        AND s.document @@ plainto_tsquery('simple',words.lexeme)))
+                        AND s.document @@ plainto_tsquery('simple',words.lexeme)
+                      WHERE words.lexeme <> ALL($6::text[])) OR EXISTS(
+                    SELECT 1 FROM unnest($5::text[]) AS p(phrase)
+                      JOIN message_search_chunks s ON s.message_id=m.id
+                        AND s.document @@ phraseto_tsquery('simple',p.phrase)))
                   AND array_to_tsvector(ARRAY(
-                    SELECT lexeme FROM unnest(tsvector_to_array(to_tsvector('simple',$2))) AS words(lexeme)
-                    WHERE EXISTS(SELECT 1 FROM message_search_chunks s WHERE s.message_id=m.id
-                      AND s.document @@ plainto_tsquery('simple',lexeme))
-                  )) @@ websearch_to_tsquery('simple',$2)
+                    SELECT lexeme FROM unnest(tsvector_to_array(to_tsvector('simple',$4))) AS words(lexeme)
+                    WHERE lexeme <> ALL($6::text[]) AND EXISTS(SELECT 1 FROM message_search_chunks s
+                      WHERE s.message_id=m.id AND s.document @@ plainto_tsquery('simple',lexeme))
+                    UNION ALL
+                    SELECT p.word FROM unnest($5::text[],$6::text[]) AS p(phrase,word)
+                    WHERE EXISTS(SELECT 1 FROM message_search_chunks s
+                      WHERE s.message_id=m.id AND s.document @@ phraseto_tsquery('simple',p.phrase))
+                  )) @@ websearch_to_tsquery('simple',$4)
             )";
         let filter = "id IN (SELECT id FROM owned) AND ($2='' OR strpos(lower(title),lower($2))>0
             OR id IN (SELECT conversation_id FROM hits))";
         let rows = sqlx::query(&format!(
             "{matching} SELECT {SUMMARY},COUNT(*) OVER () AS total FROM conversations WHERE {filter}
-             ORDER BY pinned DESC,updated_at DESC,id LIMIT $4 OFFSET $5"
+             ORDER BY pinned DESC,updated_at DESC,id LIMIT $7 OFFSET $8"
         ))
         .bind(owner)
         .bind(&query)
         .bind(archived)
+        .bind(&phrased.query)
+        .bind(&phrased.phrases)
+        .bind(&phrased.words)
         .bind(limit)
         .bind(offset)
         .fetch_all(&mut *tx)
@@ -182,6 +240,9 @@ impl Store {
             .bind(owner)
             .bind(&query)
             .bind(archived)
+            .bind(&phrased.query)
+            .bind(&phrased.phrases)
+            .bind(&phrased.words)
             .fetch_one(&mut *tx)
             .await
             .map_err(search_error)?,
@@ -741,4 +802,27 @@ async fn seen_by_restoring(
         .execute(&mut **tx)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Phrased;
+
+    #[test]
+    fn quoted_phrases_become_words_of_their_own() {
+        let p = Phrased::from("\"solar wind\" plasma -\"magnetic field\"");
+        assert_eq!(p.query, " oblethphrase0  plasma -oblethphrase1 ");
+        assert_eq!(p.phrases, ["solar wind", "magnetic field"]);
+        assert_eq!(p.words, ["oblethphrase0", "oblethphrase1"]);
+        assert_eq!(Phrased::from("red -blue").query, "red -blue");
+        assert!(Phrased::from("red -blue").phrases.is_empty());
+        let open = Phrased::from("x\"solar wind");
+        assert_eq!(
+            (open.query.as_str(), open.phrases),
+            ("x oblethphrase0 ", vec!["solar wind".to_owned()])
+        );
+        assert!(Phrased::from("\"!!\" plasma").phrases.is_empty());
+        let taken = Phrased::from("oblethphrase0 \"a b\"");
+        assert_eq!(taken.words, ["oblethphrasex0"]);
+    }
 }

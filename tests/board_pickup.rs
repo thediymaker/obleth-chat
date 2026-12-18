@@ -836,6 +836,65 @@ async fn a_run_its_replica_left_leaves_its_card_in_needs_you(pool: PgPool) {
     );
 }
 
+#[sqlx::test(migrations = "./migrations")]
+async fn a_board_pickup_that_fails_still_lets_a_due_routine_run(pool: PgPool) {
+    let f = fixture(pool).await;
+    let me = login(&f).await;
+    let (project, routine) = setup(&f, &me).await;
+    let id = add(&f, &me, project, "Plot the decode sweep", "next").await;
+    sqlx::query("UPDATE project_cards SET queued_for = $2, queued_at = NOW() WHERE id = $1")
+        .bind(id)
+        .bind(Uuid::parse_str(&routine).unwrap())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, made) = call(
+        &f.app,
+        "POST",
+        "/api/routines",
+        json!({"name":"Digest","prompt":"Summarize the day","model":"fixture-model",
+            "schedule":{"kind":"weekdays","time":"08:00"},"timeZone":"Europe/Berlin","quiet":true}),
+        &me,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let digest = Uuid::parse_str(made["routine"]["id"].as_str().unwrap()).unwrap();
+    sqlx::query("UPDATE routines SET next_run_at = NOW() - INTERVAL '1 minute' WHERE id = $1")
+        .bind(digest)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    // Only taking a card fails.
+    sqlx::raw_sql(
+        "CREATE FUNCTION no_cards() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'board pickup is down'; END $$;
+         CREATE TRIGGER no_cards BEFORE INSERT ON routine_runs
+         FOR EACH ROW WHEN (NEW.card_id IS NOT NULL) EXECUTE FUNCTION no_cards();",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let runs = obleth_chat::routines::run::tick(&f.state).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    let (status, _, _) = ended(&f.pool, runs[0]).await;
+    assert_ne!(status, "running");
+    let routine_of: Uuid = sqlx::query_scalar("SELECT routine_id FROM routine_runs WHERE id = $1")
+        .bind(runs[0])
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(routine_of, digest);
+    // The card waits for the next pass.
+    let queued: Option<Uuid> =
+        sqlx::query_scalar("SELECT queued_for FROM project_cards WHERE id = $1")
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(queued, Some(Uuid::parse_str(&routine).unwrap()));
+}
+
 /// Shares the project with a new group that `member` is in.
 async fn share(pool: &PgPool, project: Uuid, member: Uuid) {
     let group = Uuid::new_v4();

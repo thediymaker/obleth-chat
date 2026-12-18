@@ -3,8 +3,10 @@
 
 Each task runs as a new chat. The runner waits for it to finish, sends a task's
 follow-up message if it has one, then grades it and appends one JSON line per run
-to the results file. Runs already in the results file are skipped, so a stopped
-run picks up where it left off.
+to the results file. A run passes only when every check passed; one with a check
+that could not be graded (a shell check without --exec) is incomplete, not a pass.
+Runs already in the results file are skipped, so a stopped run picks up where it
+left off; incomplete ones run again, say once --exec is given.
 
   OBLETH_TOKENS=obc_a,obc_b bench/run.py --url https://chat.example.com \\
       --models auto,model-a --tags screen --exec ./exec-in-workspace
@@ -121,6 +123,21 @@ def grade(check, state, chat, exec_hook):
     return None, f"unknown check {kind}"
 
 
+def verdict(checks):
+    """True when every check passed, False when one failed, None when one could not be graded."""
+    results = [c["passed"] for c in checks]
+    if False in results:
+        return False
+    if None in results:
+        return None
+    return True
+
+
+def finished(record):
+    """Whether a run in the results file is done: no harness error and every check graded."""
+    return record.get("state") != "harness-error" and all(c.get("passed") is not None for c in record.get("checks", []))
+
+
 def run(mcp, task, model, args):
     started = time.time()
     record = {"task": task["id"], "model": model, "account": mcp.token[4:10], "started": started}
@@ -151,7 +168,8 @@ def run(mcp, task, model, args):
             passed, detail = grade(check, state, chat["id"], args.exec)
             checks.append({"name": check.get("name", check["type"]), "passed": passed, "detail": detail})
         record["checks"] = checks
-        record["passed"] = all(c["passed"] for c in checks if c["passed"] is not None)
+        record["passed"] = verdict(checks)
+        record["graded"] = f"{sum(c['passed'] is not None for c in checks)}/{len(checks)}"
     except (RuntimeError, ToolError) as error:
         record.update(state="harness-error", error=str(error), passed=False, seconds=round(time.time() - started))
     return record
@@ -190,7 +208,7 @@ def main():
     if os.path.exists(args.out):
         for line in open(args.out):
             r = json.loads(line)
-            if r.get("state") != "harness-error":
+            if finished(r):
                 done.add((r["task"], r["model"]))
     # Interleave models so one slow model never holds every slot.
     jobs = [(t, m) for t in tasks for m in models if (t["id"], m) not in done]
@@ -208,7 +226,7 @@ def main():
                 with write:
                     with open(args.out, "a") as out:
                         out.write(json.dumps(record) + "\n")
-                    mark = "PASS" if record["passed"] else "FAIL"
+                    mark = {True: "PASS", False: "FAIL", None: "INCOMPLETE"}[record["passed"]]
                     print(f"{mark} {record['task']:<14} {record['model']:<40} {record.get('state')} {record.get('seconds')}s", flush=True)
 
     with concurrent.futures.ThreadPoolExecutor(len(clients)) as accounts:

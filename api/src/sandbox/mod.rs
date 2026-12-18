@@ -1337,12 +1337,30 @@ pub(crate) async fn create_volume(kube: &Kube, manifest: &Value) -> Result<()> {
         .and_then(Value::as_str)
         .and_then(quantity_bytes)
         .unwrap_or(0);
-    if let Ok(quotas) = kube.list("resourcequotas", "").await {
-        if quotas.iter().any(|quota| !volume_fits(quota, bytes)) {
-            bail!("{STORAGE_FULL}");
+    // Another start of the same workspace or browser may make the volume between the
+    // look above and the quota read or the create, and its volume then fills the
+    // quota or takes the name: a refusal with that volume there is no refusal.
+    let fits = match kube.list("resourcequotas", "").await {
+        Ok(quotas) => quotas.iter().all(|quota| volume_fits(quota, bytes)),
+        Err(_) => true,
+    };
+    let refused = if fits {
+        match kube.create("persistentvolumeclaims", manifest).await {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
         }
+    } else {
+        anyhow::anyhow!("{STORAGE_FULL}")
+    };
+    if usable(kube.get("persistentvolumeclaims", name).await?.as_ref()) {
+        return Ok(());
     }
-    kube.create("persistentvolumeclaims", manifest).await
+    Err(refused)
+}
+
+/// Whether a volume read back after a refusal can be used: there, and not going.
+fn usable(volume: Option<&Value>) -> bool {
+    volume.is_some_and(|v| v.pointer("/metadata/deletionTimestamp").is_none())
 }
 
 /// Whether a quota leaves room for one more volume of `bytes`. A limit it does not set,
@@ -2033,6 +2051,17 @@ mod tests {
         assert!(to_create(&[pod("sbx-b", "Succeeded")], &name, 1).unwrap());
         let full = to_create(&[pod("sbx-b", "Running")], &name, 1).unwrap_err();
         assert_eq!(full.to_string(), SLOTS_FULL);
+    }
+
+    #[test]
+    fn a_volume_read_back_after_a_refusal_is_used_unless_it_is_going() {
+        assert!(!usable(None));
+        assert!(usable(Some(
+            &serde_json::json!({"metadata":{"name":"sbx-a"}})
+        )));
+        assert!(!usable(Some(
+            &serde_json::json!({"metadata":{"name":"sbx-a","deletionTimestamp":"2026-12-18T10:00:00Z"}})
+        )));
     }
 
     #[test]

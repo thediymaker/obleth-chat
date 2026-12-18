@@ -239,6 +239,15 @@ async fn two_people_sync_one_project(pool: PgPool) {
     workspace::choose(&a, &code::author(&jen), "plot.py", "theirs")
         .await
         .unwrap();
+    // The same choice again, as from a tab still showing the conflict: the file is
+    // settled, so it is turned away and left alone, whichever side it names.
+    for side in ["theirs", "ours"] {
+        let err = workspace::choose(&a, &code::author(&jen), "plot.py", side)
+            .await
+            .unwrap_err();
+        assert!(err.1.contains("already settled"), "{}", err.1);
+    }
+    assert_eq!(a.read("plot.py").as_deref(), Some("colors = 'teal'\n"));
     let out = code::finish_chat(&pool, &a, &jen, p, jen_chat)
         .await
         .unwrap();
@@ -374,6 +383,48 @@ async fn two_people_sync_one_project(pool: PgPool) {
     assert_eq!(out["shared"], true);
     let count = server_git(&pool, p2, &["rev-list", "--count", "main"]).await;
     assert!(count.trim().parse::<i32>().unwrap() >= 5, "{count}");
+}
+
+/// One chat deletes a file the other changed: keeping the side that deleted it
+/// removes the file, keeping the other keeps it, and either choice is made once.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_conflict_with_a_deleted_file_settles_once(pool: PgPool) {
+    let jen = person(&pool, "Jen").await;
+    let dirs = root();
+    for (side, kept) in [("theirs", None), ("ours", Some("a,b,c\n"))] {
+        let p = project(&pool, &jen, None).await;
+        let (first, second) = (chat(&pool, &jen, p).await, chat(&pool, &jen, p).await);
+        let a = folder(dirs.path(), &format!("{side}-a"));
+        let b = folder(dirs.path(), &format!("{side}-b"));
+        a.write("data.csv", "a,b\n");
+        code::sync_chat(&pool, &a, &jen, p, first, None)
+            .await
+            .unwrap();
+        code::sync_chat(&pool, &b, &jen, p, second, None)
+            .await
+            .unwrap();
+        std::fs::remove_file(b.0.join("data.csv")).unwrap();
+        code::sync_chat(&pool, &b, &jen, p, second, None)
+            .await
+            .unwrap();
+
+        a.write("data.csv", "a,b,c\n");
+        let out = code::sync_chat(&pool, &a, &jen, p, first, None)
+            .await
+            .unwrap();
+        assert_eq!(out["conflicts"], serde_json::json!(["data.csv"]), "{side}");
+        workspace::choose(&a, &code::author(&jen), "data.csv", side)
+            .await
+            .unwrap();
+        assert_eq!(a.read("data.csv").as_deref(), kept, "{side}");
+        assert!(workspace::choose(&a, &code::author(&jen), "data.csv", side)
+            .await
+            .is_err());
+        let out = code::finish_chat(&pool, &a, &jen, p, first).await.unwrap();
+        assert_eq!(state(&out), "synced", "{side}");
+        let files = server_git(&pool, p, &["ls-tree", "-r", "--name-only", "main"]).await;
+        assert_eq!(files.contains("data.csv"), kept.is_some(), "{side}");
+    }
 }
 
 #[sqlx::test(migrations = "./migrations")]

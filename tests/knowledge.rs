@@ -1819,6 +1819,76 @@ async fn library_edits_keep_the_address_and_a_search_filters_before_it_pages(poo
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn pinning_an_item_keeps_an_edit_that_lands_meanwhile(pool: PgPool) {
+    let f = fixture(pool).await;
+    let admin = login(&f.app, "test-admin").await;
+    let (status, made) = call(
+        &f.app,
+        "POST",
+        "/api/saved",
+        json!({"kind":"note","title":"HBM notes","body":"first draft"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let id: uuid::Uuid = made["item"]["id"].as_str().unwrap().parse().unwrap();
+
+    // An edit holds the row while the pin arrives; it commits only once the pin waits.
+    let mut edit = f.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM saved_items WHERE id=$1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *edit)
+        .await
+        .unwrap();
+    let pin = tokio::spawn({
+        let (app, admin) = (f.app.clone(), admin.clone());
+        async move {
+            call(
+                &app,
+                "PATCH",
+                &format!("/api/saved/{id}"),
+                json!({"pinned":true}),
+                &admin,
+            )
+            .await
+        }
+    });
+    for _ in 0..200 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sqlx::query("UPDATE saved_items SET body='second draft', embedding=NULL WHERE id=$1")
+        .bind(id)
+        .execute(&mut *edit)
+        .await
+        .unwrap();
+    edit.commit().await.unwrap();
+
+    let (status, pinned) = pin.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{pinned}");
+    assert_eq!(pinned["item"]["pinned"], true);
+    assert_eq!(pinned["item"]["body"], "second draft");
+    let (_, read) = call(
+        &f.app,
+        "GET",
+        &format!("/api/saved/{id}"),
+        Value::Null,
+        &admin,
+    )
+    .await;
+    assert_eq!(read["item"]["body"], "second draft");
+    assert_eq!(read["item"]["pinned"], true);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn projects_give_their_chats_instructions_collections_and_saved_items(pool: PgPool) {
     let f = fixture(pool).await;
     let admin = login(&f.app, "test-admin").await;

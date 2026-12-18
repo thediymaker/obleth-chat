@@ -111,8 +111,9 @@ pub(crate) fn cleanup_script() -> String {
 }
 
 /// The metrics a run printed: the last `name=value` or `name: value` for each name,
-/// which also matches JSON lines such as `{"decode_tok_s": 1958.4}`.
-pub fn parse_metrics(log: &str) -> BTreeMap<String, f64> {
+/// which also matches JSON lines such as `{"decode_tok_s": 1958.4}`. At most
+/// `MAX_METRICS` names besides `objective`, which is always kept.
+pub fn parse_metrics(log: &str, objective: &str) -> BTreeMap<String, f64> {
     let mut found = BTreeMap::new();
     for line in log.lines() {
         let b = line.as_bytes();
@@ -173,7 +174,10 @@ pub fn parse_metrics(log: &str) -> BTreeMap<String, f64> {
                 continue;
             }
             if let Ok(value) = line[start..k].parse::<f64>() {
-                if value.is_finite() && (found.len() < MAX_METRICS || found.contains_key(key)) {
+                let others = found.len() - usize::from(found.contains_key(objective));
+                if value.is_finite()
+                    && (key == objective || others < MAX_METRICS || found.contains_key(key))
+                {
                     found.insert(key.to_owned(), value);
                 }
             }
@@ -383,7 +387,7 @@ pub async fn check(pool: &PgPool, sb: &Sandboxes, run: Uuid) -> bool {
             let _ = sqlx::query("UPDATE research_runs SET log_tail=$2, metrics=$3 WHERE id=$1 AND (log_tail IS DISTINCT FROM $2 OR metrics IS DISTINCT FROM $3)")
                 .bind(run)
                 .bind(&log)
-                .bind(json!(parse_metrics(&log)))
+                .bind(json!(parse_metrics(&log, &metric)))
                 .execute(pool)
                 .await;
             true
@@ -426,7 +430,7 @@ async fn finish(
     metric: &str,
 ) {
     let log = log.replace('\0', "");
-    let metrics = parse_metrics(&log);
+    let metrics = parse_metrics(&log, metric);
     let value = metrics.get(metric).copied();
     let saved = sqlx::query("UPDATE research_runs SET status=CASE WHEN status='cancelled' THEN status ELSE $2 END, exit_code=$3, log_tail=$4, metrics=$5, metric=$6, finished_at=NOW() WHERE id=$1")
         .bind(run)
@@ -705,7 +709,7 @@ mod tests {
     fn reads_the_last_value_of_each_metric() {
         let log = "2026-10-20 12:30:45 INFO: starting\nstep=1 loss=2.5\nstep=2 loss=1.25e-1\n\
                    {\"decode_tok_s\": 1958.4, \"p95_s\": 1.71}\nversion=1.2.3 name=bench\nthroughput: 12 tok/s";
-        let m = parse_metrics(log);
+        let m = parse_metrics(log, "loss");
         assert_eq!(m["step"], 2.0);
         assert_eq!(m["loss"], 0.125);
         assert_eq!(m["decode_tok_s"], 1958.4);
@@ -715,5 +719,14 @@ mod tests {
         assert!(!m.contains_key("name"));
         assert!(!m.contains_key("INFO"));
         assert!(!m.contains_key("12"), "times are not metrics");
+    }
+
+    #[test]
+    fn the_objective_is_kept_after_many_other_metrics() {
+        let mut log: String = (0..45).map(|i| format!("diag_{i}=1\n")).collect();
+        log.push_str("score=1.5\nscore=2.5\n");
+        let m = parse_metrics(&log, "score");
+        assert_eq!(m["score"], 2.5);
+        assert_eq!(m.len(), 41, "40 others and the objective");
     }
 }

@@ -20,7 +20,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useModels } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { cancelBatch, deletable, deleteBatch, doneOf, GROUPS, groupCounts, isActive, matches, percentOf, refreshBatches, resultsHref, startBatch, stateOf, tagCounts, updateBatch, useBatches, WINDOWS, type Batch, type Group, type Tone, patchBatches, addBatch } from "./api";
-import { parseCsv, renderPrompt, toSheet, unknownPlaceholders, usedColumns, type Sheet } from "./csv";
+import { MAX_COLUMNS, parseCsv, renderPrompt, toSheet, unknownPlaceholders, usedColumns, widthOf, type Sheet } from "./csv";
 import { EXAMPLE_CSV, EXAMPLE_FILE_NAME, EXAMPLE_NAME, EXAMPLE_SYSTEM, EXAMPLE_TEMPLATE, exampleHref } from "./example";
 import { ago, count } from "@/lib/format";
 
@@ -471,7 +471,7 @@ function NewBatchPanel({ onClose }: { onClose: () => void }) {
   const sheet: Sheet | null = useMemo(() => (cells ? toSheet(cells, headers) : null), [cells, headers]);
   const unknown = sheet ? unknownPlaceholders(template, sheet.columns) : [];
   const used = sheet ? usedColumns(template, sheet.columns) : [];
-  const sendable = sheet ? sheet.rows.filter((r) => r.some((c) => c.trim())) : [];
+  const sendable = useMemo(() => (sheet ? sheet.rows.filter((r) => r.some((c) => c.trim())) : []), [sheet]);
   const examples = sheet && template.trim() ? sendable.slice(0, 2).map((r) => renderPrompt(template, sheet.columns, r)) : [];
 
   async function read(f: File | undefined) {
@@ -492,6 +492,11 @@ function NewBatchPanel({ onClose }: { onClose: () => void }) {
     }
     if (parsed.length - 1 > MAX_ROWS) {
       setError(`A batch can hold up to ${MAX_ROWS.toLocaleString()} rows; this file has ${(parsed.length - 1).toLocaleString()}. Split it into smaller files.`);
+      return;
+    }
+    const width = widthOf(parsed);
+    if (width > MAX_COLUMNS) {
+      setError(`A batch can use up to ${MAX_COLUMNS} columns; this file has ${width.toLocaleString()}. Remove the columns the prompt doesn't need.`);
       return;
     }
     setCells(parsed);
@@ -624,9 +629,9 @@ function NewBatchPanel({ onClose }: { onClose: () => void }) {
               <tbody>
                 {sheet.rows.slice(0, 3).map((r, i) => (
                   <tr key={i} className="border-t">
-                    {r.map((c, j) => (
-                      <td key={j} className="max-w-[220px] truncate px-2.5 py-1.5 text-muted-foreground" title={c}>
-                        {c}
+                    {sheet.columns.map((_, j) => (
+                      <td key={j} className="max-w-[220px] truncate px-2.5 py-1.5 text-muted-foreground" title={r[j] ?? ""}>
+                        {r[j] ?? ""}
                       </td>
                     ))}
                   </tr>

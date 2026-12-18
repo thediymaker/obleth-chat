@@ -1323,18 +1323,26 @@ async fn tag(
 // after the embedding settings change, and chats that went quiet with new messages.
 
 pub async fn worker(s: AppState, shutdown: CancellationToken) {
-    let pass = || async {
-        let (Some(gateway), Some(knowledge)) = (&s.gateway, &s.knowledge) else {
-            return;
-        };
+    crate::worker::every(crate::worker::MEMORY, Start::AfterPeriod, shutdown, || {
+        pass(&s, QUIET)
+    })
+    .await
+}
+
+/// One pass of the worker. Embeddings need Knowledge, which needs object storage;
+/// reading quiet chats does not, so memory works without a bucket.
+pub async fn pass(s: &AppState, quiet: Duration) {
+    let Some(gateway) = &s.gateway else {
+        return;
+    };
+    if let Some(knowledge) = &s.knowledge {
         if let Err(error) = embed_missing(&s.store.pool, knowledge, gateway).await {
             tracing::warn!("memory embeddings: {error}");
         }
-        if let Err(error) = read_quiet(&s, QUIET).await {
-            tracing::warn!("memory: {error}");
-        }
-    };
-    crate::worker::every(crate::worker::MEMORY, Start::AfterPeriod, shutdown, pass).await
+    }
+    if let Err(error) = read_quiet(s, quiet).await {
+        tracing::warn!("memory: {error}");
+    }
 }
 
 /// Embeds memories that have no embedding, a few at a time, as their owners.

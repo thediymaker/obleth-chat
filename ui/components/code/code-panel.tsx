@@ -113,14 +113,14 @@ export function CodePanel({ conversationId: id }: { conversationId: string }) {
     if (busy) return;
     setBusy(name);
     try {
-      const result = await request();
-      setBusy("");
-      done?.(result);
+      done?.(await request());
     } catch (e) {
       toast((e as Error).message);
     } finally {
-      setBusy("");
+      // The buttons stay off until the panel shows what just happened: a choice
+      // made from the old list would act on a file that is already settled.
       await query.refetch();
+      setBusy("");
     }
   }
   const post = <T,>(action: string, body?: unknown) => api.request<T>(`${chatCodePath(id)}/${action}`, { method: "POST", body });
@@ -277,7 +277,7 @@ export function CodePanel({ conversationId: id }: { conversationId: string }) {
         <div className="grid gap-2 px-4">
           <div className="flex flex-wrap gap-1.5">
             {!!conflicts.length && (
-              <Button size="sm" disabled={!!busy} onClick={() => store.send(resolvePrompt(conflicts))}>
+              <Button size="sm" disabled={!!busy} onClick={() => store.say(id, resolvePrompt(conflicts))}>
                 <Sparkles /> Resolve with the model
               </Button>
             )}

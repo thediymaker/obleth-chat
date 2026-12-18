@@ -113,7 +113,7 @@ describe("the chat's Git tab", () => {
     expect(screen.getByText("theirs = 2")).toBeInTheDocument();
     expect(screen.getByText("Combined on their own: b.py")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Resolve with the model" }));
-    expect(store.send).toHaveBeenCalledWith(expect.stringMatching(/^Sync paused because `app.py` was changed/));
+    expect(store.say).toHaveBeenCalledWith("c1", expect.stringMatching(/^Sync paused because `app.py` was changed/));
     fireEvent.click(screen.getByRole("button", { name: "Keep mine" }));
     await waitFor(() => expect(calls.find((c) => c.path.endsWith("/choose"))?.body).toEqual({ path: "app.py", side: "ours" }));
   });

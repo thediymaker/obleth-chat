@@ -183,6 +183,8 @@ export class ChatStore {
   panes = new Map<string, PaneState>();
   /** Notes sent with Steer per chat, until the reply reads them. */
   queuedNotes = new Map<string, string[]>();
+  /** Notes a finished reply never read, waiting for their chat to be on screen. */
+  private returnedNotes = new Map<string, string[]>();
   /** Follow-ups of offer cards that could not go out when their setup finished, by card key. */
   heldFollowUps = new Map<string, { conversation: string; text: string }>();
 
@@ -381,6 +383,12 @@ export class ChatStore {
   /** Whether the chat on screen can be answered in now. */
   get available() {
     return this.models.length > 0;
+  }
+  /** Whether a message sent now has somewhere to go: the chat on screen once it has
+   *  loaded, or a new chat from the new-chat screen. A chat still opening, as a
+   *  notebook's does with its page, takes none yet; nor does a page without a chat. */
+  get ready() {
+    return this.route.page === "chat" && (!this.route.id || this.active?.id === this.route.id);
   }
   private toast(message: string) {
     this.options.toast(message);
@@ -653,6 +661,7 @@ export class ChatStore {
     const running = this.operations.get(id);
     if (running?.conversation) {
       this.active = running.conversation;
+      this.restoreNotes();
       this.loadingChat = false;
       this.loadParts(id);
       if (this.models.some((m) => m.id === this.active!.model)) this.model = this.active!.model;
@@ -681,6 +690,7 @@ export class ChatStore {
       if (desiredEffort) c.reasoningEffort = desiredEffort.value;
       c.messages ||= [];
       this.active = c;
+      this.restoreNotes();
       if (c.temporary) this.temporaryOpen = c.id;
       this.loadParts(c.id);
       if (c.model && this.models.some((m) => m.id === c.model)) this.model = c.model;
@@ -880,7 +890,10 @@ export class ChatStore {
       this.picked = op.picked || [];
       this.attachments.restore(op.attached || []);
     }
-    if (saved) this.observeConversation(saved);
+    if (saved) {
+      this.giveBackNotes(saved, op.assistant?.id);
+      this.observeConversation(saved);
+    }
     if (this.switchAfterStop && saved?.id === this.switchAfterStop.conversation) {
       const { message: id } = this.switchAfterStop;
       this.switchAfterStop = null;
@@ -1115,21 +1128,33 @@ export class ChatStore {
       await this.forkAndSend(m.id, "regenerate");
     }
   }
-  /** Sends an offer card's follow-up into the chat the card belongs to, with no files and
-   *  without the composer's text. When that chat is not on screen or cannot take a message
-   *  now, it is held on the card instead (never sent to another chat); false then. */
-  async followUp(key: string, conversation: string, text: string) {
+  /** Whether `conversation` is the chat on screen and can take a message now. */
+  private canTake(conversation: string | undefined) {
     this.syncStreamingState();
-    const here = this.route.page === "chat" && this.route.id === conversation && this.active?.id === conversation;
-    if (!here || this.streaming || this.switchingVersion || !this.model || this.disposed) {
+    const here = !!conversation && this.route.page === "chat" && this.route.id === conversation && this.active?.id === conversation;
+    return here && !this.streaming && !this.switchingVersion && !!this.model && !this.disposed;
+  }
+  /** Sends a message a button wrote (a suggested question, answers, "carry on") into the
+   *  chat it belongs to, with no files or picked context; the composer keeps its draft.
+   *  Nothing is sent, and false comes back, when that chat is not on screen or busy. */
+  async say(conversation: string | undefined, text: string) {
+    if (!this.canTake(conversation)) return false;
+    await this.send(text, { attached: [], composer: false });
+    return true;
+  }
+  /** Sends an offer card's follow-up as [`say`] does. When its chat cannot take it now, it
+   *  is held on the card instead (never sent to another chat); false then. */
+  async followUp(key: string, conversation: string, text: string) {
+    if (!this.canTake(conversation)) {
       this.heldFollowUps.set(key, { conversation, text });
       this.emit();
       return false;
     }
     this.heldFollowUps.delete(key);
-    await this.send(text, { attached: [], composer: false });
-    return true;
+    return this.say(conversation, text);
   }
+  /** The composer's message: it takes the composer's files and picked context with it and
+   *  clears them. A message from anywhere else goes through `say`. */
   async send(
     input: string,
     options: { kind?: "send" | "edit" | "regenerate"; messageId?: string; userIndex?: number; attached?: Attachment[]; composer?: boolean } = {},
@@ -1140,7 +1165,7 @@ export class ChatStore {
     const composer = options.composer !== false;
     const kind = options.kind || "send",
       attached = options.attached || this.attachments.current();
-    if ((!prompt && !attached.length && kind !== "regenerate") || this.streaming || this.switchingVersion || !this.model || this.disposed || (composer && this.attachments.busy())) return;
+    if ((!prompt && !attached.length && kind !== "regenerate") || !this.ready || this.streaming || this.switchingVersion || !this.model || this.disposed || (composer && this.attachments.busy())) return;
     if (attached.some((a) => a.kind === "image") && this.model !== "auto" && this.policyModel()?.metadata?.supportsVision !== true) {
       this.toast("Choose a vision-capable model to send an image.");
       return;
@@ -1167,8 +1192,15 @@ export class ChatStore {
       stopSent: false,
     };
     this.operations.set(op.key, op);
-    // The new chat's tool choices as they are now, not as a draft opened meanwhile has them.
-    const toolsChosen = toolsDraft();
+    // What a new chat starts with, as the draft has it now: the server is asked to create
+    // the chat first, and a draft opened meanwhile keeps its own choices.
+    const setup = {
+      draft: chatDraft.get(),
+      start: this.code.start(),
+      tools: toolsDraft(),
+      workspace: this.workspaceDraft,
+      browser: this.browserDraft,
+    };
     if (selected) this.touchConversation(selected.id);
     if (kind === "send" && composer) {
       this.draft = "";
@@ -1210,24 +1242,26 @@ export class ChatStore {
         this.operations.set(c.id, op);
         this.touchConversation(c.id);
         this.upsert(c);
-        holdToolsDraft(c.id, toolsChosen);
+        holdToolsDraft(c.id, setup.tools);
         if (this.route.page === "chat" && !this.route.id && this.draftKey === op.draftKey) {
           this.active = c;
           // The new address; navigate() finds the running operation and keeps it.
           this.route = { page: "chat", id: c.id };
           this.options.go(`/chat/${encodeURIComponent(c.id)}`, true);
         }
-        // The project comes first: a project chat's new workspace starts with its code.
-        (await applyChatDraft(c.id)).forEach((message) => this.toast(message));
-        await this.code.applyStart(c.id);
-        if (!this.operationIsCurrent(op)) return;
-        if (this.workspaceDraft) {
+        if (this.draftKey === op.draftKey) {
           this.workspaceDraft = false;
+          this.browserDraft = false;
+        }
+        // The project comes first: a project chat's new workspace starts with its code.
+        (await applyChatDraft(c.id, setup.draft)).forEach((message) => this.toast(message));
+        await this.code.applyStart(c.id, setup.start);
+        if (!this.operationIsCurrent(op)) return;
+        if (setup.workspace) {
           await this.workspace.create(c.id);
           if (!this.operationIsCurrent(op)) return;
         }
-        if (this.browserDraft) {
-          this.browserDraft = false;
+        if (setup.browser) {
           await this.browser.setOn(c.id, true);
           if (!this.operationIsCurrent(op)) return;
         }
@@ -1271,11 +1305,6 @@ export class ChatStore {
         const assistant = op.assistant!;
         this.applyEvent(op, c, assistant, event);
         if (op.terminal) {
-          const unread = this.unreadNotes(c.id, assistant);
-          if (unread.length) {
-            this.draft = [this.draft, ...unread].filter(Boolean).join("\n");
-            this.toast("The reply finished before reading your note, so it is back in the composer.");
-          }
           this.touchConversation(c.id);
           paint();
           break;
@@ -1392,13 +1421,26 @@ export class ChatStore {
   queued(id: string, m: Message) {
     return (this.queuedNotes.get(id) || []).filter((n) => !(m.activity || []).some((e) => e.kind === "note" && e.summary === n));
   }
-  /** A finished reply never read some notes: give them back to the composer. */
-  private unreadNotes(id: string, m: Message) {
-    const list = this.queuedNotes.get(id);
-    if (!list?.length || isLive(m)) return [];
-    const read = new Set((m.activity || []).filter((e) => e.kind === "note").map((e) => e.summary));
-    this.queuedNotes.delete(id);
-    return list.filter((n) => !read.has(n));
+  /** A reply finished, however it ended: the notes it never read go back to the
+   *  composer of their own chat, now when it is on screen, or when it is next opened. */
+  private giveBackNotes(c: Conversation, replyId?: string) {
+    const reply = c.messages.find((m) => m.id === replyId) || c.messages.findLast((m) => m.role === "assistant");
+    const list = this.queuedNotes.get(c.id);
+    if (!reply || !list?.length || isLive(reply)) return;
+    const read = new Set((reply.activity || []).filter((e) => e.kind === "note").map((e) => e.summary));
+    this.queuedNotes.delete(c.id);
+    const unread = list.filter((n) => !read.has(n));
+    if (unread.length) this.returnedNotes.set(c.id, [...(this.returnedNotes.get(c.id) || []), ...unread]);
+    this.restoreNotes();
+  }
+  /** Puts the notes given back to the chat on screen into its composer, once. */
+  private restoreNotes() {
+    const id = this.route.page === "chat" ? this.route.id : "";
+    const notes = id && this.active?.id === id ? this.returnedNotes.get(id) : undefined;
+    if (!notes) return;
+    this.returnedNotes.delete(id);
+    this.draft = [this.draft, ...notes].filter(Boolean).join("\n");
+    this.toast("The reply finished before reading your note, so it is back in the composer.");
   }
   /** Allow, allow for the chat, allow for the routine whose run this is, or deny a
    *  step waiting for approval. The answer names the reply the card belongs to, since

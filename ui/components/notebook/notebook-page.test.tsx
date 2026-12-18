@@ -18,6 +18,7 @@ const h = vi.hoisted(() => ({
     error: "",
     version: 0,
     send: vi.fn(async (_text: string) => {}),
+    say: vi.fn(async (_conversation: string | undefined, _text: string) => true),
     run: async (action: () => unknown) => {
       await action();
     },
@@ -120,6 +121,7 @@ beforeEach(() => {
   h.replace.mockReset();
   h.push.mockReset();
   h.store.send.mockClear();
+  h.store.say.mockClear();
   h.store.saveFromChat.mockClear();
   h.admin = false;
   h.store.active = { id: "c1", messages: [{ id: "u1", role: "user", content: "Where does it go flat?" }, reply] };
@@ -155,7 +157,7 @@ test("a source opens to its guide, and its questions are asked in the chat", asy
   // The ticked sources' questions sit above the chat.
   const asks = await screen.findByRole("region", { name: "Suggested questions" });
   await userEvent.click(within(asks).getByRole("button", { name: "Which models were tried?" }));
-  expect(h.store.send).toHaveBeenCalledWith("Which models were tried?");
+  expect(h.store.say).toHaveBeenCalledWith("c1", "Which models were tried?");
   await userEvent.click(screen.getByRole("button", { name: /serving\.pdf/ }));
   expect(screen.getByText("How a serving stack batches requests.")).toBeInTheDocument();
   expect(screen.getByRole("link", { name: /Open the file/ })).toHaveAttribute("href", "/api/knowledge/documents/serving/file");

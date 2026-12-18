@@ -49,11 +49,9 @@ function makeStore() {
     }),
     showing: (id: string, tab: string) => !!panes.get(id)?.open && panes.get(id)?.tab === tab,
     send: vi.fn(async (_text: string) => {}),
+    say: vi.fn(async (_conversation: string | undefined, _text: string) => true),
     heldFollowUps: new Map<string, { conversation: string; text: string }>(),
-    followUp: vi.fn(async (_key: string, _conversation: string, text: string) => {
-      await store.send(text);
-      return true;
-    }),
+    followUp: vi.fn(async (_key: string, conversation: string, text: string) => store.say(conversation, text)),
     run: async (action: () => unknown) => {
       try {
         await action();

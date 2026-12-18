@@ -92,7 +92,7 @@ export function ProjectNotebook({ projectId, chatId }: { projectId: string; chat
   if (!n) return notebook.isPending ? <Loading label="Opening the notebook…" /> : <ErrorBox error={notebook.error} onRetry={() => notebook.refetch()} />;
   return (
     <div data-notebook className="grid overflow-hidden rounded-xl border bg-background lg:grid-cols-[minmax(250px,300px)_minmax(0,1fr)_minmax(240px,290px)]">
-      <SourcesPane projectId={projectId} n={n} />
+      <SourcesPane projectId={projectId} chatId={chatId} n={n} />
       <AnswersPane projectId={projectId} chatId={chatId} n={n} />
       <StudioPane projectId={projectId} n={n} />
     </div>
@@ -101,7 +101,7 @@ export function ProjectNotebook({ projectId, chatId }: { projectId: string; chat
 
 // ---- Sources ----
 
-function SourcesPane({ projectId, n }: { projectId: string; n: Notebook }) {
+function SourcesPane({ projectId, chatId, n }: { projectId: string; chatId: string | null; n: Notebook }) {
   const client = useQueryClient();
   const [openId, setOpenId] = useState<string | null>(null);
   const [pasting, setPasting] = useState(false);
@@ -109,7 +109,7 @@ function SourcesPane({ projectId, n }: { projectId: string; n: Notebook }) {
   const [adding, setAdding] = useState(false);
   const files = useRef<HTMLInputElement>(null);
   const canAdd = n.addTo.length > 0 || n.canMakeCollection;
-  const ask = useAsk();
+  const ask = useAsk(chatId);
 
   async function tick(ids: string[], ticked: boolean) {
     try {
@@ -555,15 +555,17 @@ function PasteDialog({ open, onOpenChange, onAdd }: { open: boolean; onOpenChang
 
 // ---- Answers ----
 
-/** Sends a question to the notebook's chat. */
-function useAsk() {
+/** Sends a question to the notebook chat in the address, once it is open: never to another. */
+function useAsk(chatId: string | null) {
   const store = useChat();
   return (question: string) => {
     if (store.streaming) {
       toast("Wait for the answer being written, or stop it.");
       return;
     }
-    void store.run(() => store.send(question));
+    void store.run(async () => {
+      if (!(await store.say(chatId ?? undefined, question))) toast("The notebook's chat is still opening. Ask again in a moment.");
+    });
   };
 }
 
@@ -571,7 +573,7 @@ function AnswersPane({ projectId, chatId, n }: { projectId: string; chatId: stri
   const store = useChat();
   const router = useRouter();
   const client = useQueryClient();
-  const ask = useAsk();
+  const ask = useAsk(chatId);
   const [focus, setFocus] = useState<CitationFocus | null>(null);
   const [only, setOnly] = useState(n.onlySources);
   const [starting, setStarting] = useState(false);

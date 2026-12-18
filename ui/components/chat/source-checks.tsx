@@ -199,7 +199,7 @@ export function CheckResult({ check, chatId, mine, bare = false }: { check: Chec
               disabled={busy || store.streaming}
               onClick={() => {
                 openCheck(null);
-                void store.send(askForSources(check.statement));
+                void store.say(chatId, askForSources(check.statement));
               }}
             >
               <Search /> Ask the model to find sources

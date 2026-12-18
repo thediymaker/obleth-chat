@@ -53,13 +53,15 @@ export function useChatDraft(): ChatDraft {
 }
 
 /**
- * A new chat was created: put it in the drafted project, link it to the drafted card
- * (which puts the assistant on it) and give it the drafted collections, then clear
- * the draft. Failures come back as messages to show.
+ * A new chat was created: put it in the project of `read` (the draft as it was when the
+ * chat was sent; by default as it is now), link it to its card (which puts the
+ * assistant on it) and give it its collections. The draft is cleared only when it is
+ * still that one: a new chat drafted while this one was being created keeps its own.
+ * Failures come back as messages to show.
  */
-export async function applyChatDraft(conversationId: string): Promise<string[]> {
-  const { project, collections, card } = draft;
-  set({ project: null, collections: [], card: null, intent: null });
+export async function applyChatDraft(conversationId: string, read: ChatDraft = draft): Promise<string[]> {
+  const { project, collections, card } = read;
+  if (draft === read) set({ project: null, collections: [], card: null, intent: null });
   const path = `/api/conversations/${encodeURIComponent(conversationId)}`;
   const errors: string[] = [];
   const intoProject = async () => {

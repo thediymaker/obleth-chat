@@ -1261,6 +1261,8 @@ async fn run_generation(
     let mut content = String::new();
     let mut reasoning_content = String::new();
     let mut usage = None;
+    // Requests of the turn whose stream reported no usage: `usage` is then a part.
+    let mut unmeasured: u64 = 0;
     let mut request_id = None;
     // With Auto the gateway picks the model; the stream says which one it was.
     let mut served: Option<String> = None;
@@ -1747,6 +1749,9 @@ async fn run_generation(
             let mut done = false;
             let mut heard = Instant::now();
             let mut progress = gateway::Progress::default();
+            // Unmeasured until its stream reports usage, however it ends.
+            unmeasured += 1;
+            let mut measured = false;
             'outer: loop {
                 let chunk = tokio::select! {
                     chunk=stream.next()=>match chunk {Some(chunk)=>chunk,None=>break},
@@ -1830,6 +1835,10 @@ async fn run_generation(
                         }
                     }
                     if let Some(u) = gateway::usage_of(&v) {
+                        if !measured {
+                            measured = true;
+                            unmeasured -= 1;
+                        }
                         // Agent steps are separate requests; the turn reports their sum.
                         let mut clean = match before_step.clone() {
                             Some(previous) if steps > 1 => previous,
@@ -3254,6 +3263,10 @@ async fn run_generation(
     store::fit_response(&mut cleaned, reasoning_content.len());
     let rewritten = (cleaned != content).then(|| cleaned.clone());
     content = cleaned;
+    // Usage some requests did not report is a part: settlement estimates the rest.
+    if let Some(u) = usage.as_mut().filter(|_| unmeasured > 0) {
+        u["unmeasured_requests"] = json!(unmeasured);
+    }
     let mut persisted = Err(ApiError::internal());
     for attempt in 0..3 {
         persisted = tokio::time::timeout(

@@ -129,7 +129,7 @@ async fn fake_chat(
         }
         if dropped {
             if !always {
-                yield Ok::<_,Infallible>(Event::default().data(json!({"choices":[{"delta":{"content":" and the rest."},"finish_reason":"stop"}]}).to_string()));
+                yield Ok::<_,Infallible>(Event::default().data(json!({"choices":[{"delta":{"content":" and the rest."},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":4,"total_tokens":24}}).to_string()));
                 yield Ok(Event::default().data("[DONE]"));
             }
             return;
@@ -600,6 +600,19 @@ async fn disconnect_keeps_running_explicit_stop_saves_partial_and_broken_stream_
     let retry = retry.as_array().unwrap();
     assert_eq!(retry[retry.len() - 2]["role"], "assistant");
     assert_eq!(retry[retry.len() - 2]["content"], "Hello α");
+    // The dropped request reported no usage, so the turn's is a part: not complete,
+    // and the allowance is charged an estimate for the request on top.
+    let (total, complete, charged, context): (Option<i64>, bool, Option<i64>, i64) =
+        sqlx::query_as(
+            "SELECT g.total_tokens, g.usage_complete, g.charged_tokens, g.context_bytes FROM generation_usage g
+             JOIN messages m ON m.generation_id = g.generation_id WHERE m.id = $1",
+        )
+        .bind(saved.messages[3].id)
+        .fetch_one(&state.store.pool)
+        .await
+        .unwrap();
+    assert_eq!((total, complete), (Some(24), false));
+    assert_eq!(charged, Some(24 + (context + 3) / 4));
     let response = app
         .clone()
         .oneshot(req(

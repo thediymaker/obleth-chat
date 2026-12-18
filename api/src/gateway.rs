@@ -957,29 +957,44 @@ fn server_failure(error: &Value) -> bool {
     code.is_some_and(|c| (500..600).contains(&c))
 }
 
-/// Whether a stream chunk carries something the model wrote: text, thinking, a tool
-/// call, its finish or its usage. Keep-alive chunks with an empty delta, which some
-/// upstreams send while they wait, do not.
-pub fn progressed(chunk: &Value) -> bool {
-    let choice = &chunk["choices"][0];
-    let delta = &choice["delta"];
-    let written = |key: &str| match &delta[key] {
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-        _ => false,
-    };
-    [
-        "content",
-        "reasoning_content",
-        "reasoning",
-        "reasoning_details",
-        "tool_calls",
-    ]
-    .iter()
-    .any(|key| written(key))
-        || !choice["finish_reason"].is_null()
-        || usage_of(chunk).is_some()
+/// Watches one request's stream for signs the model is working.
+#[derive(Default)]
+pub struct Progress {
+    completion_tokens: u64,
+}
+
+impl Progress {
+    /// Whether a stream chunk carries something the model wrote: text, thinking, a
+    /// tool call, its finish, or usage whose completion count went up. Keep-alive
+    /// chunks with an empty delta, which some upstreams send while they wait, and
+    /// usage sent again unchanged, do not.
+    pub fn made(&mut self, chunk: &Value) -> bool {
+        let choice = &chunk["choices"][0];
+        let delta = &choice["delta"];
+        let written = |key: &str| match &delta[key] {
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+            _ => false,
+        };
+        let wrote = [
+            "content",
+            "reasoning_content",
+            "reasoning",
+            "reasoning_details",
+            "tool_calls",
+        ]
+        .iter()
+        .any(|key| written(key))
+            || !choice["finish_reason"].is_null();
+        let counted = usage_of(chunk)
+            .and_then(|u| u["completion_tokens"].as_u64())
+            .filter(|n| *n > self.completion_tokens);
+        if let Some(n) = counted {
+            self.completion_tokens = n;
+        }
+        wrote || counted.is_some()
+    }
 }
 
 /// The usage a stream chunk reports, if any.
@@ -1080,6 +1095,21 @@ fn takes_images(info: Option<&Value>) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_writing_or_rising_usage_is_progress() {
+        let mut p = Progress::default();
+        let usage =
+            |n: u64| json!({"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":n}});
+        assert!(!p.made(&json!({"choices":[{"delta":{}}]})));
+        assert!(!p.made(&json!({"choices":[],"usage":{}})));
+        assert!(!p.made(&usage(0)));
+        assert!(p.made(&json!({"choices":[{"delta":{"content":"Hi"}}]})));
+        assert!(p.made(&usage(4)));
+        assert!(!p.made(&usage(4)), "the same counts again");
+        assert!(p.made(&usage(5)));
+        assert!(p.made(&json!({"choices":[{"delta":{},"finish_reason":"stop"}]})));
+    }
 
     #[test]
     fn autos_reason_keeps_only_what_is_known() {

@@ -116,11 +116,14 @@ async fn fake_chat(
     // Auto is the gateway's router: the stream names the model it chose.
     let served = (body["model"] == "auto").then_some("routed-model");
     let stream = async_stream::stream! {
-        // An upstream that keeps the connection open while it waits, and never writes.
+        // An upstream that keeps the connection open while it waits, and never writes:
+        // comments, empty chunks, and usage that never moves.
         if mode == "timed-out-then-silent" {
             loop {
                 yield Ok::<_,Infallible>(Event::default().comment("keep-alive"));
                 yield Ok(Event::default().data(json!({"choices":[{"delta":{}}]}).to_string()));
+                yield Ok(Event::default().data(json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":0,"total_tokens":12}}).to_string()));
+                yield Ok(Event::default().data(json!({"choices":[],"usage":{}}).to_string()));
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
@@ -702,7 +705,8 @@ async fn a_model_that_keeps_the_connection_open_but_writes_nothing_stalls(pool: 
         &csrf,
     ));
     // The gateway's timeout is sent again; the stream that follows keeps the connection
-    // open with comments and empty chunks only, which must not count as the model writing.
+    // open with comments, empty chunks and unchanged usage only, which must not count as
+    // the model writing.
     let response = tokio::time::timeout(Duration::from_secs(30), send)
         .await
         .expect("the turn stops waiting")

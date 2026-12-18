@@ -1746,6 +1746,7 @@ async fn run_generation(
             let mut decoder = Decoder::default();
             let mut done = false;
             let mut heard = Instant::now();
+            let mut progress = gateway::Progress::default();
             'outer: loop {
                 let chunk = tokio::select! {
                     chunk=stream.next()=>match chunk {Some(chunk)=>chunk,None=>break},
@@ -1804,9 +1805,10 @@ async fn run_generation(
                         }
                         gateway::Event::Chunk(v) => v,
                     };
-                    // Only what the model writes keeps the step from stalling: comments
-                    // and empty chunks an upstream sends while it waits do not.
-                    if gateway::progressed(&v) {
+                    // Only what the model writes keeps the step from stalling: comments,
+                    // empty chunks and unchanged usage an upstream sends while it waits
+                    // do not.
+                    if progress.made(&v) {
                         heard = Instant::now();
                     }
                     if resolved.model == "auto" && served.is_none() {

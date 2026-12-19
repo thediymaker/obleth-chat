@@ -5,8 +5,9 @@
 // other tabs; this draws the bar under them (the
 // preview's address, disk use, status, refresh, download, open in a new tab, full
 // screen) and the tab itself. The preview frame and the terminal stay alive while
-// another of these tabs shows. In a chat, the preview also has the Build view's two
-// tools: point at an element to talk about it, and step through the chat's versions.
+// another of these tabs shows, and the frame's console goes to the Console tab. In a
+// chat, the preview also has the Build view's two tools: point at an element to talk
+// about it, and step through the chat's versions.
 
 import { ArrowLeft, ChevronLeft, ChevronRight, Clock, Download, ExternalLink, File, Folder, Info, Maximize2, MousePointerClick, Orbit, RefreshCw, Terminal as TerminalIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -16,15 +17,17 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useChat } from "@/components/chat/chat-provider";
 import { pickedElement, versionAt, versionsOf, withPicked } from "@/lib/chat/build-view";
+import { consoleMessage } from "@/lib/workspace/console";
 import { useCapabilities } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import type { Space, WorkspaceBridge } from "@/lib/workspace/bridge";
 import { PICKED_URL_LIMIT, csvFile, csvTable, diskUsage, downloadUrl, htmlFile, pickedAbove, pickedPaths, previewReload, statusLabel, statusTone, treeItem } from "@/lib/workspace/model";
+import { ConsoleTab } from "./console-tab";
 import { PaneLoading, PaneNote } from "./pane-note";
 import { WorkspaceTerminal } from "./terminal";
 import { ago, bytes } from "@/lib/format";
 
-export type WorkspaceTab = "preview" | "files" | "terminal";
+export type WorkspaceTab = "preview" | "files" | "terminal" | "console";
 
 /** Keeps the bridge's previews flag in step with capabilities. */
 export function usePreviewsFlag(bridge: WorkspaceBridge) {
@@ -223,6 +226,18 @@ function Preview({ id, space, bridge, shown }: { id: string; space: Space; bridg
     window.addEventListener("message", heard);
     return () => window.removeEventListener("message", heard);
   }, [space.origin, inChat, store]);
+  // What the app in the frame logs goes to the Console tab, wherever the preview shows.
+  useEffect(() => {
+    const origin = space.origin;
+    if (!origin) return;
+    const log = bridge.console(id);
+    const heard = (event: MessageEvent) => {
+      const message = consoleMessage(event, origin, frame.current?.contentWindow);
+      if (message) log.add(message.page, message.entries);
+    };
+    window.addEventListener("message", heard);
+    return () => window.removeEventListener("message", heard);
+  }, [space.origin, bridge, id]);
   useEffect(() => {
     if (!picking) return;
     const key = (event: KeyboardEvent) => {
@@ -470,6 +485,7 @@ export function WorkspacePanel({ conversationId, tab }: { conversationId: string
       <Bar id={conversationId} space={space} tab={tab} bridge={bridge} />
       <Preview id={conversationId} space={space} bridge={bridge} shown={tab === "preview"} />
       {tab === "files" && <Files id={conversationId} space={space} bridge={bridge} />}
+      {tab === "console" && <ConsoleTab conversationId={conversationId} />}
       {terminalSeen && (
         <div className={cn("min-h-0 flex-1", tab !== "terminal" && "hidden")}>
           <WorkspaceTerminal bridge={bridge} conversationId={conversationId} session={space.terminal} />

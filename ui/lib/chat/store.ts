@@ -541,7 +541,8 @@ export class ChatStore {
   }
   paneTabs(id: string): string[] {
     const tabs: string[] = [];
-    if (this.workspace.has(id)) tabs.push(...(this.previews() ? ["preview"] : []), "files", "terminal", ...(this.feature("code") ? ["code"] : []));
+    // The Console tab shows what the preview logs, so it comes with the preview.
+    if (this.workspace.has(id)) tabs.push(...(this.previews() ? ["preview"] : []), "files", "terminal", ...(this.previews() ? ["console"] : []), ...(this.feature("code") ? ["code"] : []));
     if (this.browser.on(id)) tabs.push("browser");
     const pane = this.pane(id);
     if (pane.details || !tabs.length) tabs.push("details");
@@ -557,7 +558,7 @@ export class ChatStore {
   }
   showTab(id: string, tab: string) {
     const pane = this.pane(id);
-    pane.tab = tab === "preview" && !this.previews() ? "files" : tab;
+    pane.tab = (tab === "preview" || tab === "console") && !this.previews() ? "files" : tab;
     pane.open = true;
     this.emit();
   }
@@ -592,7 +593,7 @@ export class ChatStore {
     }
     // A press shows the workspace's tabs, or hides the pane when they are showing.
     if (this.workspace.has(id)) {
-      const own = ["preview", "files", "terminal"];
+      const own = ["preview", "files", "terminal", "console"];
       const pane = this.pane(id);
       if (own.some((tab) => this.showing(id, tab))) {
         pane.open = false;

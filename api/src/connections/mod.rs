@@ -1222,6 +1222,21 @@ impl Toolset {
 
     /// Runs one call. `call` is the model's id for it, which a device call is filed
     /// under while the browser carries it out.
+    /// How long a call may run before the turn stops waiting for it: a minute past
+    /// the longest its own waits allow, or five minutes for a call to a server.
+    pub fn limit(&self, index: usize, limits: &crate::tool_time::Limits) -> Duration {
+        let offered = &self.tools[index];
+        let name = offered.tool.name.as_str();
+        match &self.servers[offered.server].backend {
+            Backend::Device => limits.beyond(device::CALL_WAIT),
+            Backend::Slurm(..) if name.starts_with("files_") => limits.beyond(files::START_WAIT),
+            Backend::Globus(_) if name == "wait" => {
+                limits.beyond(Duration::from_secs(globus::WAIT_MAX))
+            }
+            _ => limits.network,
+        }
+    }
+
     pub async fn call(&mut self, index: usize, call: &str, arguments: &str) -> Outcome {
         let arguments = match self.arguments(index, arguments) {
             Ok(arguments) => arguments,

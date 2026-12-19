@@ -50,6 +50,7 @@ pub mod shares;
 pub mod steer;
 pub mod store;
 pub mod suggestions;
+pub mod tool_time;
 mod turn;
 pub mod ui;
 pub mod worker;
@@ -61,7 +62,7 @@ pub mod workspace_usage;
 use turn::{
     no_such_tool,
     parse::{accumulate_tool_calls, draft_of, text_tool_calls, unique_call_ids, ToolCall},
-    tool_result,
+    show_preview_shot, tool_result,
     trim::{drop_old_steps, trim_tool_history},
     ONE_AT_A_TIME,
 };
@@ -133,6 +134,8 @@ pub struct AppState {
     /// How long the model may write nothing before a turn stops waiting for it
     /// (STALL_SECS; shorter only in tests).
     pub stall: Duration,
+    /// How long a tool call, and a tool turn, may run (shorter only in tests).
+    pub tool_time: tool_time::Limits,
 }
 impl AppState {
     pub fn new(auth: Auth, pool: PgPool, gateway: Option<Gateway>, max_streams: usize) -> Self {
@@ -157,6 +160,7 @@ impl AppState {
             paper_build: config::PaperBuild::default(),
             paper_build_unconfined: false,
             stall: Duration::from_secs(STALL_SECS),
+            tool_time: tool_time::Limits::default(),
         }
     }
 }
@@ -1640,6 +1644,9 @@ async fn run_generation(
         record(&mut activity, &entry, true);
         emit(&mut tx, "tool", entry);
     }
+    // The turn's working time, which leaves out waiting for the person's answers.
+    let clock = tool_time::WorkClock::start();
+    let limits = s.tool_time;
     let work = async {
         let mut steps = 0;
         // The thinking's length in UTF-16 units, as the browser counts, kept as it grows.
@@ -2209,6 +2216,8 @@ async fn run_generation(
                 running = Some((sandbox, sandboxes));
             }
             let (mut wrote, mut broken, mut asked) = (false, false, false);
+            // The screenshot check_preview took this round, for a model that takes images.
+            let mut preview_shot: Option<String> = None;
             for call in &calls {
                 if call.name == pause::TOOL {
                     let output = match offers_pause.then(|| pause::parse(&call.arguments)) {
@@ -2349,7 +2358,13 @@ async fn run_generation(
                         approved: false,
                         auto: auto_mode(s.clone()).await,
                     };
-                    let mut run = browser::tools::run(&ctx, &call.name, &call.arguments).await;
+                    let doing = browser::tools::summary(&call.name, &args);
+                    let stopped = |output| browser::tools::Run {
+                        outcome: sandbox::tools::Outcome::failed(doing.clone(), output),
+                        ask: None,
+                    };
+                    let step = browser::tools::run(&ctx, &call.name, &call.arguments);
+                    let mut run = tool_time::within(limits.network, step, &stopped).await;
                     if let Some((question, host)) = run.ask.take() {
                         entry["status"] = json!("awaiting");
                         entry["question"] = json!(question);
@@ -2380,8 +2395,9 @@ async fn run_generation(
                             );
                             routines::tools::waiting(&s.store.pool, run, Some(step)).await;
                         }
-                        let decision =
-                            connections::wait(&s.store.pool, generation_id, &call.id).await;
+                        let decision = clock
+                            .waiting(connections::wait(&s.store.pool, generation_id, &call.id))
+                            .await;
                         if let (
                             Some(run),
                             connections::Decision::Allow | connections::Decision::Deny,
@@ -2414,7 +2430,8 @@ async fn run_generation(
                         record(&mut activity, &entry, false);
                         emit(&mut tx, "tool", entry.clone());
                         ctx.approved = true;
-                        run = browser::tools::run(&ctx, &call.name, &call.arguments).await;
+                        let step = browser::tools::run(&ctx, &call.name, &call.arguments);
+                        run = tool_time::within(limits.network, step, &stopped).await;
                     }
                     let outcome = run.outcome;
                     entry["status"] = json!(if outcome.ok { "completed" } else { "error" });
@@ -2461,12 +2478,21 @@ async fn run_generation(
                     record(&mut activity, &entry, true);
                     emit(&mut tx, "tool", entry.clone());
                     let began = Instant::now();
-                    let called = routines::tools::call(
-                        &s.store.pool,
-                        user.id,
-                        run,
-                        &call.name,
-                        &call.arguments,
+                    let called = tool_time::within(
+                        limits.quick,
+                        routines::tools::call(
+                            &s.store.pool,
+                            user.id,
+                            run,
+                            &call.name,
+                            &call.arguments,
+                        ),
+                        |output| routines::tools::Called {
+                            ok: false,
+                            summary: "The routine's notes".into(),
+                            detail: output.clone(),
+                            output,
+                        },
                     )
                     .await;
                     entry["status"] = json!(if called.ok { "completed" } else { "error" });
@@ -2492,12 +2518,21 @@ async fn run_generation(
                     record(&mut activity, &entry, true);
                     emit(&mut tx, "tool", entry.clone());
                     let began = Instant::now();
-                    let read = project_log::read_for_tool(
-                        &s.store.pool,
-                        user.id,
-                        project.id,
-                        &project.name,
-                        &call.arguments,
+                    let read = tool_time::within(
+                        limits.quick,
+                        project_log::read_for_tool(
+                            &s.store.pool,
+                            user.id,
+                            project.id,
+                            &project.name,
+                            &call.arguments,
+                        ),
+                        |output| project_log::Read {
+                            ok: false,
+                            summary: "Reading the project log".into(),
+                            detail: output.clone(),
+                            output,
+                        },
                     )
                     .await;
                     entry["status"] = json!(if read.ok { "completed" } else { "error" });
@@ -2525,14 +2560,24 @@ async fn run_generation(
                     record(&mut activity, &entry, true);
                     emit(&mut tx, "tool", entry.clone());
                     let began = Instant::now();
-                    let called = paper::tools::call(
-                        &s.store.pool,
-                        &user,
-                        project.id,
-                        id,
-                        workspace.is_some(),
-                        &call.name,
-                        &call.arguments,
+                    let called = tool_time::within(
+                        limits.quick,
+                        paper::tools::call(
+                            &s.store.pool,
+                            &user,
+                            project.id,
+                            id,
+                            workspace.is_some(),
+                            &call.name,
+                            &call.arguments,
+                        ),
+                        |output| paper::tools::Called {
+                            ok: false,
+                            summary: paper::tools::doing(&call.name, &call.arguments),
+                            detail: output.clone(),
+                            output,
+                            paper: None,
+                        },
                     )
                     .await;
                     entry["status"] = json!(if called.ok { "completed" } else { "error" });
@@ -2558,8 +2603,12 @@ async fn run_generation(
                     record(&mut activity, &entry, true);
                     emit(&mut tx, "tool", entry.clone());
                     let began = Instant::now();
-                    let (ok, output, detail) =
-                        k.call(&gateway, &user, found, &call.arguments).await;
+                    let (ok, output, detail) = tool_time::within(
+                        limits.quick,
+                        k.call(&gateway, &user, found, &call.arguments),
+                        |output| (false, output.clone(), output),
+                    )
+                    .await;
                     entry["status"] = json!(if ok { "completed" } else { "error" });
                     entry["detail"] = json!(detail);
                     entry["durationMs"] = json!(began.elapsed().as_millis() as u64);
@@ -2578,16 +2627,20 @@ async fn run_generation(
                     let output = match (&s.knowledge, knowledge_turn.as_ref().filter(|t| t.library))
                     {
                         (Some(k), Some(found)) => {
-                            let (_, output, entry) = k
-                                .save_call(
-                                    &gateway,
-                                    &user,
-                                    found,
-                                    id,
-                                    turn.assistant_id,
-                                    &call.id,
-                                    &call.arguments,
-                                )
+                            let save = k.save_call(
+                                &gateway,
+                                &user,
+                                found,
+                                id,
+                                turn.assistant_id,
+                                &call.id,
+                                &call.arguments,
+                            );
+                            let (_, output, entry) =
+                                tool_time::within(limits.quick, save, |output| {
+                                    let entry = json!({"id":call.id,"kind":"saved","tool":call.name,"status":"error","summary":"Could not save","detail":output});
+                                    (false, output, entry)
+                                })
                                 .await;
                             record(&mut activity, &entry, true);
                             emit(&mut tx, "tool", entry);
@@ -2608,8 +2661,12 @@ async fn run_generation(
                             record(&mut activity, &entry, true);
                             emit(&mut tx, "tool", entry.clone());
                             let began = Instant::now();
-                            let (ok, summary, output) =
-                                notebook::web::run_tool(&s, &user, id, project.id).await;
+                            let (ok, summary, output) = tool_time::within(
+                                limits.beyond(notebook::web::READ_TIME),
+                                notebook::web::run_tool(&s, &user, id, project.id),
+                                |output| (false, "Could not add the page".to_owned(), output),
+                            )
+                            .await;
                             entry["status"] = json!(if ok { "completed" } else { "error" });
                             entry["summary"] = json!(summary);
                             entry["detail"] = json!(output);
@@ -2641,7 +2698,17 @@ async fn run_generation(
                                 conversation: id,
                                 project: project.id,
                             };
-                            let ran = board::tools::run(&ctx, &call.name, &call.arguments).await;
+                            let ran = tool_time::within(
+                                limits.quick,
+                                board::tools::run(&ctx, &call.name, &call.arguments),
+                                |output| board::tools::Ran {
+                                    ok: false,
+                                    summary: board::tools::summary(&call.name, &args),
+                                    output,
+                                    card: None,
+                                },
+                            )
+                            .await;
                             entry["status"] = json!(if ran.ok { "completed" } else { "error" });
                             entry["summary"] = json!(ran.summary);
                             entry["detail"] = json!(ran.output);
@@ -2778,8 +2845,9 @@ async fn run_generation(
                                 );
                                 routines::tools::waiting(&s.store.pool, run, Some(step)).await;
                             }
-                            let decision =
-                                connections::wait(&s.store.pool, generation_id, &call.id).await;
+                            let decision = clock
+                                .waiting(connections::wait(&s.store.pool, generation_id, &call.id))
+                                .await;
                             if let (
                                 Some(run),
                                 connections::Decision::Allow | connections::Decision::Deny,
@@ -2841,7 +2909,18 @@ async fn run_generation(
                     }
                     emit(&mut tx, "tool", entry.clone());
                     let began = Instant::now();
-                    let outcome = set.call(index, &call.id, &call.arguments).await;
+                    let limit = set.limit(index, &limits);
+                    let outcome = tool_time::within(
+                        limit,
+                        set.call(index, &call.id, &call.arguments),
+                        |output| connections::Outcome {
+                            ok: false,
+                            detail: output.clone(),
+                            output,
+                            card: None,
+                        },
+                    )
+                    .await;
                     if let Some(entry) = entry.as_object_mut() {
                         entry.remove("request");
                     }
@@ -2943,18 +3022,28 @@ async fn run_generation(
                             let work = agents::run(&ctx, &call.arguments, progress);
                             tokio::pin!(work);
                             let mut tick = 0;
-                            let mut outcome = loop {
-                                tokio::select! {
-                                    outcome = &mut work => break outcome,
-                                    Some(agents) = updates.recv() => {
-                                        tick += 1;
-                                        entry["agents"] = agents;
-                                        entry["tick"] = json!(tick);
-                                        record(&mut activity, &entry, false);
-                                        emit(&mut tx, "tool", entry.clone());
+                            let watched = async {
+                                loop {
+                                    tokio::select! {
+                                        outcome = &mut work => break outcome,
+                                        Some(agents) = updates.recv() => {
+                                            tick += 1;
+                                            entry["agents"] = agents;
+                                            entry["tick"] = json!(tick);
+                                            record(&mut activity, &entry, false);
+                                            emit(&mut tx, "tool", entry.clone());
+                                        }
                                     }
                                 }
                             };
+                            let mut outcome = tool_time::within(
+                                limits.beyond(agents::LONGEST),
+                                watched,
+                                |output| {
+                                    sandbox::tools::Outcome::failed(agents::summary(&args), output)
+                                },
+                            )
+                            .await;
                             entry["tick"] = json!(tick + 1);
                             if launch {
                                 outcome.output.push_str("\n\nChat turned on this chat's workspace for the workers. Its tools are yours from the person's next message.");
@@ -2997,32 +3086,69 @@ async fn run_generation(
                 record(&mut activity, &entry, true);
                 emit(&mut tx, "tool", entry.clone());
                 let began = Instant::now();
-                let outcome = match project.as_ref().filter(|_| researching || syncing) {
-                    Some(project) if syncing => {
-                        let pod = code::workspace::Pod { sandboxes, sandbox };
-                        code::run_tool(&s.store.pool, &pod, &user, project.id, id, &call.arguments)
+                let limit = if syncing {
+                    limits.beyond(code::SYNC_LONGEST)
+                } else if researching {
+                    research::tools::limit(&call.name, &call.arguments, &limits)
+                } else if call.name == sandbox::check::TOOL {
+                    limits.network
+                } else {
+                    sandbox::tools::limit(&call.name, &call.arguments, &limits)
+                };
+                let ran = async {
+                    match project.as_ref().filter(|_| researching || syncing) {
+                        Some(project) if syncing => {
+                            let pod = code::workspace::Pod { sandboxes, sandbox };
+                            code::run_tool(
+                                &s.store.pool,
+                                &pod,
+                                &user,
+                                project.id,
+                                id,
+                                &call.arguments,
+                            )
                             .await
-                    }
-                    Some(project) => {
-                        let ctx = research::tools::Ctx {
-                            pool: &s.store.pool,
-                            sb: sandboxes,
-                            sandbox,
-                            user: user.id,
-                            conversation: id,
-                            project: project.id,
-                            ask: Some(decisions::Asker {
-                                decisions: &s.decisions,
-                                gateway: Some(&gateway),
-                                user: &user,
-                            }),
-                        };
-                        research::tools::run(&ctx, &call.name, &call.arguments).await
-                    }
-                    None => {
-                        sandbox::tools::run(sandboxes, sandbox, &call.name, &call.arguments).await
+                        }
+                        Some(project) => {
+                            let ctx = research::tools::Ctx {
+                                pool: &s.store.pool,
+                                sb: sandboxes,
+                                sandbox,
+                                user: user.id,
+                                conversation: id,
+                                project: project.id,
+                                ask: Some(decisions::Asker {
+                                    decisions: &s.decisions,
+                                    gateway: Some(&gateway),
+                                    user: &user,
+                                }),
+                            };
+                            research::tools::run(&ctx, &call.name, &call.arguments).await
+                        }
+                        None if call.name == sandbox::check::TOOL => {
+                            let ctx = sandbox::check::Ctx {
+                                sb: sandboxes,
+                                sandbox,
+                                browsers: s.browsers.as_ref().filter(|b| b.allowed(&user)),
+                                owner: user.id,
+                                vision: resolved.capabilities.supports_vision == Some(true),
+                            };
+                            let checked = sandbox::check::run(&ctx, &call.arguments).await;
+                            if checked.screenshot.is_some() {
+                                preview_shot = checked.screenshot;
+                            }
+                            checked.outcome
+                        }
+                        None => {
+                            sandbox::tools::run(sandboxes, sandbox, &call.name, &call.arguments)
+                                .await
+                        }
                     }
                 };
+                let outcome = tool_time::within(limit, ran, |output| {
+                    sandbox::tools::Outcome::failed(label.clone(), output)
+                })
+                .await;
                 entry["status"] = json!(if outcome.ok { "completed" } else { "error" });
                 entry["summary"] = json!(outcome.summary);
                 entry["detail"] = json!(outcome.detail);
@@ -3039,7 +3165,11 @@ async fn run_generation(
                     watch.step(&call.name, &args);
                 } else if matches!(
                     call.name.as_str(),
-                    "run_command" | "run_in_terminal" | "start_server" | "experiment_run"
+                    "run_command"
+                        | "run_in_terminal"
+                        | "start_server"
+                        | "experiment_run"
+                        | sandbox::check::TOOL
                 ) {
                     unchecked = false;
                     watch.ran();
@@ -3050,11 +3180,19 @@ async fn run_generation(
                     broken = false;
                 }
                 record(&mut activity, &entry, false);
+                // A check's picture counts with the browser steps' pictures.
+                if entry.get("thumb").is_some() {
+                    browser::keep_recent_thumbnails(&mut activity);
+                }
                 emit(&mut tx, "tool", entry);
                 if let Some(port) = outcome.preview {
                     emit(&mut tx, "preview", json!({"port":port}));
                 }
                 tool_result(&mut payload, &call.id, outcome.output);
+            }
+            // After all of the round's tool results, which must follow its calls.
+            if let Some(shot) = preview_shot {
+                show_preview_shot(&mut payload, &shot);
             }
             // A round that changed files and left the app compiling is a checkpoint.
             if let (true, false, Some((sandbox, sandboxes))) = (wrote, broken, &running) {
@@ -3194,20 +3332,22 @@ async fn run_generation(
             s.wakeups.wait(&stop, lifecycle::LEASE_RENEW_INTERVAL).await;
         }
     };
-    // A reply that only writes text is bounded; a tool turn runs until it is done,
-    // stopped or stalled.
-    let limit = (!tool_turn).then_some(540);
+    // A reply that only writes text has nine minutes. A tool turn has two hours of
+    // work, not counting waits for the person, so a hung tool or a model that never
+    // stops calling tools cannot hold the chat for ever; Auto mode picks the work up
+    // again in a new turn.
+    let limit = if tool_turn {
+        limits.turn
+    } else {
+        Duration::from_secs(540)
+    };
     let bounded = async {
-        match limit {
-            Some(limit) => tokio::time::timeout(Duration::from_secs(limit), work)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(TurnEnd::Failed(format!(
-                        "Generation reached the {}-minute time limit",
-                        limit / 60
-                    )))
-                }),
-            None => work.await,
+        tokio::select! {
+            result = work => result,
+            _ = clock.spent(limit) => Err(TurnEnd::Failed(format!(
+                "Generation reached the {} time limit",
+                tool_time::length(limit)
+            ))),
         }
     };
     drop(preparing);

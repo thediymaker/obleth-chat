@@ -17,6 +17,7 @@ use obleth_chat::{
     knowledge::ObjectStore,
     router,
     secrets::SecretKey,
+    tool_time::Limits,
     AppState,
 };
 use rsa::{pkcs8::EncodePrivateKey, RsaPrivateKey};
@@ -82,6 +83,10 @@ async fn mcp(
         }
         "tools/call" => {
             let job = message["params"]["arguments"]["job"].as_str().unwrap_or("");
+            // A server that never answers.
+            if job == "hangs" {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            }
             // A server that answers a tool with an error naming an HTTP status.
             if job == "says-404" {
                 return Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"The archive answered HTTP 404 after the job was moved"}})).into_response();
@@ -418,11 +423,16 @@ async fn fixture(pool: PgPool) -> Fixture {
 }
 
 async fn fixture_with(pool: PgPool, clusters: bool) -> Fixture {
-    fixture_full(pool, clusters, true).await
+    fixture_full(pool, clusters, true, Limits::default()).await
+}
+
+/// Tools and turns under shorter time limits.
+async fn fixture_limited(pool: PgPool, limits: Limits) -> Fixture {
+    fixture_full(pool, true, true, limits).await
 }
 
 /// `clusters`: whether Slurm and Kubernetes are offered (OBLETH_CHAT_CONNECTIONS).
-async fn fixture_full(pool: PgPool, clusters: bool, storage: bool) -> Fixture {
+async fn fixture_full(pool: PgPool, clusters: bool, storage: bool, limits: Limits) -> Fixture {
     let objects: Objects = Arc::default();
     let mcp_seen: Seen = Arc::default();
     let cluster_seen: Seen = Arc::default();
@@ -487,6 +497,7 @@ async fn fixture_full(pool: PgPool, clusters: bool, storage: bool) -> Fixture {
     .unwrap();
     let mut state = AppState::new(auth, pool.clone(), Some(gateway), 4);
     state.followups_enabled = false;
+    state.tool_time = limits;
     // The app also listens, as it does in service, so a file session job (a real
     // python3 process in the test) can reach it.
     let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -869,6 +880,93 @@ async fn read_only_tools_run_and_actions_wait_for_allow(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(left, 0);
+}
+
+/// The reply's status and error, once it has ended.
+async fn reply_end(pool: &PgPool, chat: &str) -> (String, Option<String>) {
+    sqlx::query_as(
+        "SELECT status, error_message FROM messages WHERE conversation_id=$1 AND role='assistant'",
+    )
+    .bind(Uuid::parse_str(chat).unwrap())
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_tool_call_that_hangs_is_stopped_and_the_reply_goes_on(pool: PgPool) {
+    let limits = Limits {
+        network: Duration::from_secs(1),
+        ..Limits::default()
+    };
+    let f = fixture_limited(pool.clone(), limits).await;
+    *f.script.lock().unwrap() =
+        tool_script(&[("call_lookup", "fixture__lookup", json!({"job":"hangs"}))]);
+    let admin = login(&f.app, "test-admin").await;
+    let (id, stream) = start_turn(&f, &admin).await;
+    let text = tokio::time::timeout(Duration::from_secs(20), stream)
+        .await
+        .expect("the call is stopped at its limit")
+        .unwrap();
+    // The model is told, and answers from there.
+    assert!(
+        text.contains("Done: This call ran past its 1-second limit and was stopped."),
+        "{text}"
+    );
+    assert_eq!(reply_end(&pool, &id).await, ("completed".into(), None));
+    let activity: Value = sqlx::query_scalar(
+        "SELECT activity FROM messages WHERE conversation_id=$1 AND role='assistant'",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(activity[0]["status"], "error");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_tool_turn_ends_at_its_working_time_but_waiting_for_the_person_is_not_work(pool: PgPool) {
+    let limits = Limits {
+        turn: Duration::from_secs(3),
+        ..Limits::default()
+    };
+    let f = fixture_limited(pool.clone(), limits).await;
+    let admin = login(&f.app, "test-admin").await;
+    // The action waits for the person longer than the turn may work.
+    let (id, stream) = start_turn(&f, &admin).await;
+    assert_eq!(pending(&pool).await, "call_submit");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (status, _) = call(
+        &f.app,
+        "POST",
+        &format!("/api/conversations/{id}/approvals"),
+        json!({"callId":"call_submit","generationId":approval_generation(&pool, "call_submit").await,"decision":"allow"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let text = tokio::time::timeout(Duration::from_secs(20), stream)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(text.contains("Done: lookup ran"), "{text}");
+    assert_eq!(reply_end(&pool, &id).await, ("completed".into(), None));
+
+    // A tool that works past the turn's time ends the turn, for Auto mode to pick up.
+    *f.script.lock().unwrap() =
+        tool_script(&[("call_lookup", "fixture__lookup", json!({"job":"hangs"}))]);
+    let (id, stream) = send(&f, &admin, "Look the job up").await;
+    tokio::time::timeout(Duration::from_secs(20), stream)
+        .await
+        .expect("the turn ends at its limit")
+        .unwrap();
+    assert_eq!(
+        reply_end(&pool, &id).await,
+        (
+            "error".into(),
+            Some("Generation reached the 3-second time limit".into())
+        )
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -2242,7 +2340,7 @@ async fn job_details_come_from_accounting_once_the_scheduler_forgets_a_job(pool:
 
 #[sqlx::test(migrations = "./migrations")]
 async fn job_output_needs_file_storage(pool: PgPool) {
-    let f = fixture_full(pool, true, false).await;
+    let f = fixture_full(pool, true, false, Limits::default()).await;
     let admin = login(&f.app, "test-admin").await;
     let (_, capabilities) = call(&f.app, "GET", "/api/capabilities", json!({}), &admin).await;
     assert_eq!(capabilities["features"]["jobOutput"], false);

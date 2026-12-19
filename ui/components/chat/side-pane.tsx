@@ -1,7 +1,7 @@
 "use client";
 
-// The pane beside a chat: its Details, the workspace's Preview, Files, Terminal and
-// Code tabs, and the Browser. On a phone it covers the chat until closed.
+// The pane beside a chat: its Details, the workspace's Preview, Files, Terminal,
+// Console and Code tabs, and the Browser. On a phone it covers the chat until closed.
 
 import { Settings, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -11,6 +11,7 @@ import { ToolsContextSection } from "@/components/connections/chat-tools";
 import { KnowledgeContextSection } from "@/components/knowledge/chat-knowledge";
 import { ProjectContextSection } from "@/components/projects/chat-project";
 import { Button } from "@/components/ui/button";
+import { ConsoleTabLabel } from "@/components/workspace/console-tab";
 import { WorkspaceTabs } from "@/components/workspace/workspace-tabs";
 import { effortLabel } from "@/lib/chat/composer";
 import { contextUse } from "@/lib/chat/context";
@@ -22,6 +23,7 @@ const TABS: Record<string, string> = {
   preview: "Preview",
   files: "Files",
   terminal: "Terminal",
+  console: "Console",
   code: "Git",
   browser: "Browser",
   details: "Details",
@@ -231,7 +233,7 @@ export function SidePane({ id }: { id: string }) {
       <WorkspaceTabs
         conversationId={id}
         label="Side pane"
-        tabs={tabs.map((t) => ({ id: t, label: t === "code" ? <CodeTabLabel conversationId={id} /> : TABS[t] || t }))}
+        tabs={tabs.map((t) => ({ id: t, label: t === "code" ? <CodeTabLabel conversationId={id} /> : t === "console" ? <ConsoleTabLabel conversationId={id} /> : TABS[t] || t }))}
         value={pane.tab}
         onValueChange={(t) => store.showTab(id, t)}
         barClassName="min-h-11 pr-2 pl-2 leading-[normal]"

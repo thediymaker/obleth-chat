@@ -2,6 +2,8 @@
 //! volume in a dedicated namespace; each conversation's workspace is a project
 //! folder in it with its own dev server port and preview origin. Agent tools run
 //! through exec.
+pub mod check;
+pub mod console;
 pub mod kube;
 pub mod preview;
 pub mod terminal;
@@ -1381,10 +1383,18 @@ pub(crate) async fn create_volume(kube: &Kube, manifest: &Value) -> Result<()> {
     } else {
         anyhow::anyhow!("{STORAGE_FULL}")
     };
-    if usable(kube.get("persistentvolumeclaims", name).await?.as_ref()) {
-        return Ok(());
+    after_refusal(refused, kube.get("persistentvolumeclaims", name).await)
+}
+
+/// What a refused volume comes to once the volume has been read back: a volume that is
+/// there and not going was made by another start, which this one goes on with. A read
+/// that fails says nothing about the volume, so the refusal stands, and the person
+/// sees why the volume was refused (a full quota, say) rather than the failed read.
+fn after_refusal(refused: anyhow::Error, read_back: Result<Option<Value>>) -> Result<()> {
+    match read_back {
+        Ok(volume) if usable(volume.as_ref()) => Ok(()),
+        _ => Err(refused),
     }
-    Err(refused)
 }
 
 /// Whether a volume read back after a refusal can be used: there, and not going.
@@ -1546,6 +1556,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/conversations/{id}/workspace/terminal",
             get(terminal::open),
+        )
+        .route(
+            "/api/conversations/{id}/workspace/console",
+            post(console::append_route).delete(console::clear_route),
         )
         .with_state(state)
 }
@@ -2106,6 +2120,17 @@ mod tests {
         }
         assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(turns.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_refused_volume_stands_unless_it_reads_back_usable() {
+        let full = || anyhow::anyhow!("{STORAGE_FULL}");
+        let made = json!({"metadata": {"name": "sbx-a"}});
+        assert!(after_refusal(full(), Ok(Some(made))).is_ok());
+        for read_back in [Ok(None), Err(anyhow::anyhow!("500 from the API server"))] {
+            let err = after_refusal(full(), read_back).unwrap_err();
+            assert_eq!(err.to_string(), STORAGE_FULL);
+        }
     }
 
     #[test]

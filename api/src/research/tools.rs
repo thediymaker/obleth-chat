@@ -1166,11 +1166,26 @@ async fn check_run(
     note
 }
 
-async fn wait(ctx: &Ctx<'_>, research: &Research, args: &Value) -> Outcome {
-    let seconds = args["seconds"]
+/// How long a research tool may run before the turn stops waiting for it: a wait
+/// for runs what it was asked for and a minute more, and anything else, which takes
+/// short steps in the workspace, five minutes.
+pub fn limit(name: &str, raw_args: &str, limits: &crate::tool_time::Limits) -> Duration {
+    let args: Value = serde_json::from_str(raw_args).unwrap_or_default();
+    match name {
+        "experiment_wait" => limits.beyond(Duration::from_secs(wait_seconds(&args))),
+        _ => limits.network,
+    }
+}
+
+fn wait_seconds(args: &Value) -> u64 {
+    args["seconds"]
         .as_u64()
         .unwrap_or(WAIT_DEFAULT)
-        .clamp(10, WAIT_MAX);
+        .clamp(10, WAIT_MAX)
+}
+
+async fn wait(ctx: &Ctx<'_>, research: &Research, args: &Value) -> Outcome {
+    let seconds = wait_seconds(args);
     let deadline = Instant::now() + Duration::from_secs(seconds);
     loop {
         if let Some((text, summary)) = report(ctx, research).await {

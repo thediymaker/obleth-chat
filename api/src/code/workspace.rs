@@ -20,7 +20,7 @@ const EXCLUDE: &str = "node_modules/\n.next/\ndist/\nbuild/\n.venv/\nvenv/\n__py
 /// are the operation's own arguments, from $1 after the shift.
 const PRELUDE: &str = r#"OB_NAME=$1 OB_EMAIL=$2; shift 2
 export GIT_TERMINAL_PROMPT=0 GIT_EDITOR=true GIT_MERGE_AUTOEDIT=no LC_ALL=C
-g() { command git -c core.quotepath=off -c advice.detachedHead=false -c init.defaultBranch=main -c user.name="$OB_NAME" -c user.email="$OB_EMAIL" "$@"; }
+g() { command git -c core.quotepath=off -c advice.detachedHead=false -c init.defaultBranch=main -c user.name="$OB_NAME" -c user.email="$OB_EMAIL" "$@" 9>&-; }
 "#;
 
 pub struct Author {
@@ -113,9 +113,20 @@ async fn run(
 /// Settling a paused sync goes one step at a time in each workspace. Two tabs, or a
 /// person and the model, acting on the same conflict at once would each find it
 /// still open, and the second would act on a file the first had already settled.
-/// The lock lives in .git, so it ends with the step that holds it.
-const ONE_AT_A_TIME: &str =
-    "[ -d .git ] && exec 9>.git/obleth-sync.lock && { command -v flock >/dev/null && flock 9 || :; }\n";
+/// The lock lives in .git and is held by the step's shell alone: `g` closes it for
+/// git, so a background gc or maintenance that git starts never keeps it. A step
+/// waits at most [`LOCK_WAIT`] for it, inside the command's own time limit.
+fn one_at_a_time(wait: Duration) -> String {
+    format!(
+        "if [ -d .git ] && exec 9>.git/obleth-sync.lock && command -v flock >/dev/null; then\n  flock -w {} -E {LOCK_BUSY} 9; [ $? -eq {LOCK_BUSY} ] && exit {LOCK_BUSY}\nfi\n",
+        wait.as_secs()
+    )
+}
+
+/// How long a step waits for another to finish settling the same sync.
+const LOCK_WAIT: Duration = Duration::from_secs(60);
+/// The exit code of a step that gave up waiting for the lock.
+const LOCK_BUSY: i32 = 75;
 
 /// [`run`], waiting for any other step that settles this workspace's sync.
 async fn run_serial(
@@ -124,7 +135,30 @@ async fn run_serial(
     script: &str,
     args: &[&str],
 ) -> Result<(String, String, Option<i32>), ApiError> {
-    run(sh, author, &format!("{ONE_AT_A_TIME}{script}"), args, None).await
+    serial(sh, author, script, args, LOCK_WAIT).await
+}
+
+async fn serial(
+    sh: &impl Shell,
+    author: &Author,
+    script: &str,
+    args: &[&str],
+    wait: Duration,
+) -> Result<(String, String, Option<i32>), ApiError> {
+    let ran = run(
+        sh,
+        author,
+        &format!("{}{script}", one_at_a_time(wait)),
+        args,
+        None,
+    )
+    .await?;
+    if ran.2 == Some(LOCK_BUSY) {
+        return Err(ApiError::conflict(
+            "Another step is still settling this sync. Try again in a moment",
+        ));
+    }
+    Ok(ran)
 }
 
 /// Makes the chat's folder a git repository if it is not one yet. repos/ holds other
@@ -580,6 +614,96 @@ fi"#;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder on this machine, run the way a workspace pod runs scripts.
+    struct Local(std::path::PathBuf);
+
+    impl Shell for Local {
+        async fn exec(
+            &self,
+            script: &str,
+            args: &[&str],
+            _stdin: Option<&[u8]>,
+            _limit: usize,
+        ) -> Result<Raw, String> {
+            let out = tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .arg("sh")
+                .args(args)
+                .current_dir(&self.0)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(Raw {
+                stdout: out.stdout,
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                code: out.status.code(),
+                truncated: false,
+            })
+        }
+    }
+
+    fn repo() -> (tempfile::TempDir, Local, Author) {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let local = Local(dir.path().to_path_buf());
+        let author = Author {
+            name: "Jen".into(),
+            email: "jen@example.org".into(),
+        };
+        (dir, local, author)
+    }
+
+    #[tokio::test]
+    async fn git_run_in_a_serial_step_does_not_hold_its_lock() {
+        let (_dir, sh, author) = repo();
+        // What a command git starts inherits: here an alias's shell, as git's
+        // background gc and maintenance would be.
+        let script = "g -c 'alias.fds=!ls /proc/self/fd' fds";
+        let (out, err, code) = run_serial(&sh, &author, script, &[]).await.unwrap();
+        assert_eq!(code, Some(0), "{err}");
+        let open: Vec<&str> = out.split_whitespace().collect();
+        assert!(!open.contains(&"9"), "git was handed the lock: {open:?}");
+    }
+
+    #[tokio::test]
+    async fn a_serial_step_stops_waiting_for_a_lock_another_holds() {
+        let (dir, sh, author) = repo();
+        // -o: the lock stays with flock itself, so killing it frees the lock.
+        let mut holder = std::process::Command::new("flock")
+            .arg("-o")
+            .arg(dir.path().join(".git/obleth-sync.lock"))
+            .args(["sleep", "30"])
+            .spawn()
+            .unwrap();
+        // Give the holder time to take the lock.
+        while !dir.path().join(".git/obleth-sync.lock").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = std::time::Instant::now();
+        let err = serial(&sh, &author, "exit 0", &[], Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        holder.kill().unwrap();
+        let _ = holder.wait();
+        assert!(err.1.contains("Another step"), "{}", err.1);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // Once it is free, a step goes ahead.
+        let (_, _, code) = serial(&sh, &author, "exit 0", &[], Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(code, Some(0));
+    }
 
     #[test]
     fn reads_a_status_report() {

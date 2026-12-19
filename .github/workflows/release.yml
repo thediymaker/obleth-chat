@@ -59,19 +59,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          need='["prometheus","rust","ui"]'
+          # A commit can carry several ci runs (a push to dev, one to main, a pull
+          # request), and a later push cancels a run still going. Each check counts
+          # as passed when any of its runs passed; the release stops only when a
+          # check has no passing run and none still going.
+          verdict='
+            [.check_runs[] | select(.name == ("prometheus", "rust", "ui"))] as $runs
+            | [("prometheus", "rust", "ui") as $name
+               | [$runs[] | select(.name == $name)] as $mine
+               | if any($mine[]; .conclusion == "success") then empty
+                 elif ($mine | length) > 0 and all($mine[]; .status == "completed")
+                 then "failed \($name) (\([$mine[].conclusion] | unique | join("/")))"
+                 else "waiting \($name)" end]
+            | if length == 0 then "passed"
+              elif any(.[]; startswith("failed")) then map(select(startswith("failed"))) | join(", ")
+              else "waiting" end'
           for attempt in $(seq 1 90); do
-            runs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?filter=latest&per_page=100" \
-              --jq '[.check_runs[] | select(.name == "rust" or .name == "ui" or .name == "prometheus") | {name, status, conclusion}]')
-            failed=$(printf '%s' "$runs" | jq -r '[.[] | select(.status == "completed" and .conclusion != "success") | "\(.name) (\(.conclusion))"] | join(", ")')
-            if [ -n "$failed" ]; then
-              echo "error: ci did not pass on $GITHUB_SHA: $failed" >&2
-              exit 1
-            fi
-            if printf '%s' "$runs" | jq -e --argjson need "$need" '[.[] | select(.conclusion == "success") | .name] | unique == $need' >/dev/null; then
-              echo "ci passed on $GITHUB_SHA"
-              exit 0
-            fi
+            result=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?filter=all&per_page=100" --jq "$verdict")
+            case "$result" in
+              passed) echo "ci passed on $GITHUB_SHA"; exit 0 ;;
+              failed*) echo "error: ci did not pass on $GITHUB_SHA: $result" >&2; exit 1 ;;
+            esac
             sleep 30
           done
           echo "error: ci has not passed on $GITHUB_SHA after 45 minutes; push the commit to main or dev first" >&2

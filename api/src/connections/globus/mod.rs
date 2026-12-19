@@ -103,7 +103,7 @@ const MAX_PATH: usize = 1024;
 /// The longest label Globus takes.
 const MAX_LABEL: usize = 128;
 /// How long the wait tool may wait at most, and by default.
-const WAIT_MAX: u64 = 900;
+pub(super) const WAIT_MAX: u64 = 900;
 const WAIT_DEFAULT: u64 = 300;
 /// The wait checks the task this often at first, then less often, up to a minute.
 const WAIT_FIRST: Duration = Duration::from_secs(5);

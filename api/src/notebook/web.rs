@@ -38,7 +38,7 @@ pub const PAGE_CHARS: usize = 500_000;
 /// The largest PDF, unless files are smaller on this server.
 pub const PDF_BYTES: usize = 32 * 1024 * 1024;
 /// Longest one read may take, starting the browser included.
-const READ_TIME: Duration = Duration::from_secs(4 * 60);
+pub const READ_TIME: Duration = Duration::from_secs(4 * 60);
 /// A read taken up longer ago than this stopped with its replica.
 const CLAIM: &str = "6 minutes";
 /// Tries of a read whose replica stopped, before it is failed.

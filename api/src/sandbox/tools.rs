@@ -31,6 +31,47 @@ pub struct Outcome {
     pub extra: Value,
 }
 
+impl Outcome {
+    /// A step that ended before it had a result; `output` tells the model why.
+    pub fn failed(summary: String, output: String) -> Self {
+        Self {
+            ok: false,
+            summary,
+            detail: output.clone(),
+            output,
+            preview: None,
+            extra: json!({}),
+        }
+    }
+}
+
+/// How long a workspace tool may run before the turn stops waiting for it: a
+/// command its own timeout and a minute more, starting a server a few minutes, and
+/// anything else, which reads or writes files, two.
+pub fn limit(name: &str, raw_args: &str, limits: &crate::tool_time::Limits) -> Duration {
+    let args: Value = serde_json::from_str(raw_args).unwrap_or_default();
+    match name {
+        // A command that turns out to start a server is handed to start_server.
+        "run_command" => {
+            let own = Duration::from_secs(command_seconds(&args) + COMMAND_MARGIN);
+            limits.beyond(own).max(limits.network)
+        }
+        "start_server" => limits.network,
+        _ => limits.quick,
+    }
+}
+
+/// How long a command may run: what the model asked for, within 1 to 300 seconds.
+fn command_seconds(args: &Value) -> u64 {
+    args.get("timeout_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(120)
+        .clamp(1, 300)
+}
+
+/// The time a command's exec is given past its own timeout, for `timeout -k` to end it.
+const COMMAND_MARGIN: u64 = 15;
+
 pub fn definitions() -> Value {
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| json!({"type":"function","function":{"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}});
     json!([
@@ -984,11 +1025,7 @@ async fn command(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolResult 
             Err(error) => Err(format!("{note}\n{error}")),
         };
     }
-    let seconds = args
-        .get("timeout_seconds")
-        .and_then(Value::as_u64)
-        .unwrap_or(120)
-        .clamp(1, 300);
+    let seconds = command_seconds(args);
     let started = Instant::now();
     let limit = seconds.to_string();
     let (out, err, code) = sh(
@@ -997,7 +1034,7 @@ async fn command(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolResult 
         "timeout -k 5 \"$1\" sh -c \"$2\"",
         &[&limit, script],
         None,
-        Duration::from_secs(seconds + 15),
+        Duration::from_secs(seconds + COMMAND_MARGIN),
     )
     .await?;
     let code = code.unwrap_or(-1);

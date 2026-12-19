@@ -25,6 +25,10 @@ use sqlx::PgPool;
 use uuid::Uuid;
 use workspace::{Author, Merge, Pod, Shell};
 
+/// The longest sync_code may take: a few git steps, each with its own limit of up
+/// to two minutes.
+pub const SYNC_LONGEST: std::time::Duration = std::time::Duration::from_secs(9 * 60);
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/conversations/{id}/code", get(status))

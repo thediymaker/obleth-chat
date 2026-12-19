@@ -30,6 +30,9 @@ pub const MAX_AGENTS: usize = 6;
 const MAX_STEPS: usize = 30;
 const STEP_TOKENS: i32 = 8192;
 const TIMEOUT: Duration = Duration::from_secs(300);
+/// The longest a call for workers may take: a turn of waiting for room behind other
+/// chats' workers, then their own run.
+pub const LONGEST: Duration = TIMEOUT.saturating_mul(2);
 /// Past this, a worker's next step is its report, so a slow worker still reports.
 const WRAP_UP: Duration = Duration::from_secs(210);
 /// What the main model reads of each report, and what the reply keeps to show.

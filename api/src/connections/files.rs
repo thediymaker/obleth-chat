@@ -25,7 +25,7 @@ use uuid::Uuid;
 /// The program the session job runs.
 pub const AGENT: &str = include_str!("cluster_agent.py");
 /// How long the first call of a session waits for its job to start and answer.
-const START_WAIT: Duration = Duration::from_secs(10 * 60);
+pub(super) const START_WAIT: Duration = Duration::from_secs(10 * 60);
 /// How long a call waits once the session is live.
 const CALL_WAIT: Duration = Duration::from_secs(3 * 60);
 /// How often a call waiting for its session's job to start looks the job up, so a

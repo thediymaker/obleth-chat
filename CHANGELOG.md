@@ -2,6 +2,12 @@
 
 Each release's section is also its GitHub Release notes.
 
+## Unreleased
+
+**Changes**
+
+- **Models build with current versions.** The workspace image moves to Node.js 26, the active LTS line, on Debian 13 with Python 3.13 (it was Node.js 22, now in maintenance, and Python 3.11, which the newest numpy and scipy no longer support), with the newest stable Rust 1.100.1, Go 1.27.5, Python packages and Next.js, Vite and Tailwind CSS starters; the browser image moves to the same base. The workspace model is told its Node.js line, to write the workspace's own runtime versions wherever a project names one (a Dockerfile, package.json engines, .nvmrc, CI files and the like) and never an older one remembered from training such as Node.js 20, and to look up a package's newest stable version (`npm view`, `pip index versions`, `cargo search`, `go list -m`) before adding or pinning it. In an existing project it keeps the versions there unless asked to upgrade, and says when one is past its end of life. Every chat, with a workspace or not, is told to use current stable releases in code it writes.
+
 ## v1.12.0
 
 **Changes**

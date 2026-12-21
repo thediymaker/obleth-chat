@@ -1,7 +1,7 @@
 # Chat's browser: one headless Chromium per person, driven by Chat over the DevTools
 # protocol. Fonts cover Latin, CJK and emoji so pages and screenshots read right.
 # The same base as the workspace image, so nodes share its layers.
-FROM node:22-bookworm-slim@sha256:c3de60bf2f9dd0ac6370e6117950ff62d6e339527e7472301c9c78a017978392
+FROM node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e
 
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends chromium ca-certificates curl socat tini \

@@ -1340,9 +1340,10 @@ async fn run_generation(
             uploads_copied = true;
         }
     }
-    // Every turn knows the date, so searches about anything recent name the right year.
+    // Every turn knows the date, so searches about anything recent name the right year
+    // and code it writes uses today's releases, not the ones the model was trained on.
     let mut preamble = vec![format!(
-        "# Right now\nToday is {}.",
+        "# Right now\nToday is {}. When code, commands or configuration you write name a version of a language, runtime, base image or package, use its current stable release, not one remembered from training, which may be out of date or past its end of life (Node.js 20, for one); look it up when you have a tool for it.",
         chrono::Utc::now().format("%A %-d %B %Y")
     )];
     if let Some(run) = &routine {

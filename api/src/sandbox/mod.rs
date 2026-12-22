@@ -8,6 +8,7 @@ pub mod kube;
 pub mod preview;
 pub mod terminal;
 pub mod tools;
+pub mod versions;
 
 use crate::config::env::{choice, number, text};
 use crate::{auth::Identity, error::ApiError, AppState};

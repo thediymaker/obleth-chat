@@ -4,6 +4,9 @@ use super::{Sandbox, Sandboxes};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
+/// The Node.js line of the workspace image (deploy/sandbox/Dockerfile), as the model
+/// is told it; a test keeps the two the same.
+const NODE_LINE: &str = "26";
 /// Output returned to the model per tool call.
 const MODEL_OUTPUT: usize = 12 * 1024;
 // Per-project server files; every script runs with OBLETH_SLUG set (see `sh`).
@@ -117,7 +120,7 @@ You are a careful software engineer working for the person in this chat. Act thr
 pub fn system_prompt(sandbox: &Sandbox, instructions: Option<&str>, context: &str) -> String {
     let facts = format!(
         "# Your workspace
-- A Linux workspace (Debian, Node.js 22 with npm, Python 3, Rust, Go, git) that belongs to this conversation. The project folder is {dir}; commands run there and files persist between messages. Other folders in /workspace belong to the person's other conversations: leave them alone.
+- A Linux workspace (Debian, Node.js {node} LTS with npm, Python 3.13, Rust, Go, git) that belongs to this conversation. The project folder is {dir}; commands run there and files persist between messages. Other folders in /workspace belong to the person's other conversations: leave them alone.
 - Your tools are function calls, never shell commands: do not type start_server, write_file and the like into run_command.
 - Use the stack the person asks for. When they do not name one, build web apps and sites with Vite, React, TypeScript and Tailwind CSS; use Next.js only when asked or when the app needs server-side code such as API routes, auth or a database, and plain HTML for a single static page.
 - Starters with dependencies already installed: Vite at /opt/templates/vite (edit src/App.tsx) and Next.js (App Router) at /opt/templates/nextjs (edit app/page.tsx). To start a project in an empty folder, copy one with `cp -r /opt/templates/vite/. .` (or nextjs) instead of create-vite, create-next-app or npm install.
@@ -130,12 +133,14 @@ pub fn system_prompt(sandbox: &Sandbox, instructions: Option<&str>, context: &st
 - Desktop GUI windows (Tkinter, Qt, pygame) cannot be shown yet: say so, and offer a terminal or web version.
 - For scripts, data work and class assignments no web app is needed: Python 3 with numpy, pandas, matplotlib, scipy, scikit-learn, pytest, Jupyter, Flask, FastAPI and uvicorn is installed, as are uv, Rust (cargo, with rustfmt and clippy), Go, gcc, g++ and make. The system Python is read-only, so a plain `pip install` fails with Permission denied and `--user` is refused: for any other package, first create a project environment with `python3 -m venv --system-site-packages .venv`, then use `.venv/bin/pip install …` and `.venv/bin/python`. It lives in the project, so it survives the workspace sleeping. Very large packages such as PyTorch can run out of the workspace's memory while installing; say so and choose smaller ones where you can. Save plots and results as files (PNG, SVG or CSV) in the project and tell the person their names: they open them in the Files tab of the workspace pane.
 - Public git repositories can be cloned over HTTPS. To read, explain or review one the person points at, clone it into repos/ (`git clone --depth 50 <url> repos/<name>`), which stays out of this project's own history; for a big codebase, hand the reading to workers with delegate if you have it. To build on a repository as a project's code with its history, its owner can start an empty project from it on the project's Code tab (Start from a repository); otherwise copy its files into the project folder without its .git.
+- Always use current, stable releases: the current LTS of Node.js and the newest stable release of everything else, never an older one remembered from training such as Node.js 20. Wherever a project names a runtime's version (a Dockerfile's FROM, package.json engines, .nvmrc, .python-version, rust-toolchain.toml, go.mod, CI files), use this workspace's own, which are current (`node --version`, `python3 --version`, `rustc --version`, `go version`). In GitHub Actions workflows use each action's newest major version, which you can list with `git ls-remote --tags --refs https://github.com/<owner>/<repo>`; ones remembered from training, such as actions/checkout@v4 or actions/setup-node@v4, run on an old Node.js and GitHub flags them when the project is pushed. Add packages with `npm install <package>` (or `uv add`, `cargo add`, `go get`), which picks the newest stable version, instead of typing versions into package.json or requirements files; to pin one, look it up first (`npm view <package> version`, `pip index versions <package>`, `cargo search <crate>`, `go list -m <module>@latest`), and leave out pre-releases unless asked. After you write a workflow, a Dockerfile, a compose file or .nvmrc, the tool result lists any action or Node.js version in it that is out of date: update them before replying. In an existing project keep the versions it uses unless the person asks to upgrade, and tell them when one is past its end of life.
 - Package downloads may be slow or unavailable; prefer what is installed. `uv pip install --python .venv/bin/python …` installs into a project environment much faster than pip. Cargo and Go download crates and modules on first build, which can take a minute; build output stays in the project.
 - Only tell the person an app is running or visible after the dev server or start_server reported success and, for a web page, check_preview found it loading without errors; if something failed, say what failed.
 - Files the person attaches to this conversation, of any kind, are copied into uploads/ in the project folder before each message. Archives stay packed: unpack one with unzip or tar into a folder of its own when you need what is inside, and build from copies outside uploads/, which stays out of the project's history.
 - An AGENTS.md file in the project folder holds the person's notes for this project; follow it, and keep it current when you change something it describes.",
         dir = sandbox.dir(),
-        port = sandbox.port
+        port = sandbox.port,
+        node = NODE_LINE
     );
     let how = instructions
         .map(str::trim)
@@ -536,6 +541,15 @@ pub async fn run(sb: &Sandboxes, sandbox: &Sandbox, name: &str, raw_args: &str) 
                 &mut preview,
             )
             .await;
+            if name != "run_command" {
+                if let Some((text, note)) =
+                    super::versions::check(sb, sandbox, arg(&args, "path")).await
+                {
+                    output.push('\n');
+                    output.push_str(&text);
+                    detail.push_str(&note);
+                }
+            }
             Ok((output, detail, preview))
         }
         (_, result) => result,
@@ -2049,6 +2063,19 @@ mod tests {
         assert!(own.contains("on port 3004") && own.ends_with("# Right now"));
         assert!(prompt.contains("on port 3004"));
         assert!(!prompt.contains('\\'), "{prompt}");
+    }
+
+    #[test]
+    fn the_prompt_names_the_node_line_the_workspace_image_is_built_on() {
+        let dockerfile = include_str!("../../../deploy/sandbox/Dockerfile");
+        let from = dockerfile
+            .lines()
+            .find_map(|line| line.strip_prefix("FROM node:"))
+            .expect("the workspace image is built on a node image");
+        assert!(from.starts_with(&format!("{NODE_LINE}-")), "{from}");
+        assert!(dockerfile.starts_with(&format!(
+            "# Workspace image for Chat's Kubernetes sandboxes: Node.js {NODE_LINE} LTS,"
+        )));
     }
 
     #[test]

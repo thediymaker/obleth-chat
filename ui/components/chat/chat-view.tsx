@@ -3,7 +3,7 @@
 // The home screen with its composer, a conversation, and someone else's chat shared
 // with the viewer.
 
-import { ChevronRight, GitBranch, Link2, LockKeyhole, MessageSquare, MoreHorizontal, PanelRight, Plus, RefreshCw, Server } from "lucide-react";
+import { AppWindow, ChevronRight, GitBranch, Link2, LockKeyhole, MessageSquare, MoreHorizontal, PanelRight, Plus, RefreshCw, Server } from "lucide-react";
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -352,9 +352,18 @@ export function ChatPage({ id }: { id: string }) {
             )}
           </div>
           {sh ? (
-            <Button size="sm" variant="outline" onClick={() => store.run(() => store.forkShared())}>
-              <GitBranch /> Fork
-            </Button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {sh.preview && (
+                <Button size="sm" variant="outline" asChild>
+                  <a href={sh.preview} target="_blank" rel="noopener">
+                    <AppWindow /> Open preview
+                  </a>
+                </Button>
+              )}
+              <Button size="sm" variant="outline" onClick={() => store.run(() => store.forkShared())}>
+                <GitBranch /> Fork
+              </Button>
+            </div>
           ) : (
             <div className="flex shrink-0 items-center gap-1">
               {!c.temporary && (

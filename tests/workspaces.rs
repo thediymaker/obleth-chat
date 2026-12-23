@@ -363,13 +363,17 @@ fn req(path: &str, host: &str, session: &(String, String), body: Option<Value>) 
 }
 
 async fn login(app: &Router) -> (String, String) {
+    login_as(app, "test-admin").await
+}
+
+async fn login_as(app: &Router, username: &str) -> (String, String) {
     let response = app
         .clone()
         .oneshot(req(
             "/api/auth/login",
             "localhost:8085",
             &(String::new(), String::new()),
-            Some(json!({"username":"test-admin","password":PASSWORD})),
+            Some(json!({"username":username,"password":PASSWORD})),
         ))
         .await
         .unwrap();
@@ -786,8 +790,202 @@ async fn preview_access_ends_with_the_sign_in(pool: PgPool) {
         .unwrap();
     assert_eq!(
         response.status(),
-        StatusCode::UNAUTHORIZED,
+        StatusCode::NOT_FOUND,
         "workspaces are for administrators here"
+    );
+}
+
+/// A second account, signed in, that may not use workspaces itself.
+async fn reader(app: &Router, admin: &(String, String)) -> (String, String) {
+    let response = app
+        .clone()
+        .oneshot(req(
+            "/api/admin/users",
+            "localhost:8085",
+            admin,
+            Some(json!({"username":"reader","password":PASSWORD,"displayName":"Reader","role":"user"})),
+        ))
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    login_as(app, "reader").await
+}
+
+async fn share(app: &Router, admin: &(String, String), conversation: Uuid, scope: &str) {
+    let mut request = req(
+        &format!("/api/conversations/{conversation}/share"),
+        "localhost:8085",
+        admin,
+        Some(json!({"scope":scope})),
+    );
+    *request.method_mut() = axum::http::Method::PUT;
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// Asks Chat for a preview by its address, as Chat's /preview page does.
+async fn address_link(
+    app: &Router,
+    session: &(String, String),
+    search: &str,
+) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(req(
+            &format!("/api/previews/{SLUG}{search}"),
+            "localhost:8085",
+            session,
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    let status = response.status();
+    (
+        status,
+        serde_json::from_str(&text(response).await).unwrap_or(Value::Null),
+    )
+}
+
+/// The preview opened in a browser tab, as a shared address is.
+fn tab_request(uri: &str, cookie: Option<&str>) -> Request<Body> {
+    let mut request = preview_request(uri, cookie);
+    request
+        .headers_mut()
+        .insert("sec-fetch-dest", "document".parse().unwrap());
+    request
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_shared_chat_shares_its_preview_until_it_is_unshared(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    kube.set_pod(Some("127.0.0.1"));
+    let (app, _) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
+    let admin = login(&app).await;
+    let reader = reader(&app, &admin).await;
+    let port = serve_app().await;
+    let conversation = workspace(&pool, port, "running").await;
+
+    // Not shared: the reader gets nothing, and the answer does not say the preview exists.
+    let (status, body) = address_link(&app, &reader, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.to_string().contains("not shared with you"), "{body}");
+
+    share(&app, &admin, conversation, "signed_in").await;
+    let response = app
+        .clone()
+        .oneshot(req(
+            &format!("/api/shared/{conversation}"),
+            "localhost:8085",
+            &reader,
+            None,
+        ))
+        .await
+        .unwrap();
+    let shared: Value = serde_json::from_str(&text(response).await).unwrap();
+    assert_eq!(shared["share"]["preview"], format!("/preview/{SLUG}"));
+
+    // A reader needs no workspace of their own; the page and query come back.
+    let (status, link) = address_link(&app, &reader, "?path=%2Fmissions&query=fly%3Dfree").await;
+    assert_eq!(status, StatusCode::OK, "{link}");
+    assert_eq!(link["running"], true);
+    assert_eq!(
+        link["url"],
+        format!("http://{SLUG}.{DOMAIN}/missions?fly=free")
+    );
+    let response = app
+        .clone()
+        .oneshot(enter_request(&link, Some(ORIGIN), "POST"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()["set-cookie"].to_str().unwrap();
+    let cookie = cookie.split(';').next().unwrap().to_owned();
+    let response = app
+        .clone()
+        .oneshot(preview_request("/", Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(text(response).await, "answered by the pod at this address");
+
+    // The address alone, opened in a tab, goes through Chat and back to the same page;
+    // a frame or a script's request gets the reason instead.
+    let response = app
+        .clone()
+        .oneshot(tab_request("/missions?fly=free", None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers()["location"],
+        format!("{ORIGIN}/preview/{SLUG}?path=%2Fmissions&query=fly%3Dfree").as_str()
+    );
+    let response = app
+        .clone()
+        .oneshot(preview_request("/missions", None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // Unsharing ends the reader's access on their next request, cookie or not.
+    share(&app, &admin, conversation, "none").await;
+    let response = app
+        .clone()
+        .oneshot(tab_request("/", Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(text(response).await.contains("not shared with you"));
+    let (status, _) = address_link(&app, &reader, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // The owner keeps theirs.
+    let cookie = enter_preview(&app, &admin, conversation).await;
+    let response = app
+        .clone()
+        .oneshot(preview_request("/", Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_shared_preview_wakes_its_asleep_workspace(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    let (app, _) = app_with(pool.clone(), Some(DOMAIN), Some(kube.clone())).await;
+    let admin = login(&app).await;
+    let reader = reader(&app, &admin).await;
+    let conversation = workspace(&pool, 3000, "stopped").await;
+    share(&app, &admin, conversation, "signed_in").await;
+    let (status, link) = address_link(&app, &reader, "").await;
+    assert_eq!(status, StatusCode::OK, "{link}");
+    assert_eq!(link["running"], false);
+    // Chat starts the owner's pod in the background.
+    let mut asked = false;
+    for _ in 0..50 {
+        if !kube.seen().is_empty() {
+            asked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(asked, "the workspace was not woken");
+    // Meanwhile a tab on the address goes to Chat's page, which waits for it.
+    let response = app
+        .clone()
+        .oneshot(enter_request(&link, Some(ORIGIN), "POST"))
+        .await
+        .unwrap();
+    let cookie = response.headers()["set-cookie"].to_str().unwrap();
+    let cookie = cookie.split(';').next().unwrap().to_owned();
+    let response = app
+        .clone()
+        .oneshot(tab_request("/", Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers()["location"],
+        format!("{ORIGIN}/preview/{SLUG}").as_str()
     );
 }
 

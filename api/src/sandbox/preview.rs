@@ -2,11 +2,16 @@
 //! workspace gets its own origin, so app code never runs on Chat's origin, never
 //! sees Chat's `__Host-` session cookie, and cannot read another workspace. Access
 //! needs a host-only cookie minted from a one-minute ticket that Chat issues to the
-//! workspace owner. Only Chat's own page can redeem a ticket (a POST that the
-//! browser marks as coming from Chat's origin), so a ticket sent to someone else
-//! opens nothing for them. Ticket and cookie carry the Chat sign-in they came from,
-//! so signing out, revoking that session or disabling the account ends preview
-//! access within seconds, and closes open WebSockets within a minute.
+//! workspace owner, or to anyone the workspace's chat is shared with. Only Chat's
+//! own page can redeem a ticket (a POST that the browser marks as coming from Chat's
+//! origin), so a ticket sent to someone else opens nothing for them. Ticket and
+//! cookie carry the Chat sign-in they came from, so signing out, revoking that
+//! session, disabling the account or unsharing the chat ends preview access within
+//! seconds, and closes open WebSockets within a minute.
+//!
+//! The address itself can be shared: opened in a tab without the cookie, or while
+//! the workspace sleeps, it sends the browser to Chat's `/preview/<slug>` page, which
+//! signs the person in, wakes the workspace, redeems a ticket and comes back.
 use super::Sandboxes;
 use crate::error::ApiError;
 use axum::{
@@ -26,6 +31,10 @@ use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 use uuid::Uuid;
 
 pub const ENTER: &str = "enter";
+/// Why a preview does not open for someone: the same words whether it was never
+/// shared with them or no longer exists, so its address tells a stranger nothing.
+pub const NOT_VIEWABLE: &str =
+    "This preview is not shared with you, or it no longer exists. Ask its owner to share the chat it belongs to.";
 const VIEW: &str = "view";
 const COOKIE: &str = "obleth_preview";
 /// The cookie's name on https, where the prefix stops sibling hosts shadowing it.
@@ -144,7 +153,8 @@ fn verify_until(key: &[u8], token: &str, purpose: &str, slug: &str) -> Option<(G
     ))
 }
 
-/// Whether the sign-in behind a grant is still live and may still use workspaces.
+/// Whether the sign-in behind a grant is still live. Who may see which preview is
+/// `Sandboxes::viewable`'s answer, asked on every request.
 async fn still_signed_in(sb: &Sandboxes, grant: Grant) -> Result<bool, ApiError> {
     if let Some(grants) = sb.inner.grants.get() {
         if !grants.confirm(grant.session).await? {
@@ -156,7 +166,7 @@ async fn still_signed_in(sb: &Sandboxes, grant: Grant) -> Result<bool, ApiError>
         .password_sessions
         .load(std::sync::atomic::Ordering::Relaxed);
     let owner = crate::auth::session_owner(&sb.inner.pool, grant.session, passwords).await?;
-    Ok(owner.is_some_and(|who| who.id == grant.user && sb.allowed(&who)))
+    Ok(owner.is_some_and(|who| who.id == grant.user))
 }
 
 /// `still_signed_in`, trusting a confirmation for `SIGN_IN_CHECK`.
@@ -286,6 +296,43 @@ fn cross_origin(headers: &HeaderMap, origin: &str) -> bool {
     value(header::ORIGIN.as_str()).is_some_and(|sent| sent != origin)
 }
 
+/// Whether the browser asks for a page to show in a tab, not in a frame and not for
+/// a script: only such a request can be sent through Chat and back.
+fn opened_in_tab(method: &Method, headers: &HeaderMap) -> bool {
+    let value = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    *method == Method::GET
+        && match value("sec-fetch-dest") {
+            Some(dest) => dest == "document",
+            None => value(header::ACCEPT.as_str()).is_some_and(|a| a.contains("text/html")),
+        }
+}
+
+/// Sends a tab to Chat's page for this preview, which comes back to the same page
+/// and query once the person may see it.
+fn through_chat(sb: &Sandboxes, slug: &str, uri: &axum::http::Uri) -> Response {
+    let mut back = url::form_urlencoded::Serializer::new(String::new());
+    if uri.path() != "/" {
+        back.append_pair("path", uri.path());
+    }
+    if let Some(query) = uri.query().filter(|q| !q.is_empty()) {
+        back.append_pair("query", query);
+    }
+    let back = back.finish();
+    let location = format!(
+        "{}/preview/{slug}{}{back}",
+        sb.config().chat_origin,
+        if back.is_empty() { "" } else { "?" }
+    );
+    let mut response = StatusCode::SEE_OTHER.into_response();
+    if let Ok(value) = HeaderValue::from_str(&location) {
+        response.headers_mut().insert(header::LOCATION, value);
+    }
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(header::COOKIE)
@@ -359,6 +406,23 @@ pub fn landing(path: &str) -> Option<String> {
         && !path.split('/').any(|part| part == "..")
         && !path.chars().any(char::is_control);
     (safe && path != "/").then_some(path)
+}
+
+/// The address within the preview to open: a page `landing` accepts (or the home
+/// page) and the query string a shared address carried, which stays on the
+/// preview's own origin whatever it holds.
+pub fn address(path: &str, query: &str) -> String {
+    let path = landing(path).map_or_else(|| "/".into(), |p| encode_path(&p));
+    let query = query.trim_start_matches('?');
+    let kept = !query.is_empty()
+        && query.len() <= 2048
+        && !query.contains('#')
+        && !query.chars().any(|c| c.is_control() || c.is_whitespace());
+    if kept {
+        format!("{path}?{query}")
+    } else {
+        path
+    }
 }
 
 /// Percent-encodes a path for a URL, keeping its slashes.
@@ -466,18 +530,29 @@ async fn serve(sb: &Sandboxes, slug: &str, request: Request) -> Result<Response,
     if request.uri().path() == "/__obleth/enter" {
         return Ok(enter(sb, slug, &key, request).await);
     }
+    // A page opened in a tab goes through Chat, which signs the person in, wakes the
+    // workspace and comes back with the cookie. Anything else, such as a frame or a
+    // script's request, gets the reason.
+    let in_tab = opened_in_tab(request.method(), request.headers());
     let signed_out = || {
         ApiError::new(
             StatusCode::UNAUTHORIZED,
             "Open this preview from its conversation in Chat.",
         )
     };
-    let (grant, expires) = cookie(request.headers(), cookie_name(sb))
+    let viewer = match cookie(request.headers(), cookie_name(sb))
         .and_then(|token| verify_until(&key, &token, VIEW, slug))
-        .ok_or_else(signed_out)?;
-    if !signed_in(sb, grant).await? {
-        return Err(signed_out());
-    }
+    {
+        Some((grant, expires)) if signed_in(sb, grant).await? => Some((grant, expires)),
+        _ => None,
+    };
+    let Some((grant, expires)) = viewer else {
+        return if in_tab {
+            Ok(through_chat(sb, slug, request.uri()))
+        } else {
+            Err(signed_out())
+        };
+    };
     // Chat's own scripts for the frame; the app never sees these paths.
     if request.uri().path() == PICK_PATH {
         return Ok(chat_script(sb, include_str!("pick.js")));
@@ -486,23 +561,28 @@ async fn serve(sb: &Sandboxes, slug: &str, request: Request) -> Result<Response,
         return Ok(chat_script(sb, include_str!("console.js")));
     }
     let sandbox = sb
-        .by_slug(slug)
+        .viewable(slug, grant.user)
         .await?
-        .filter(|s| s.owner_id == grant.user)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "This workspace no longer exists."))?;
-    let not_running =
-        || ApiError::unavailable("The preview is not running. Ask the assistant to start it.");
-    let (Some(ip), Some(port), "running") = (
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NOT_VIEWABLE))?;
+    let address = match (
         sandbox.pod_ip.clone(),
         sandbox.preview_port,
         sandbox.status.as_str(),
-    ) else {
-        return Err(not_running());
+    ) {
+        (Some(ip), Some(port), "running") => Some((ip, port)),
+        _ => None,
     };
     // The address on record may since have gone to another pod.
-    if !sb.confirm_pod(&sandbox).await? {
-        return Err(not_running());
-    }
+    let address = match address {
+        Some(address) if sb.confirm_pod(&sandbox).await? => address,
+        _ if in_tab => return Ok(through_chat(sb, slug, request.uri())),
+        _ => {
+            return Err(ApiError::unavailable(
+                "The preview is not running. Ask the assistant to start it.",
+            ))
+        }
+    };
+    let (ip, port) = address;
     let origin = sb.preview_origin(&sandbox).unwrap_or_default();
     let safe = matches!(
         *request.method(),
@@ -823,6 +903,7 @@ async fn websocket(
         None => upgrade,
     };
     let sb_watch = sb.clone();
+    let slug = sandbox.slug.clone();
     let mut response = upgrade.on_upgrade(move |client| async move {
         let (mut client_tx, mut client_rx) = client.split();
         let (mut server_tx, mut server_rx) = server.split();
@@ -866,8 +947,11 @@ async fn websocket(
                     _ = tokio::time::sleep_until(deadline) => break,
                     _ = tokio::time::sleep(SOCKET_CHECK) => {}
                 }
-                // A failed check is not a sign-out; the next one decides.
+                // A failed check is not a sign-out or an unshare; the next one decides.
                 if let Ok(false) = still_signed_in(&sb_watch, grant).await {
+                    break;
+                }
+                if let Ok(None) = sb_watch.viewable(&slug, grant.user).await {
                     break;
                 }
             }

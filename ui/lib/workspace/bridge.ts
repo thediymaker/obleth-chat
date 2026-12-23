@@ -10,6 +10,7 @@ import type { Message } from "@/lib/chat/types";
 import { SETTLE_MS, codeEvents } from "@/lib/code/events";
 import { PreviewConsole } from "./console";
 import { type FileEntry, type OpenFile, type Workspace, downloadUrl, imageFile, previewReload, rawUrl, startDownload, workspacePath } from "./model";
+import { type PreviewLink, enterPreview } from "./preview-link";
 
 export type { Workspace } from "./model";
 
@@ -138,14 +139,6 @@ function viewingFromAddress(id: string) {
   return (page === "chat" || page === "workspaces") && decoded === id;
 }
 
-/** The preview accepts its ticket only from this page: a credentialed fetch always
- * carries Chat's origin, which a link or another page cannot. It sets the preview's
- * cookie, then the frame or a new tab opens the preview itself. */
-async function enter(link: { enter: string; ticket: string }) {
-  const response = await fetch(link.enter, { method: "POST", mode: "cors", credentials: "include", body: new URLSearchParams({ ticket: link.ticket }) });
-  if (!response.ok) throw new Error((await response.json().catch(() => null))?.error?.message || "The preview could not be opened. Try again.");
-}
-
 export function createWorkspaceBridge({ api, enabled, changed, showTab, toast = (m) => sonner(m), viewing = viewingFromAddress, wait = (ms) => new Promise((done) => setTimeout(done, ms)) }: Context): WorkspaceBridge {
   const spaces = new Map<string, Space>();
   const consoles = new Map<string, PreviewConsole>();
@@ -221,8 +214,8 @@ export function createWorkspaceBridge({ api, enabled, changed, showTab, toast = 
     space.linking = true;
     try {
       const page = space.page ? `?path=${encodeURIComponent(space.page)}` : "";
-      const link = await api.request(`${path(id)}/preview${page}`, { method: "POST" });
-      await enter(link);
+      const link: PreviewLink = await api.request(`${path(id)}/preview${page}`, { method: "POST" });
+      await enterPreview(link);
       space.url = link.url;
       space.origin = link.origin;
       space.frame++;

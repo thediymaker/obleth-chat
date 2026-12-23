@@ -167,5 +167,7 @@ export interface ShareInfo {
   groupId?: string;
   groupName?: string;
   ownerName?: string;
+  /** Chat's page for the chat's workspace preview, when there is one the viewer may see. */
+  preview?: string | null;
   [key: string]: unknown;
 }

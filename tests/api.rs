@@ -1843,5 +1843,5 @@ const ANSWERS: &str = r##"/api/groups
 /api/conversations/#42/share
 {"groups":[{"id":"#12","name":"Alpha"},{"id":"#11","name":"Lab"}],"share":{"groupId":null,"groupName":null,"ownerName":"test-admin","scope":"none"}}
 shared
-{"groupId":"#11","groupName":"Lab","ownerName":"Bea","scope":"group"}
+{"groupId":"#11","groupName":"Lab","ownerName":"Bea","preview":null,"scope":"group"}
 "##;

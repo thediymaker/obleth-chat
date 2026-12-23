@@ -15,9 +15,18 @@ async fn tools_run_inside_a_live_workspace() {
         .unwrap()
         .parse()
         .unwrap();
-    let sb = Sandboxes::new(SandboxConfig::from_env(&origin).unwrap().unwrap(), pool).unwrap();
+    let sb = Sandboxes::new(
+        SandboxConfig::from_env(&origin).unwrap().unwrap(),
+        pool.clone(),
+    )
+    .unwrap();
     let slug = std::env::var("OBLETH_CHAT_SANDBOX_TEST_SLUG").unwrap();
-    let sandbox = sb.by_slug(&slug).await.unwrap().unwrap();
+    let owner: uuid::Uuid = sqlx::query_scalar("SELECT owner_id FROM sandboxes WHERE slug=$1")
+        .bind(&slug)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let sandbox = sb.viewable(&slug, owner).await.unwrap().unwrap();
     let sandbox = sb.ensure_running(&sandbox).await.unwrap();
     let run = |name: &'static str, args: serde_json::Value| {
         let sb = sb.clone();

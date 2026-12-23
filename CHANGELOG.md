@@ -2,6 +2,12 @@
 
 Each release's section is also its GitHub Release notes.
 
+## v1.14.0
+
+**Changes**
+
+- **Sharing a chat shares its preview.** Everyone a chat is shared with (a group, or anyone signed in) can open the app its workspace runs, as its owner sees it, without a workspace of their own. A shared chat shows an **Open preview** button, and a preview's address can be sent as it is: opened in a tab, it goes through Chat's new `/preview/<address>` page, which signs the person in, checks they may see it and comes back to the same page and query. Before, everyone but the owner got "Open this preview from its conversation in Chat", even with the chat shared. An asleep workspace is woken for whoever opens its preview, so a shared address keeps working after the owner leaves; this counts as use, so a preview people keep open keeps its workspace awake. Readers use the app fully, forms and API calls included, so share only a chat whose app may be used by its readers. Unsharing the chat, disabling the owner or taking workspaces from them ends readers' access on their next request and closes their live connections within a minute. A preview opened in a tab without its cookie, or while its workspace sleeps, is sent to Chat (303) instead of showing an error; frames and scripts still get the reason. `POST /api/previews/{address}` issues the ticket by address (with `path` and `query`); the shared chat's `share` carries `preview`.
+
 ## v1.13.0
 
 **Changes**

@@ -1,7 +1,7 @@
 //! Shared chats: an owner shares a chat, read-only and live, with one group or with
 //! every signed-in account that has its link. Viewers read it as it grows, open its
-//! attachments and images, and can fork it into a chat of their own. Everything that
-//! changes the chat stays the owner's.
+//! attachments, images and its workspace's preview, and can fork it into a chat of
+//! their own. Everything that changes the chat stays the owner's.
 
 use crate::{
     auth::Identity,
@@ -208,6 +208,7 @@ async fn version(pool: &PgPool, id: Uuid) -> Result<String, ApiError> {
     let digest: String = sqlx::query_scalar(
         "SELECT md5(concat_ws('|', c.updated_at, c.title, c.active_generation, c.generation_cancel_requested,
                 c.share_scope, c.share_group_id, c.selected_leaf_id, g.name, u.display_name,
+                (SELECT s.slug FROM sandboxes s WHERE s.conversation_id = c.id),
                 (SELECT string_agg(concat_ws(':', m.id, m.status, octet_length(m.content),
                         octet_length(m.reasoning_content), pg_column_size(m.activity)), ',' ORDER BY m.ordinal)
                  FROM messages m WHERE m.conversation_id = c.id)))
@@ -248,7 +249,34 @@ async fn shared(s: &AppState, user: &Identity, owner: Uuid, id: Uuid) -> Result<
             }
         }
     }
-    Ok(json!({"conversation":value,"share":share(pool, id).await?,"mine":owner == user.id}))
+    let mut share =
+        serde_json::to_value(share(pool, id).await?).map_err(|_| ApiError::internal())?;
+    share["preview"] = json!(preview(s, user.id, id).await?);
+    Ok(json!({"conversation":value,"share":share,"mine":owner == user.id}))
+}
+
+/// Where a viewer opens the chat's preview, when the chat has a workspace and they may
+/// see its preview: Chat's page for it, which wakes the workspace if it sleeps.
+async fn preview(s: &AppState, viewer: Uuid, id: Uuid) -> Result<Option<String>, ApiError> {
+    let Some(sandboxes) = s
+        .sandboxes
+        .as_ref()
+        .filter(|sb| sb.config().preview_domain.is_some())
+    else {
+        return Ok(None);
+    };
+    let slug: Option<String> =
+        sqlx::query_scalar("SELECT slug FROM sandboxes WHERE conversation_id = $1")
+            .bind(id)
+            .fetch_optional(&s.store.pool)
+            .await?;
+    let Some(slug) = slug else {
+        return Ok(None);
+    };
+    Ok(sandboxes
+        .viewable(&slug, viewer)
+        .await?
+        .map(|_| format!("/preview/{slug}")))
 }
 
 async fn fork(

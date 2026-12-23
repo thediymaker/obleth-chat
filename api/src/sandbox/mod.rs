@@ -648,13 +648,36 @@ impl Sandboxes {
                 .await?,
         )
     }
-    pub async fn by_slug(&self, slug: &str) -> Result<Option<Sandbox>, ApiError> {
-        Ok(
-            sqlx::query_as::<_, Sandbox>(&format!("{SELECT} WHERE s.slug=$1"))
-                .bind(slug)
-                .fetch_optional(&self.inner.pool)
-                .await?,
-        )
+    /// The workspace at a preview address when `viewer` may see its preview: its owner
+    /// may still use workspaces (as `allowed` decides), and the viewer is the owner or
+    /// can read the workspace's chat, since sharing a chat shares its preview. Asked on
+    /// every request, so unsharing the chat or disabling the owner ends access at once.
+    pub async fn viewable(&self, slug: &str, viewer: Uuid) -> Result<Option<Sandbox>, ApiError> {
+        Ok(sqlx::query_as::<_, Sandbox>(&format!(
+            "{SELECT} JOIN conversations c ON c.id=s.conversation_id JOIN users o ON o.id=s.owner_id \
+             WHERE s.slug=$2 AND o.enabled AND ($3 OR o.role='admin') AND (s.owner_id=$1 OR {sees})",
+            sees = crate::shares::SEES
+        ))
+        .bind(viewer)
+        .bind(slug)
+        .bind(self.inner.config.everyone)
+        .fetch_optional(&self.inner.pool)
+        .await?)
+    }
+
+    /// Starts the workspace's pod and then its project's dev server, in the background.
+    pub fn wake(&self, sandbox: &Sandbox) {
+        let this = self.clone();
+        let starting = sandbox.clone();
+        tokio::spawn(async move {
+            if let Ok(running) = this.ensure_running(&starting).await {
+                // This workspace's port may be one a deleted chat's server still holds.
+                tools::forget_deleted(&this, &running).await;
+                if let Err(error) = tools::ensure_dev_server(&this, &running).await {
+                    tracing::warn!("could not restart the workspace server: {error}");
+                }
+            }
+        });
     }
 
     /// Creates the workspace for an owned conversation (idempotent): the owner's pod
@@ -709,17 +732,7 @@ impl Sandboxes {
         }
         let sandbox = sandbox
             .ok_or_else(|| ApiError::conflict("The workspace could not be created. Try again."))?;
-        let this = self.clone();
-        let starting = sandbox.clone();
-        tokio::spawn(async move {
-            if let Ok(running) = this.ensure_running(&starting).await {
-                // This workspace's port may be one a deleted chat's server still holds.
-                tools::forget_deleted(&this, &running).await;
-                if let Err(error) = tools::ensure_dev_server(&this, &running).await {
-                    tracing::warn!("could not restart the workspace server: {error}");
-                }
-            }
-        });
+        self.wake(&sandbox);
         Ok(sandbox)
     }
 
@@ -1546,6 +1559,7 @@ pub fn router(state: AppState) -> Router {
             "/api/conversations/{id}/workspace/preview",
             post(preview_link),
         )
+        .route("/api/previews/{slug}", post(address_link))
         .route("/api/conversations/{id}/workspace/files", get(files))
         .route("/api/conversations/{id}/workspace/file", get(file))
         .route("/api/conversations/{id}/workspace/download", get(download))
@@ -1694,8 +1708,12 @@ struct PreviewQuery {
     /// A page to open instead of the home page, such as /about.html.
     #[serde(default)]
     path: String,
+    /// The page's query string, without its `?`, as a shared address carried it.
+    #[serde(default)]
+    query: String,
 }
 
+/// The owner's preview of a chat's workspace, for the chat's preview pane.
 async fn preview_link(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -1707,7 +1725,51 @@ async fn preview_link(
         .get(user.id, id)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    let origin = sandboxes.preview_origin(&sandbox).ok_or_else(|| {
+    Ok(Json(
+        preview_ticket(&s, &sandboxes, &sandbox, &user, &headers, &q).await?,
+    ))
+}
+
+/// A preview by its address, for its owner or anyone its chat is shared with: what a
+/// preview's link and a shared chat's Open preview go through. Readers need no
+/// workspace of their own. An asleep workspace is woken, since it was shared to be seen.
+async fn address_link(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Query(q): Query<PreviewQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let user = s.auth.require(&headers, true).await?;
+    let sandboxes = s.sandboxes.clone().ok_or_else(not_enabled)?;
+    let sandbox = sandboxes
+        .viewable(&slug, user.id)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, preview::NOT_VIEWABLE))?;
+    match sandbox.status.as_str() {
+        "stopped" => sandboxes.wake(&sandbox),
+        "error" => {
+            return Err(ApiError::upstream(
+                "The workspace behind this preview could not start. Its owner can open it from their chat.",
+            ))
+        }
+        _ => {}
+    }
+    Ok(Json(
+        preview_ticket(&s, &sandboxes, &sandbox, &user, &headers, &q).await?,
+    ))
+}
+
+/// A one-minute ticket that opens the workspace's preview at `page` for this sign-in,
+/// and whether the preview has something to show yet.
+async fn preview_ticket(
+    s: &AppState,
+    sandboxes: &Sandboxes,
+    sandbox: &Sandbox,
+    user: &Identity,
+    headers: &HeaderMap,
+    page: &PreviewQuery,
+) -> Result<Value, ApiError> {
+    let origin = sandboxes.preview_origin(sandbox).ok_or_else(|| {
         ApiError::new(
             StatusCode::NOT_FOUND,
             "Previews are not set up on this server",
@@ -1716,7 +1778,7 @@ async fn preview_link(
     // Bring the dev server back if it stopped, for example after the pod slept.
     let mut serving = sandbox.preview_port.is_some();
     if sandbox.status == "running" {
-        match tools::ensure_dev_server(&sandboxes, &sandbox).await {
+        match tools::ensure_dev_server(sandboxes, sandbox).await {
             Ok(server) => serving |= server.is_some(),
             Err(error) => tracing::warn!("could not restart the workspace server: {error}"),
         }
@@ -1724,7 +1786,7 @@ async fn preview_link(
     // The ticket, and the preview access it opens, last only as long as this sign-in.
     let session = s
         .auth
-        .session_id(&headers)
+        .session_id(headers)
         .await?
         .ok_or_else(ApiError::unauthorized)?;
     let grant = preview::Grant {
@@ -1739,14 +1801,14 @@ async fn preview_link(
         60,
     );
     // The page redeems the ticket at `enter` itself, then opens `url`.
-    let page = preview::landing(&q.path).map_or_else(|| "/".into(), |p| preview::encode_path(&p));
-    Ok(Json(json!({
+    let page = preview::address(&page.path, &page.query);
+    Ok(json!({
         "enter": format!("{origin}/__obleth/enter"),
         "ticket": ticket,
         "url": format!("{origin}{page}"),
         "origin": origin,
         "running": sandbox.status == "running" && serving,
-    })))
+    }))
 }
 
 #[derive(Deserialize)]

@@ -44,6 +44,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/projects/{id}/code/push", post(push))
         .route("/api/projects/{id}/code/pull", post(pull))
         .route("/api/projects/{id}/code/pull-request", post(pull_request))
+        .route("/api/github/project", post(for_repository))
 }
 
 #[derive(sqlx::FromRow, Clone)]
@@ -565,18 +566,13 @@ async fn create(
     Ok(made)
 }
 
-/// Links the project to a repository, new or existing, after a look at how the two
-/// stand. A new repository gets the project's code at once.
-async fn link(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-    Json(body): Json<LinkInput>,
-) -> Result<Json<Value>, ApiError> {
-    let user = s.auth.require(&headers, true).await?;
-    let pool = &s.store.pool;
-    let project_name = owned(pool, user.id, id).await?;
-    let account = github::account(&s, user.id).await?;
+/// The repository a link names: one GitHub has, or a new one made now.
+async fn resolve(
+    s: &AppState,
+    account: &Account,
+    body: &LinkInput,
+    description: &str,
+) -> Result<(Info, bool), ApiError> {
     if body
         .branch
         .as_deref()
@@ -584,39 +580,49 @@ async fn link(
     {
         return Err(ApiError::bad("That is not a branch name"));
     }
-    let (found, created) = match (&body.repository, &body.create) {
+    match (&body.repository, &body.create) {
         (Some(raw), None) => {
             let (owner, name) = repository_name(raw).ok_or_else(|| {
                 ApiError::bad("Name the repository as owner/name, or paste its address on GitHub")
             })?;
-            let found = find(&account, &owner, &name).await?.ok_or_else(|| {
+            let found = find(account, &owner, &name).await?.ok_or_else(|| {
                 ApiError::bad(format!(
                     "GitHub has no repository {owner}/{name} that you can reach from here. {}",
                     REACH_HINT
                 ))
             })?;
-            (found, false)
+            Ok((found, false))
         }
-        (None, Some(new)) => (create(&s, &account, new, &project_name).await?, true),
-        _ => {
-            return Err(ApiError::bad(
-                "Choose a repository, or name a new one to create",
-            ))
-        }
-    };
+        (None, Some(new)) => Ok((create(s, account, new, description).await?, true)),
+        _ => Err(ApiError::bad(
+            "Choose a repository, or name a new one to create",
+        )),
+    }
+}
+
+/// Ties the project to the repository after a look at how the two stand. A new
+/// repository gets the project's code at once. Answers what waits on each side.
+async fn attach(
+    s: &AppState,
+    user: &Identity,
+    id: Uuid,
+    account: &Account,
+    found: &Info,
+    branch: Option<&str>,
+    created: bool,
+) -> Result<(Link, Seen), ApiError> {
+    let pool = &s.store.pool;
     let mut link = Link {
         repo_id: found.id,
         owner: found.owner.clone(),
         name: found.name.clone(),
-        branch: body
-            .branch
-            .as_deref()
+        branch: branch
             .map(str::trim)
             .unwrap_or(&found.default_branch)
             .to_owned(),
         auto_push: false,
     };
-    let _turn = RUNNING.acquire().await.map_err(|_| ApiError::internal())?;
+    let turn = RUNNING.acquire().await.map_err(|_| ApiError::internal())?;
     let repo = Repo::load(&mut *pool.acquire().await?, id).await?;
     let remote = Remote::new(&link.owner, &link.name, account.api.token());
     let tip = match created {
@@ -643,13 +649,105 @@ async fn link(
         .await?;
     record(pool, id, repo.main.as_deref(), &seen).await?;
     drop(repo);
-    drop(_turn);
+    drop(turn);
     if created && seen.ahead > 0 {
-        push_now(&s, &user, id, &mut link, &account).await?;
+        push_now(s, user, id, &mut link, account).await?;
     }
+    Ok((link, seen))
+}
+
+/// Links the project to a repository, new or existing.
+async fn link(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<LinkInput>,
+) -> Result<Json<Value>, ApiError> {
+    let user = s.auth.require(&headers, true).await?;
+    let pool = &s.store.pool;
+    let project_name = owned(pool, user.id, id).await?;
+    let account = github::account(&s, user.id).await?;
+    let (found, created) = resolve(&s, &account, &body, &project_name).await?;
+    attach(
+        &s,
+        &user,
+        id,
+        &account,
+        &found,
+        body.branch.as_deref(),
+        created,
+    )
+    .await?;
     Ok(Json(
         json!({"link": view(pool, id, user.id).await?, "created": created}),
     ))
+}
+
+/// The project a chat works on a repository in: the person's project that is linked
+/// to it already, or a new one named after the repository, linked to it and holding
+/// its code. The chat's repository picker asks for it, then puts the chat there.
+async fn for_repository(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<LinkInput>,
+) -> Result<Json<Value>, ApiError> {
+    let user = s.auth.require(&headers, true).await?;
+    let pool = &s.store.pool;
+    let account = github::account(&s, user.id).await?;
+    let (found, created) = resolve(&s, &account, &body, "").await?;
+    let branch = body.branch.as_deref().map(str::trim);
+    // One of the person's own first, then one shared with them.
+    let existing: Option<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT p.id FROM project_code_links l JOIN projects p ON p.id = l.project_id
+         WHERE l.repo_id = $2 AND ($3::text IS NULL OR l.branch = $3) AND {}
+         ORDER BY p.owner_id = $1 DESC, l.linked_at LIMIT 1",
+        crate::projects::VISIBLE
+    ))
+    .bind(user.id)
+    .bind(found.id)
+    .bind(branch)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(id) = existing {
+        let name = visible(pool, user.id, id).await?;
+        return Ok(Json(json!({
+            "project": {"id": id, "name": name},
+            "link": view(pool, id, user.id).await?,
+            "made": false, "created": false, "pulled": 0,
+        })));
+    }
+    let id = crate::projects::start(
+        pool,
+        user.id,
+        &found.name,
+        &format!("Works on {}/{} on GitHub.", found.owner, found.name),
+    )
+    .await?;
+    let filled = async {
+        let (link, seen) = attach(&s, &user, id, &account, &found, branch, created).await?;
+        match seen.behind > 0 {
+            true => pull_now(&s, &user, id, &link, &account).await,
+            false => Ok(json!({"pulled": 0})),
+        }
+    }
+    .await;
+    let pulled = match filled {
+        Ok(pulled) => pulled,
+        Err(e) => {
+            // Nothing is kept of a project that could not take the repository.
+            let _ = sqlx::query("DELETE FROM projects WHERE id = $1 AND owner_id = $2")
+                .bind(id)
+                .bind(user.id)
+                .execute(pool)
+                .await;
+            return Err(e);
+        }
+    };
+    Ok(Json(json!({
+        "project": {"id": id, "name": found.name},
+        "link": view(pool, id, user.id).await?,
+        "made": true, "created": created, "pulled": pulled["pulled"],
+    })))
 }
 
 #[derive(Deserialize)]
@@ -878,11 +976,21 @@ async fn pull(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let (user, _, link, account) = begin(&s, &headers, id).await?;
+    Ok(Json(pull_now(&s, &user, id, &link, &account).await?))
+}
+
+async fn pull_now(
+    s: &AppState,
+    user: &Identity,
+    id: Uuid,
+    link: &Link,
+    account: &Account,
+) -> Result<Value, ApiError> {
     let pool = &s.store.pool;
     let turn = RUNNING.acquire().await.map_err(|_| ApiError::internal())?;
     let repo = Repo::load(&mut *pool.acquire().await?, id).await?;
     let remote = Remote::new(&link.owner, &link.name, account.api.token());
-    let tip = fetch_tip(&repo, &remote, &link).await?;
+    let tip = fetch_tip(&repo, &remote, link).await?;
     let seen = compare(&repo, tip.clone()).await?;
     if !seen.related {
         return Err(other_history());
@@ -890,11 +998,9 @@ async fn pull(
     let old = repo.main.clone();
     let Some(tip) = tip.filter(|_| seen.behind > 0) else {
         record(pool, id, old.as_deref(), &seen).await?;
-        return Ok(Json(
-            json!({"pulled": 0, "link": view(pool, id, user.id).await?}),
-        ));
+        return Ok(json!({"pulled": 0, "link": view(pool, id, user.id).await?}));
     };
-    let who = author(&user);
+    let who = author(user);
     let merged = seen.ahead > 0;
     let new = if merged {
         let out = repo
@@ -1007,10 +1113,10 @@ async fn pull(
             .execute(pool)
             .await?;
     }
-    Ok(Json(json!({
+    Ok(json!({
         "pulled": seen.behind, "merged": merged, "sha": main, "commits": commits,
         "link": view(pool, id, user.id).await?,
-    })))
+    }))
 }
 
 /// The project's code on a branch of its own on GitHub, with a pull request into

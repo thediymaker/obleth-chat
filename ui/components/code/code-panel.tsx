@@ -23,11 +23,12 @@ import { DiffStat, DiffView } from "./diff-view";
 import { SETTLE_MS, codeEvents } from "@/lib/code/events";
 import { ExportDialog } from "./export-dialog";
 import { MoveToProjectDialog } from "@/components/projects/chat-project";
-import { type ChatCode, type ConflictRegion, LETTER, chatCodePath, codeHref, conflictRegions, resolvePrompt, short, syncSays } from "@/lib/code/model";
+import { type ChatCode, type ConflictRegion, LETTER, chatCodeKey, chatCodePath, codeHref, conflictRegions, resolvePrompt, short, syncSays } from "@/lib/code/model";
+import { RepositoryChoice } from "./chat-repository";
 import { linkSays } from "@/lib/code/github";
 import { ago, count } from "@/lib/format";
 
-export const chatCodeKey = (id: string) => ["chat-code", id] as const;
+export { chatCodeKey };
 
 /** The chat's Git state; files the model changes refresh it a moment later. */
 export function useChatCode(id: string) {
@@ -214,9 +215,12 @@ export function CodePanel({ conversationId: id }: { conversationId: string }) {
         icon={GitBranch}
         title="Git works in project chats"
         action={
-          <Button size="sm" variant="outline" onClick={() => setMoving(true)}>
-            <Folder /> Move to project
-          </Button>
+          <span className="flex flex-wrap justify-center gap-1.5">
+            <RepositoryChoice conversationId={id} />
+            <Button size="sm" variant="outline" onClick={() => setMoving(true)}>
+              <Folder /> Move to project
+            </Button>
+          </span>
         }
       >
         Move this chat into a project. Sync then shares its code with the project’s other chats and brings theirs in, with every change kept in the project’s history.

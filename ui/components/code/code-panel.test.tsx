@@ -123,6 +123,16 @@ describe("the chat's Git tab", () => {
     renderPage(<CodePanel conversationId="c1" />);
     expect(await screen.findByText("Git works in project chats")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Move to project" })).toBeInTheDocument();
+    // GitHub is not set up on this server, so no repository is offered.
+    expect(screen.queryByRole("button", { name: "Work on a GitHub repository" })).not.toBeInTheDocument();
+  });
+
+  it("offers a chat outside a project one of the person's GitHub repositories", async () => {
+    const app = { name: "Example Chat Git", slug: "example-chat-git", url: "https://github.com/apps/example-chat-git", installUrl: "https://github.com/apps/example-chat-git/installations/new", createsRepositories: true };
+    mockApi((path) => (path === "/api/github" ? { available: true, app, account: { login: "jen", status: "connected" } } : path === "/api/github/repositories" ? { login: "jen", more: false, accounts: [], repositories: [] } : { project: null }), { code: true, connections: true });
+    renderPage(<CodePanel conversationId="c1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Work on a GitHub repository" }));
+    expect(await screen.findByRole("dialog", { name: "Work on a repository" })).toBeInTheDocument();
   });
 
   it("offers Sync for an asleep workspace", async () => {

@@ -31,7 +31,7 @@ const STALE_MS = 2 * 60_000;
 type LinkAnswer = { link: CodeLink | null };
 
 /** The connect prompt, for someone who has not connected GitHub (or has to again). */
-function ConnectPrompt({ view, again }: { view: GithubView; again?: boolean }) {
+export function ConnectPrompt({ view, again }: { view: GithubView; again?: boolean }) {
   const [busy, setBusy] = useState(false);
   const { isAdmin } = useSession();
   if (!view.app)
@@ -73,7 +73,7 @@ function ConnectPrompt({ view, again }: { view: GithubView; again?: boolean }) {
 }
 
 /** The GitHub card of the Code tab's overview. */
-export function GithubCard({ projectId, name, overview, mine }: { projectId: string; name: string; overview: CodeOverview; mine: boolean }) {
+export function GithubCard({ projectId, name, overview, mine, plain }: { projectId: string; name: string; overview: CodeOverview; mine: boolean; /** Inside a dialog that has the frame and the heading already. */ plain?: boolean }) {
   const queries = useQueryClient();
   const { data: view } = useGithub();
   const confirm = useConfirm();
@@ -158,8 +158,8 @@ export function GithubCard({ projectId, name, overview, mine }: { projectId: str
 
   if (!link)
     return (
-      <section className={card}>
-        <Eyebrow>GitHub</Eyebrow>
+      <section className={plain ? undefined : card}>
+        {!plain && <Eyebrow>GitHub</Eyebrow>}
         {!mine ? (
           <Note className="mt-2">The project’s owner can link it to a repository. Everyone in the project can then push and pull with their own GitHub account.</Note>
         ) : !view.account || view.account.status === "reconnect" || lost ? (
@@ -181,10 +181,10 @@ export function GithubCard({ projectId, name, overview, mine }: { projectId: str
     );
 
   return (
-    <section className={cn(card, "grid gap-3")}>
+    <section className={cn(!plain && card, "grid gap-3")}>
       {confirm.element}
       <div className="flex items-center justify-between gap-2">
-        <Eyebrow>GitHub</Eyebrow>
+        {plain ? <span /> : <Eyebrow>GitHub</Eyebrow>}
         {ready && (
           <Button variant="ghost" size="icon-xs" aria-label="Look at GitHub again" title="Look at GitHub again" disabled={!!busy} onClick={check}>
             <RefreshCw className={cn(busy === "check" && "animate-spin")} />
@@ -284,16 +284,42 @@ function RepositoryRow({ repo, selected, onPick }: { repo: GithubRepository; sel
   );
 }
 
+/** What POST /api/github/project answers: the project a repository is worked on in. */
+export interface RepositoryProject {
+  project: { id: string; name: string };
+  link: CodeLink;
+  /** Whether the project was made now, and whether the repository was. */
+  made: boolean;
+  created: boolean;
+  pulled: number;
+}
+
 /** Links the project to a repository: one of the person's, or a new one. A project
- *  without code takes the repository's code as its own. */
-export function LinkDialog({ projectId, name, view, hasCode, open, onOpenChange }: { projectId: string; name: string; view: GithubView; hasCode: boolean; open: boolean; onOpenChange: (open: boolean) => void }) {
+ *  without code takes the repository's code as its own. Without a project (from a
+ *  chat) the repository gets a project of its own, handed to `onPicked`. */
+export function LinkDialog({
+  projectId,
+  name,
+  view,
+  hasCode,
+  open,
+  onOpenChange,
+  onPicked,
+}: {
+  projectId?: string;
+  name?: string;
+  view: GithubView;
+  hasCode: boolean;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onPicked?: (answer: RepositoryProject) => Promise<void> | void;
+}) {
   const queries = useQueryClient();
   const repos = useGithubRepositories(open && githubReady(view));
   const [mode, setMode] = useState<"existing" | "new">(hasCode ? "new" : "existing");
   const [filter, setFilter] = useState("");
   const [picked, setPicked] = useState("");
   const [visibility, setVisibility] = useState("private");
-  const base = projectCodePath(projectId);
   const shown = useMemo(() => {
     const needle = filter.trim().toLowerCase();
     return (repos.data?.repositories ?? []).filter((r) => !needle || r.fullName.toLowerCase().includes(needle)).slice(0, 60);
@@ -311,6 +337,12 @@ export function LinkDialog({ projectId, name, view, hasCode, open, onOpenChange 
       mode === "new"
         ? { create: { owner: String(form.get("code-link-owner") || "") || undefined, name: String(form.get("code-link-name") || "").trim(), private: visibility === "private" } }
         : { repository, ...(branch ? { branch } : {}) };
+    if (!projectId) {
+      await onPicked?.(await api.request<RepositoryProject>("/api/github/project", { method: "POST", body }));
+      onOpenChange(false);
+      return;
+    }
+    const base = projectCodePath(projectId);
     const answer = await api.request<{ link: CodeLink; created: boolean }>(`${base}/link`, { method: "PUT", body });
     let said = answer.created ? (hasCode ? `Created ${answer.link.repository} and pushed the project’s code` : `Created ${answer.link.repository}`) : `Linked to ${answer.link.repository}`;
     // A project without code starts from the repository's.
@@ -328,8 +360,14 @@ export function LinkDialog({ projectId, name, view, hasCode, open, onOpenChange 
       open={open}
       onOpenChange={onOpenChange}
       wide
-      title="Link a repository"
-      description={hasCode ? "The project pushes its commits to one branch of the repository and pulls what changes there." : "The repository’s code and history become the project’s. After that the project pushes to it and pulls from it."}
+      title={projectId ? "Link a repository" : "Work on a repository"}
+      description={
+        !projectId
+          ? "The chat goes into a project that holds the repository’s code. Its workspace starts from that code, and Push sends what you sync back to GitHub."
+          : hasCode
+            ? "The project pushes its commits to one branch of the repository and pulls what changes there."
+            : "The repository’s code and history become the project’s. After that the project pushes to it and pulls from it."
+      }
     >
       <form className="grid gap-4" onSubmit={submit.onSubmit}>
         <RadioGroup value={mode} onValueChange={(v) => setMode(v as "existing" | "new")} className="flex gap-4" aria-label="Which repository">
@@ -406,7 +444,7 @@ export function LinkDialog({ projectId, name, view, hasCode, open, onOpenChange 
                 </Dropdown>
               </div>
               <span className="pb-2 text-muted-foreground">/</span>
-              <TextField id="code-link-name" label="Repository" defaultValue={slug(name)} required maxLength={100} autoComplete="off" spellCheck={false} />
+              <TextField id="code-link-name" label="Repository" defaultValue={name ? slug(name) : ""} required maxLength={100} autoComplete="off" spellCheck={false} />
             </div>
             <div className="grid gap-1.5">
               <Label>Visibility</Label>
@@ -425,7 +463,7 @@ export function LinkDialog({ projectId, name, view, hasCode, open, onOpenChange 
         <FormError message={submit.error} />
         <FormActions>
           <Button type="submit" disabled={submit.busy || (mode === "existing" && !picked && !typed)}>
-            <FolderGit2 /> {submit.busy ? "Linking…" : mode === "new" ? "Create and link" : hasCode ? "Link" : "Link and copy its code"}
+            <FolderGit2 /> {!projectId ? (submit.busy ? "Getting it ready…" : mode === "new" ? "Create and work on it" : "Work on it") : submit.busy ? "Linking…" : mode === "new" ? "Create and link" : hasCode ? "Link" : "Link and copy its code"}
           </Button>
         </FormActions>
       </form>

@@ -215,6 +215,41 @@ fn clean(input: &Input) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Whether the person may have one more project.
+async fn room(pool: &PgPool, user: Uuid) -> Result<(), ApiError> {
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE owner_id=$1")
+        .bind(user)
+        .fetch_one(pool)
+        .await?;
+    if count >= MAX_PROJECTS {
+        return Err(ApiError::bad(
+            "You have 200 projects, the most there can be",
+        ));
+    }
+    Ok(())
+}
+
+/// A new personal project of the person's, for code that starts elsewhere (a
+/// repository picked from a chat).
+pub(crate) async fn start(
+    pool: &PgPool,
+    user: Uuid,
+    name: &str,
+    description: &str,
+) -> Result<Uuid, ApiError> {
+    room(pool, user).await?;
+    let name: String = name.trim().chars().take(120).collect();
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO projects (id, owner_id, name, description) VALUES ($1,$2,$3,$4)")
+        .bind(id)
+        .bind(user)
+        .bind(if name.is_empty() { "Repository" } else { &name })
+        .bind(description)
+        .execute(pool)
+        .await?;
+    Ok(id)
+}
+
 async fn create(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -230,15 +265,7 @@ async fn create(
         .ok_or_else(|| ApiError::bad("Give the project a name"))?;
     let scope = body.scope.clone().unwrap_or_else(|| "personal".into());
     let group = check_scope(&s.store.pool, &user, &scope, body.group_id, None).await?;
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE owner_id=$1")
-        .bind(user.id)
-        .fetch_one(&s.store.pool)
-        .await?;
-    if count >= MAX_PROJECTS {
-        return Err(ApiError::bad(
-            "You have 200 projects, the most there can be",
-        ));
-    }
+    room(&s.store.pool, user.id).await?;
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO projects (id, owner_id, name, description, instructions, color, scope, group_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
         .bind(id)

@@ -7,6 +7,7 @@
 import { ArrowUp, BookOpen, Clock, Paperclip, Plus, Square, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { BrowserToggle } from "@/components/browser/browser-toggle";
+import { RepositoryButton } from "@/components/code/chat-repository";
 import { CodeChip } from "@/components/code/code-chip";
 import { KnowledgePicker, KnowledgePill } from "@/components/knowledge/chat-knowledge";
 import { ProjectComposerChip } from "@/components/projects/chat-project";
@@ -409,6 +410,7 @@ export function Composer({ home = false, lean = false, placeholder = IDLE_PLACEH
             <div className="flex shrink-0 flex-nowrap items-center gap-0.5" role="group" aria-label="What the model can use">
               <WorkspaceToggle />
               <BrowserToggle />
+              <RepositoryButton conversationId={conversationId} />
               <ToolsButton chatId={conversationId} disabled={store.streaming} />
             </div>
           )}

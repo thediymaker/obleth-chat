@@ -89,6 +89,9 @@ export interface LineVersion extends CommitEntry {
   patch: string;
 }
 
+/** The query a chat's Git state is kept under. */
+export const chatCodeKey = (id: string) => ["chat-code", id] as const;
+
 export const LETTER: Record<string, string> = { added: "A", modified: "M", deleted: "D", conflict: "!" };
 export const short = (sha: string | null | undefined) => String(sha || "").slice(0, 7);
 /** A project name as a repository or file name. */

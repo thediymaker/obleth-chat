@@ -1160,6 +1160,95 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(link_of(&app, q, &jen).await.is_null());
 
+    // From a chat, Jen picks a repository to work on: she gets a project named
+    // after it, linked to it and holding its code. Picking it again is the same
+    // project, not a second one.
+    let projects = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM projects p JOIN users u ON u.id = p.owner_id WHERE u.username = 'jen'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let before = projects(pool.clone()).await;
+    let (status, picked) = call(
+        &app,
+        "POST",
+        "/api/github/project",
+        json!({"repository":"jen/other"}),
+        &jen,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{picked}");
+    assert_eq!(
+        (
+            &picked["made"],
+            &picked["pulled"],
+            &picked["project"]["name"]
+        ),
+        (&json!(true), &json!(1), &json!("other"))
+    );
+    assert_eq!(picked["link"]["repository"], "jen/other");
+    assert_eq!(picked["link"]["toPull"], 0);
+    let r: Uuid = picked["project"]["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(main_of(&pool, r).await, hub.tip("jen/other", "main"));
+    let (status, again) = call(
+        &app,
+        "POST",
+        "/api/github/project",
+        json!({"repository":"https://github.com/jen/other"}),
+        &jen,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(
+        (&again["made"], &again["project"]["id"]),
+        (&json!(false), &picked["project"]["id"])
+    );
+    assert_eq!(projects(pool.clone()).await, before + 1);
+
+    // A new repository can be made from the chat as well.
+    let (status, fresh) = call(
+        &app,
+        "POST",
+        "/api/github/project",
+        json!({"create":{"name":"fresh-start","private":true}}),
+        &jen,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fresh}");
+    assert_eq!(
+        (&fresh["made"], &fresh["created"], &fresh["project"]["name"]),
+        (&json!(true), &json!(true), &json!("fresh-start"))
+    );
+    assert_eq!(fresh["link"]["repository"], "jen/fresh-start");
+    assert!(hub.find("jen/fresh-start").is_some());
+    assert_eq!(projects(pool.clone()).await, before + 2);
+
+    // A repository that cannot be reached leaves no project behind, and someone
+    // who has not connected GitHub is told to.
+    let (status, said) = call(
+        &app,
+        "POST",
+        "/api/github/project",
+        json!({"repository":"jen/nothing-here"}),
+        &jen,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+    assert_eq!(projects(pool.clone()).await, before + 2);
+    let (status, said) = call(
+        &app,
+        "POST",
+        "/api/github/project",
+        json!({"repository":"jen/other"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    assert_eq!(said["error"]["code"], "github_connect");
+
     // Disconnecting takes Chat's authorization back at GitHub and forgets the tokens.
     let (status, gone) = call(&app, "DELETE", "/api/github/account", Value::Null, &jen).await;
     assert_eq!(status, StatusCode::OK);

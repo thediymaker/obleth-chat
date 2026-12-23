@@ -473,6 +473,16 @@ impl Connections {
         }
     }
 
+    /// Seals a value another part of Chat keeps (a GitHub token), bound to `aad`.
+    pub(crate) fn seal_value(&self, aad: &[u8], value: &str) -> Vec<u8> {
+        self.seal(aad, value)
+    }
+
+    /// Opens a value sealed with `seal_value`.
+    pub(crate) fn open_value(&self, aad: &[u8], sealed: &[u8]) -> Option<String> {
+        self.unseal(aad, sealed)
+    }
+
     fn unseal(&self, aad: &[u8], sealed: &[u8]) -> Option<String> {
         let plain = match sealed.first()? {
             1 => secrets::open_with(self.legacy.as_ref()?, 1, aad, sealed)?,

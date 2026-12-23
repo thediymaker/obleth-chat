@@ -148,7 +148,7 @@ async fn overview(
         })
     });
     let rows = sqlx::query(
-        "SELECT cc.conversation_id, cc.synced_at, COALESCE(t.commits, 0) AS at
+        "SELECT cc.conversation_id, cc.synced_at, cc.synced, COALESCE(t.commits, 0) AS at
          FROM conversation_code cc JOIN conversations c ON c.id = cc.conversation_id AND c.project_id = cc.project_id
          LEFT JOIN project_code_tips t ON t.project_id = cc.project_id AND t.tip = cc.synced
          WHERE cc.project_id = $1 ORDER BY cc.synced_at DESC NULLS LAST LIMIT 50",
@@ -163,6 +163,7 @@ async fn overview(
         .filter_map(|r| {
             let chat = known.get(&r.get::<Uuid, _>("conversation_id"))?.clone();
             Some(json!({"chat":chat,"syncedAt":r.get::<Option<chrono::DateTime<chrono::Utc>>,_>("synced_at"),
+                "tip":r.get::<Option<String>,_>("synced"),
                 "behind":(commits - r.get::<i32,_>("at")).max(0)}))
         })
         .collect();
@@ -178,8 +179,9 @@ async fn overview(
     .map(|r| json!({"kind":r.get::<String,_>("kind"),"target":r.get::<String,_>("target"),"url":r.get::<String,_>("url"),
         "at":r.get::<chrono::DateTime<chrono::Utc>,_>("created_at"),"behind":(commits - r.get::<i32,_>("at")).max(0)}))
     .collect();
+    let link = super::link::view(pool, id, user.id).await?;
     Ok(Json(
-        json!({"main":main,"origin":origin,"chats":working,"exports":exports,"limits":{"bytes":repo::MAX_PROJECT_BYTES}}),
+        json!({"main":main,"origin":origin,"chats":working,"exports":exports,"link":link,"limits":{"bytes":repo::MAX_PROJECT_BYTES}}),
     ))
 }
 

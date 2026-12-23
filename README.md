@@ -86,7 +86,7 @@ obleth-chat runs on your own servers in front of [obleth](https://github.com/the
   <tr>
     <td width="50%" valign="top">
       <h3>Project code</h3>
-      A project keeps one git history, synced from its chats' workspaces, with who changed each line. Compare versions, undo a commit, start a chat from any commit, and take the code out as a zip or to GitHub.
+      A project keeps one git history, synced from its chats' workspaces, shown as a graph with who changed each line. Connect GitHub once, link the project to a repository, and push and pull with a button. Compare versions, undo a commit, and start a chat from any commit.
       <br><a href="https://www.obleth.com/docs/chat/project-code">Project code →</a>
     </td>
     <td width="50%" valign="top">

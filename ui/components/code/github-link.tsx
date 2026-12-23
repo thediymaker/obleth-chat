@@ -1,0 +1,430 @@
+"use client";
+
+// A project's link to a GitHub repository, on its Code tab: what waits to be pushed
+// and pulled, the two buttons, and for the owner the link itself (make it, push after
+// every Sync, remove it). The dialog picks a repository the person's connection can
+// reach, or makes a new one. Nobody types a token here.
+
+import { useQueryClient } from "@tanstack/react-query";
+import { ArrowDownToLine, ArrowRight, ArrowUpFromLine, ExternalLink, FolderGit2, GitPullRequest, Lock, RefreshCw, Search, TriangleAlert } from "lucide-react";
+import Link from "next/link";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
+import { Eyebrow } from "@/components/app-shell/page";
+import { Dropdown, FormActions, FormDialog, FormError, Note, Pill, SwitchField, TextField, useConfirm, useSubmit } from "@/components/manage/kit";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { ApiError, api } from "@/lib/api";
+import { type CodeLink, type GithubRepository, type GithubView, connectGithub, githubReady, linkSays, needsGithub, useGithub, useGithubRepositories } from "@/lib/code/github";
+import { type CodeOverview, projectCodePath, slug } from "@/lib/code/model";
+import { ago, count } from "@/lib/format";
+import { cn } from "@/lib/utils";
+import { codeKeys } from "./export-dialog";
+
+const card = "rounded-lg border bg-card p-4";
+/** GitHub is looked at again when the Code tab opens and the last look is this old. */
+const STALE_MS = 2 * 60_000;
+
+type LinkAnswer = { link: CodeLink | null };
+
+/** The connect prompt, for someone who has not connected GitHub (or has to again). */
+function ConnectPrompt({ view, again }: { view: GithubView; again?: boolean }) {
+  const [busy, setBusy] = useState(false);
+  if (!view.app)
+    return (
+      <Note>
+        {again ? "Your saved GitHub token no longer works. " : ""}
+        <Link href="/settings/mcp" className="underline underline-offset-2">
+          Save a GitHub token in Settings
+        </Link>{" "}
+        to push and pull.
+      </Note>
+    );
+  return (
+    <div className="grid gap-2">
+      <Note>{again ? "Your GitHub connection has ended. Connect again to push and pull." : "Connect your GitHub account once to push and pull. No token to paste."}</Note>
+      <div>
+        <Button
+          size="sm"
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              await connectGithub();
+            } catch (e) {
+              toast((e as Error).message);
+              setBusy(false);
+            }
+          }}
+        >
+          {again ? "Connect again" : "Connect GitHub"} <ArrowRight />
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** The GitHub card of the Code tab's overview. */
+export function GithubCard({ projectId, name, overview, mine }: { projectId: string; name: string; overview: CodeOverview; mine: boolean }) {
+  const queries = useQueryClient();
+  const { data: view } = useGithub();
+  const confirm = useConfirm();
+  const [busy, setBusy] = useState("");
+  const [linking, setLinking] = useState(false);
+  const [offer, setOffer] = useState<{ message: string; pull?: string } | null>(null);
+  const [lost, setLost] = useState(false);
+  const link = overview.link ?? null;
+  const ready = githubReady(view) && !lost;
+  const base = projectCodePath(projectId);
+  const refresh = () => queries.invalidateQueries({ queryKey: codeKeys.all(projectId) });
+
+  // A quiet look at GitHub when the tab opens and the last one is old.
+  const looked = useRef(false);
+  const stale = !link?.checkedAt || Date.now() - new Date(link.checkedAt).getTime() > STALE_MS;
+  useEffect(() => {
+    if (!link || !ready || !stale || looked.current) return;
+    looked.current = true;
+    api
+      .request<LinkAnswer>(`${base}/link/check`, { method: "POST" })
+      .then(refresh)
+      .catch((e) => needsGithub(e) && setLost(true));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per visit
+  }, [!!link, ready, stale]);
+
+  if (!view?.available) return null;
+
+  async function run<T>(what: string, request: () => Promise<T>, done: (answer: T) => void) {
+    if (busy) return;
+    setBusy(what);
+    setOffer(null);
+    try {
+      done(await request());
+    } catch (e) {
+      if (needsGithub(e)) setLost(true);
+      else if (e instanceof ApiError && (e.code === "github_protected" || e.code === "github_conflict")) setOffer({ message: e.message });
+      else toast((e as Error).message);
+    } finally {
+      await refresh();
+      setBusy("");
+    }
+  }
+  const push = () =>
+    run(
+      "push",
+      () => api.request<{ pushed: number }>(`${base}/push`, { method: "POST" }),
+      (r) => toast(r.pushed ? `Pushed ${count(r.pushed, "commit")} to GitHub` : "GitHub already has everything"),
+    );
+  const pull = () =>
+    run(
+      "pull",
+      () => api.request<{ pulled: number; merged?: boolean }>(`${base}/pull`, { method: "POST" }),
+      (r) => toast(!r.pulled ? "Nothing new on GitHub" : r.merged ? `Pulled ${count(r.pulled, "commit")} and combined them with the project’s. Chats get them with their next Sync.` : `Pulled ${count(r.pulled, "commit")}. Chats get them with their next Sync.`),
+    );
+  const check = () => run("check", () => api.request<LinkAnswer>(`${base}/link/check`, { method: "POST" }), () => undefined);
+  const openPull = () =>
+    run(
+      "pr",
+      () => api.request<{ url: string; branch: string; existing: boolean }>(`${base}/pull-request`, { method: "POST" }),
+      (r) => setOffer({ message: r.existing ? `The pull request from ${r.branch} now has the project’s latest code.` : `The project’s code is on the branch ${r.branch}, with a pull request open.`, pull: r.url }),
+    );
+  const setAuto = (on: boolean) =>
+    run(
+      "auto",
+      () => api.request<LinkAnswer>(`${base}/link`, { method: "PATCH", body: { autoPush: on } }),
+      () => toast(on ? "Every Sync now goes on to GitHub" : "Syncs stay in the project until you push"),
+    );
+  const unlink = () =>
+    confirm.ask({
+      title: "Remove the link?",
+      text: `The project stops pushing to and pulling from ${link?.repository}. The repository on GitHub and the project’s code both stay as they are.`,
+      label: "Remove link",
+      cancel: "Keep it",
+      action: async () => {
+        await api.request(`${base}/link`, { method: "DELETE" });
+        await refresh();
+        toast("Link removed");
+      },
+    });
+
+  const dialog = linking && view && <LinkDialog projectId={projectId} name={name} view={view} hasCode={!!overview.main} open onOpenChange={setLinking} />;
+
+  if (!link)
+    return (
+      <section className={card}>
+        <Eyebrow>GitHub</Eyebrow>
+        {!mine ? (
+          <Note className="mt-2">The project’s owner can link it to a repository. Everyone in the project can then push and pull with their own GitHub account.</Note>
+        ) : !view.account || view.account.status === "reconnect" || lost ? (
+          <div className="mt-2">
+            <ConnectPrompt view={view} again={view.account?.status === "reconnect" || lost} />
+          </div>
+        ) : (
+          <div className="mt-2 grid gap-2">
+            <Note>Link the project to a repository. Push sends its commits there, Pull brings in what changed on GitHub.</Note>
+            <div>
+              <Button size="sm" onClick={() => setLinking(true)}>
+                <FolderGit2 /> Link a repository
+              </Button>
+            </div>
+          </div>
+        )}
+        {dialog}
+      </section>
+    );
+
+  return (
+    <section className={cn(card, "grid gap-3")}>
+      {confirm.element}
+      <div className="flex items-center justify-between gap-2">
+        <Eyebrow>GitHub</Eyebrow>
+        {ready && (
+          <Button variant="ghost" size="icon-xs" aria-label="Look at GitHub again" title="Look at GitHub again" disabled={!!busy} onClick={check}>
+            <RefreshCw className={cn(busy === "check" && "animate-spin")} />
+          </Button>
+        )}
+      </div>
+      <div className="min-w-0">
+        <a href={link.url} target="_blank" rel="noopener" className="flex min-w-0 items-center gap-1.5 text-md font-medium hover:underline">
+          <FolderGit2 className="size-4 shrink-0 text-muted-foreground" />
+          <span className="truncate">{link.repository}</span>
+          <ExternalLink className="size-3 shrink-0 text-muted-foreground" />
+        </a>
+        <p className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+          <Pill>
+            <code className="font-mono">{link.branch}</code>
+          </Pill>
+          {link.private && (
+            <Pill>
+              <Lock className="mr-1 size-3" /> Private
+            </Pill>
+          )}
+        </p>
+      </div>
+      <p className="text-md">
+        {linkSays(link)}
+        {link.checkedAt && <small className="text-xs text-muted-foreground"> · looked {ago(link.checkedAt)}</small>}
+      </p>
+      {link.pushError && (
+        <p role="alert" className="flex items-start gap-2 rounded-md border border-amber/40 bg-amber/[0.06] px-3 py-2 text-sm">
+          <TriangleAlert className="mt-0.5 size-4 shrink-0 text-amber" />
+          <span>The push after the last Sync did not go through: {link.pushError}</span>
+        </p>
+      )}
+      {ready ? (
+        <div className="flex flex-wrap gap-1.5">
+          <Button size="sm" variant={link.toPush && !link.toPull ? "default" : "outline"} disabled={!!busy || !overview.main} onClick={push}>
+            <ArrowUpFromLine /> {busy === "push" ? "Pushing…" : link.toPush ? `Push ${link.toPush}` : "Push"}
+          </Button>
+          <Button size="sm" variant={link.toPull ? "default" : "outline"} disabled={!!busy} onClick={pull}>
+            <ArrowDownToLine /> {busy === "pull" ? "Pulling…" : link.toPull ? `Pull ${link.toPull}` : "Pull"}
+          </Button>
+        </div>
+      ) : (
+        view && <ConnectPrompt view={view} again={view.account?.status === "reconnect" || lost} />
+      )}
+      {offer && (
+        <div className="grid gap-2 rounded-md border px-3 py-2 text-sm">
+          <p>{offer.message}</p>
+          <div>
+            {offer.pull ? (
+              <Button asChild size="sm" variant="outline">
+                <a href={offer.pull} target="_blank" rel="noopener">
+                  <GitPullRequest /> Open the pull request <ExternalLink />
+                </a>
+              </Button>
+            ) : (
+              <Button size="sm" variant="outline" disabled={!!busy} onClick={openPull}>
+                <GitPullRequest /> {busy === "pr" ? "Opening…" : "Open a pull request"}
+              </Button>
+            )}
+          </div>
+          {offer.pull && <Note>Settle it on GitHub and merge it there, then Pull here.</Note>}
+        </div>
+      )}
+      {link.mine && (
+        <div className="grid gap-2 border-t pt-3">
+          <SwitchField id="code-auto-push" label="Push after every Sync" description="Each Sync in a chat goes on to GitHub, as the person who synced." checked={link.autoPush} onCheckedChange={setAuto} disabled={!!busy} />
+          <div className="flex flex-wrap gap-3">
+            <Button variant="link" size="xs" className="h-auto px-0 text-muted-foreground" onClick={() => setLinking(true)} disabled={!ready}>
+              Link another repository
+            </Button>
+            <Button variant="link" size="xs" className="h-auto px-0 text-muted-foreground" onClick={unlink}>
+              Remove link
+            </Button>
+          </div>
+        </div>
+      )}
+      {dialog}
+    </section>
+  );
+}
+
+function RepositoryRow({ repo, selected, onPick }: { repo: GithubRepository; selected: boolean; onPick: () => void }) {
+  return (
+    <li>
+      <button type="button" role="radio" aria-checked={selected} onClick={onPick} className={cn("flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-accent", selected && "bg-secondary")}>
+        <FolderGit2 className="size-4 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-md">{repo.fullName}</span>
+          {repo.description && <small className="block truncate text-xs text-muted-foreground">{repo.description}</small>}
+        </span>
+        {repo.private && <Lock className="size-3 shrink-0 text-muted-foreground" aria-label="Private" />}
+        {!repo.canPush && <Pill>Read only</Pill>}
+        {repo.pushedAt && <small className="shrink-0 text-xs text-faint">{ago(repo.pushedAt)}</small>}
+      </button>
+    </li>
+  );
+}
+
+/** Links the project to a repository: one of the person's, or a new one. A project
+ *  without code takes the repository's code as its own. */
+export function LinkDialog({ projectId, name, view, hasCode, open, onOpenChange }: { projectId: string; name: string; view: GithubView; hasCode: boolean; open: boolean; onOpenChange: (open: boolean) => void }) {
+  const queries = useQueryClient();
+  const repos = useGithubRepositories(open && githubReady(view));
+  const [mode, setMode] = useState<"existing" | "new">(hasCode ? "new" : "existing");
+  const [filter, setFilter] = useState("");
+  const [picked, setPicked] = useState("");
+  const [visibility, setVisibility] = useState("private");
+  const base = projectCodePath(projectId);
+  const shown = useMemo(() => {
+    const needle = filter.trim().toLowerCase();
+    return (repos.data?.repositories ?? []).filter((r) => !needle || r.fullName.toLowerCase().includes(needle)).slice(0, 60);
+  }, [repos.data, filter]);
+  // What is typed in the search box may be a repository that is not in the list.
+  const typed = /^[\w.-]+\/[\w.-]+$/.test(filter.trim()) || /^https:\/\//.test(filter.trim()) ? filter.trim() : "";
+  const owners = [repos.data?.login ?? view.account?.login ?? "", ...(repos.data?.accounts ?? []).filter((a) => a.organization).map((a) => a.login)].filter(Boolean);
+  const cannotCreate = view.account?.kind === "app" && view.app && !view.app.createsRepositories;
+
+  const submit = useSubmit(async (form) => {
+    const branch = String(form.get("code-link-branch") || "").trim();
+    const repository = picked || typed;
+    if (mode === "existing" && !repository) throw new Error("Pick a repository");
+    const body =
+      mode === "new"
+        ? { create: { owner: String(form.get("code-link-owner") || "") || undefined, name: String(form.get("code-link-name") || "").trim(), private: visibility === "private" } }
+        : { repository, ...(branch ? { branch } : {}) };
+    const answer = await api.request<{ link: CodeLink; created: boolean }>(`${base}/link`, { method: "PUT", body });
+    let said = answer.created ? (hasCode ? `Created ${answer.link.repository} and pushed the project’s code` : `Created ${answer.link.repository}`) : `Linked to ${answer.link.repository}`;
+    // A project without code starts from the repository's.
+    if (!hasCode && answer.link.toPull > 0) {
+      const pulled = await api.request<{ pulled: number }>(`${base}/pull`, { method: "POST" });
+      said = `Linked to ${answer.link.repository} and copied ${count(pulled.pulled, "commit")}`;
+    }
+    await queries.invalidateQueries({ queryKey: codeKeys.all(projectId) });
+    toast(said);
+    onOpenChange(false);
+  });
+
+  return (
+    <FormDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      wide
+      title="Link a repository"
+      description={hasCode ? "The project pushes its commits to one branch of the repository and pulls what changes there." : "The repository’s code and history become the project’s. After that the project pushes to it and pulls from it."}
+    >
+      <form className="grid gap-4" onSubmit={submit.onSubmit}>
+        <RadioGroup value={mode} onValueChange={(v) => setMode(v as "existing" | "new")} className="flex gap-4" aria-label="Which repository">
+          <label className="flex items-center gap-2 text-md">
+            <RadioGroupItem value="existing" /> One of yours
+          </label>
+          <label className="flex items-center gap-2 text-md">
+            <RadioGroupItem value="new" /> A new one
+          </label>
+        </RadioGroup>
+        {mode === "existing" ? (
+          <div className="grid gap-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                aria-label="Find a repository"
+                placeholder="Find a repository, or type owner/name"
+                value={filter}
+                onChange={(e) => {
+                  setFilter(e.target.value);
+                  setPicked("");
+                }}
+                className="pl-8"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </div>
+            {repos.isLoading ? (
+              <Note>Asking GitHub for your repositories…</Note>
+            ) : repos.error ? (
+              <FormError message={(repos.error as Error).message} />
+            ) : (
+              <ul role="radiogroup" aria-label="Repositories" className="max-h-64 overflow-auto rounded-md border p-1">
+                {shown.map((r) => (
+                  <RepositoryRow key={r.id} repo={r} selected={picked === r.fullName} onPick={() => setPicked(r.fullName)} />
+                ))}
+                {!shown.length && <li className="px-2 py-3 text-sm text-muted-foreground">{typed ? `Link ${typed} as typed.` : repos.data?.repositories.length ? "None match." : "Chat has not been given any repository yet."}</li>}
+              </ul>
+            )}
+            <Note>
+              {repos.data?.more && "Only the most recent are listed; type owner/name for another. "}
+              {view.account?.kind === "app" && view.app ? (
+                <>
+                  Missing one?{" "}
+                  <a href={view.app.installUrl} className="underline underline-offset-2">
+                    Choose which repositories {view.app.name} may use
+                  </a>
+                  .
+                </>
+              ) : (
+                "Your saved token decides which repositories show here."
+              )}
+            </Note>
+            <TextField id="code-link-branch" label="Branch (optional)" placeholder="The repository’s default branch" maxLength={200} autoComplete="off" spellCheck={false} className="max-w-xs" />
+          </div>
+        ) : (
+          <div className="grid gap-3">
+            {cannotCreate && (
+              <Note>
+                This server’s GitHub App may not create repositories.{" "}
+                <a href="https://github.com/new" target="_blank" rel="noopener" className="underline underline-offset-2">
+                  Create it on GitHub
+                </a>
+                , give {view.app?.name} access to it, then pick it under “One of yours”.
+              </Note>
+            )}
+            <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-end gap-2">
+              <div className="grid gap-1.5">
+                <Label htmlFor="code-link-owner">Owner</Label>
+                <Dropdown id="code-link-owner" name="code-link-owner" defaultValue={owners[0]}>
+                  {owners.map((o) => (
+                    <option key={o} value={o}>
+                      {o}
+                    </option>
+                  ))}
+                </Dropdown>
+              </div>
+              <span className="pb-2 text-muted-foreground">/</span>
+              <TextField id="code-link-name" label="Repository" defaultValue={slug(name)} required maxLength={100} autoComplete="off" spellCheck={false} />
+            </div>
+            <div className="grid gap-1.5">
+              <Label>Visibility</Label>
+              <RadioGroup value={visibility} onValueChange={setVisibility} className="flex gap-4">
+                <label className="flex items-center gap-2 text-md">
+                  <RadioGroupItem value="private" /> Private
+                </label>
+                <label className="flex items-center gap-2 text-md">
+                  <RadioGroupItem value="public" /> Public
+                </label>
+              </RadioGroup>
+            </div>
+            {hasCode && <Note>The project’s commits are pushed to it right away.</Note>}
+          </div>
+        )}
+        <FormError message={submit.error} />
+        <FormActions>
+          <Button type="submit" disabled={submit.busy || (mode === "existing" && !picked && !typed)}>
+            <FolderGit2 /> {submit.busy ? "Linking…" : mode === "new" ? "Create and link" : hasCode ? "Link" : "Link and copy its code"}
+          </Button>
+        </FormActions>
+      </form>
+    </FormDialog>
+  );
+}

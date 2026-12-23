@@ -2,11 +2,14 @@
 //! chats' workspaces sync with. Sync saves a workspace's changes, brings in what others
 //! synced, and shares the result; when both sides changed the same lines it pauses so
 //! the person (or the model) can combine them. A project can start from a repository,
-//! and the code can leave: as a zip, or pushed to GitHub.
+//! and the code can leave: as a zip, or to GitHub, where a project can be linked to a
+//! repository it pushes to and pulls from.
 
 pub mod export;
+pub mod github;
 pub mod history;
 pub mod import;
+pub mod link;
 pub mod repo;
 pub mod workspace;
 pub mod write;
@@ -48,6 +51,8 @@ pub fn router(state: AppState) -> Router {
         .merge(history::router())
         .merge(export::router())
         .merge(import::router())
+        .merge(github::router())
+        .merge(link::router())
         .with_state(state)
 }
 
@@ -249,6 +254,7 @@ async fn status(
         return Ok(Json(json!({
             "project":project_json,"workspace":sandbox.is_some(),"running":false,
             "main":main.map(|(sha,commits)| json!({"sha":sha,"commits":commits})),
+            "link":link::view(pool, project_id, user.id).await?,
         })));
     };
     let pod = Pod {
@@ -258,6 +264,7 @@ async fn status(
     let mut out = report(pool, &pod, &author(&user), project_id).await?;
     out["project"] = project_json;
     out["workspace"] = json!(true);
+    out["link"] = json!(link::view(pool, project_id, user.id).await?);
     Ok(Json(out))
 }
 
@@ -421,7 +428,16 @@ async fn sync(
         body.message.as_deref(),
     )
     .await?;
+    shared(&s, &c.user, c.project, &out);
     Ok(Json(out))
+}
+
+/// A Sync that moved the project's main goes on to GitHub when the project's link
+/// says so.
+pub fn shared(s: &AppState, user: &Identity, project: Uuid, outcome: &Value) {
+    if outcome["shared"].as_bool() == Some(true) {
+        link::after_sync(s, user, project);
+    }
 }
 
 /// Save without syncing: the changes become a commit in this chat's workspace only.
@@ -454,9 +470,9 @@ async fn finish(
 ) -> Result<Json<Value>, ApiError> {
     let c = chat(&s, &headers, id).await?;
     let pod = c.pod();
-    Ok(Json(
-        finish_chat(&s.store.pool, &pod, &c.user, c.project, id).await?,
-    ))
+    let out = finish_chat(&s.store.pool, &pod, &c.user, c.project, id).await?;
+    shared(&s, &c.user, c.project, &out);
+    Ok(Json(out))
 }
 
 async fn stop(
@@ -679,7 +695,8 @@ async fn undo_commit(
         let bundle = server.revert(&full, &author(&user)).await?;
         match repo::advance(pool, id, user.id, expected.as_deref(), &bundle).await? {
             repo::Advance::Moved { main, commits } => {
-                return Ok(Json(json!({"sha":main,"commits":commits})))
+                link::after_sync(&s, &user, id);
+                return Ok(Json(json!({"sha":main,"commits":commits})));
             }
             repo::Advance::Stale { .. } => continue,
         }

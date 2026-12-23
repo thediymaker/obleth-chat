@@ -125,6 +125,8 @@ actions! {
     CONNECTION_CREATE => "connection.create", Connections;
     CONNECTION_UPDATE => "connection.update", Connections;
     CONNECTION_DELETE => "connection.delete", Connections;
+    GITHUB_APP_SET => "github.app.set", Connections;
+    GITHUB_APP_REMOVED => "github.app.removed", Connections;
     MCP_CHAT_STARTED => "mcp_chat_started", Mcp;
     MCP_MESSAGE_SENT => "mcp_message_sent", Mcp;
     MCP_CHAT_STOPPED => "mcp_chat_stopped", Mcp;

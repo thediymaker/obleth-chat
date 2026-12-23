@@ -3100,7 +3100,7 @@ async fn run_generation(
                     match project.as_ref().filter(|_| researching || syncing) {
                         Some(project) if syncing => {
                             let pod = code::workspace::Pod { sandboxes, sandbox };
-                            code::run_tool(
+                            let ran = code::run_tool(
                                 &s.store.pool,
                                 &pod,
                                 &user,
@@ -3108,7 +3108,11 @@ async fn run_generation(
                                 id,
                                 &call.arguments,
                             )
-                            .await
+                            .await;
+                            if ran.ok && ran.output.starts_with("Synced.") {
+                                code::link::after_sync(&s, &user, project.id);
+                            }
+                            ran
                         }
                         Some(project) => {
                             let ctx = research::tools::Ctx {

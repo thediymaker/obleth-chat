@@ -2,9 +2,10 @@
 
 // GitHub on Settings › Connections. A person connects their GitHub account once and
 // chooses the repositories Chat may use; after that, linking a project, pushing and
-// pulling need no token. Where the server has no GitHub App, or they prefer it, they
-// save a personal access token instead. An administrator sets up the server's GitHub
-// App here: one button, GitHub shows what it is about to create, and they come back.
+// pulling need no token. Before anyone can, an administrator registers this server
+// with GitHub once (GitHub's rule for every site with a Connect button): one button,
+// GitHub shows what it is about to create, and they come back. That registration gives
+// nobody access to anyone's account; each connection is the person's own.
 
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, Check, ChevronRight, ExternalLink, FolderGit2, TriangleAlert } from "lucide-react";
@@ -27,39 +28,6 @@ function More({ label, children }: { label: string; children: React.ReactNode })
       </CollapsibleTrigger>
       <CollapsibleContent className="pt-3">{children}</CollapsibleContent>
     </Collapsible>
-  );
-}
-
-/** Saving a personal access token as the connection. */
-function TokenForm({ onDone }: { onDone?: () => void }) {
-  const queries = useQueryClient();
-  const { busy, error, onSubmit } = useSubmit(async (form, element) => {
-    const view = await api.request<GithubView>("/api/github/token", { method: "PUT", body: { token: String(form.get("github-token") || "").trim() } });
-    queries.setQueryData(githubKey, view);
-    void queries.invalidateQueries({ queryKey: githubKey });
-    element.reset();
-    toast(`GitHub connected as ${view.account?.login}`);
-    onDone?.();
-  });
-  return (
-    <form onSubmit={onSubmit} className="grid max-w-md gap-3">
-      <TextField
-        id="github-token"
-        label="Personal access token"
-        type="password"
-        required
-        autoComplete="off"
-        spellCheck={false}
-        placeholder="github_pat_…"
-        help="Kept encrypted on this server and used only for your pushes and pulls. A fine-grained token needs Contents: read and write on the repositories you link, and Pull requests: read and write to open pull requests."
-      />
-      <FormError message={error} />
-      <div>
-        <Button type="submit" size="sm" variant="outline" disabled={busy}>
-          {busy ? "Checking…" : "Save token"}
-        </Button>
-      </div>
-    </form>
   );
 }
 
@@ -93,26 +61,14 @@ function Account({ view, confirm }: { view: GithubView; confirm: ReturnType<type
         toast(account?.kind === "app" && answer.revoked === false ? "Disconnected. GitHub could not be reached to take back access; you can do that at GitHub under Settings › Applications." : "GitHub disconnected");
       },
     });
+  if (!view.app) return null;
   if (!account)
     return (
-      <div className="grid gap-3">
-        {view.app ? (
-          <div className="flex flex-wrap items-center gap-3 rounded-md border border-dashed p-3">
-            <p className="min-w-0 grow basis-60 text-sm">Not connected. GitHub asks you to sign in and to allow {view.app.name}; you then choose which repositories it may use.</p>
-            <Button size="sm" onClick={go} disabled={busy}>
-              Connect GitHub <ArrowRight />
-            </Button>
-          </div>
-        ) : (
-          <Note>This server has no GitHub App yet, so there is no one-click connection. You can save a token of your own instead.</Note>
-        )}
-        {view.app ? (
-          <More label="Use a personal access token instead">
-            <TokenForm />
-          </More>
-        ) : (
-          <TokenForm />
-        )}
+      <div className="flex flex-wrap items-center gap-3 rounded-md border border-dashed p-3">
+        <p className="min-w-0 grow basis-60 text-sm">Not connected. GitHub asks you to sign in and to allow {view.app.name}; you then choose which repositories it may use.</p>
+        <Button size="sm" onClick={go} disabled={busy}>
+          Connect GitHub <ArrowRight />
+        </Button>
       </div>
     );
   return (
@@ -125,11 +81,9 @@ function Account({ view, confirm }: { view: GithubView; confirm: ReturnType<type
               Your GitHub connection as <strong className="font-medium break-all">{account.login}</strong> has ended. It was taken back at GitHub, went unused for six months, or this server’s GitHub App changed. Connect again to push and pull.
             </span>
           </p>
-          {view.app && (
-            <Button size="sm" onClick={go} disabled={busy}>
-              Connect again <ArrowRight />
-            </Button>
-          )}
+          <Button size="sm" onClick={go} disabled={busy}>
+            Connect again <ArrowRight />
+          </Button>
         </div>
       ) : (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm">
@@ -140,7 +94,7 @@ function Account({ view, confirm }: { view: GithubView; confirm: ReturnType<type
               {account.kind === "token" && <span className="text-muted-foreground"> · with a saved token</span>}
             </span>
           </p>
-          {account.kind === "app" && view.app && (
+          {account.kind === "app" && (
             <Button asChild size="xs" variant="outline">
               <a href={view.app.installUrl}>
                 Choose repositories <ExternalLink />
@@ -149,15 +103,14 @@ function Account({ view, confirm }: { view: GithubView; confirm: ReturnType<type
           )}
         </div>
       )}
-      {account.kind === "app" && account.status === "connected" && <Note>Chat reaches only the repositories you chose for {view.app?.name ?? "the app"} on GitHub. Add or remove them there any time.</Note>}
-      {account.kind === "token" && view.app && account.status === "connected" && (
+      {account.kind === "app" && account.status === "connected" && <Note>Chat reaches only the repositories you chose for {view.app.name} on GitHub. Add or remove them there any time.</Note>}
+      {account.kind === "token" && account.status === "connected" && (
         <div>
           <Button size="xs" variant="outline" onClick={go} disabled={busy}>
             Connect with {view.app.name} instead <ArrowRight />
           </Button>
         </div>
       )}
-      {account.kind === "token" && account.status === "reconnect" && <TokenForm />}
       <div>
         <DangerButton size="xs" onClick={disconnect}>
           Disconnect
@@ -186,10 +139,14 @@ function AppSetup({ view }: { view: GithubView }) {
     <div className="grid gap-4">
       <form onSubmit={create.onSubmit} className="grid gap-3">
         <Note>
-          Chat sends GitHub a description of the app it needs. GitHub shows it to you, you press Create, and you come back here with the app set up. It may read and write the code of the repositories people choose, open pull requests and change workflow files. It gets no webhook, and Chat
-          keeps no private key of it.
+          GitHub wants every site that offers a Connect GitHub button to be registered with it once, as a GitHub App. Do that here: GitHub shows the app, you press Create, and you come back with it set up. After that each person connects their own GitHub account and chooses their own
+          repositories.
         </Note>
-        <TextField id="github-org" label="Organization that owns the app (optional)" placeholder="Your own account" maxLength={39} autoComplete="off" spellCheck={false} className="max-w-md" help="Leave empty to make it under your own GitHub account." />
+        <Note>
+          The registration gives you and other administrators no access to anyone’s GitHub. Chat acts only as the person who connected, on the repositories they chose: it may read and write their code, open pull requests and change workflow files. It gets no webhook, and Chat keeps no
+          private key of the app.
+        </Note>
+        <TextField id="github-org" label="Organization that owns the app (optional)" placeholder="Your own account" maxLength={39} autoComplete="off" spellCheck={false} className="max-w-md" help="Leave empty to make it under your own GitHub account. This only says who can edit or delete the app at GitHub." />
         <CheckField
           id="github-creates"
           checked={creates}
@@ -204,7 +161,7 @@ function AppSetup({ view }: { view: GithubView }) {
           </Button>
         </div>
       </form>
-      <More label="Enter an app made by hand">
+      <More label="Already registered an app at GitHub yourself? Enter it">
         <form onSubmit={manual.onSubmit} className="grid gap-3">
           <Note>
             Register a GitHub App with user authorization, these addresses, no webhook, and the repository permissions Contents (read and write), Metadata (read), Pull requests (read and write) and Workflows (read and write). Allow any account to install it, so people can add it to their own.
@@ -237,11 +194,12 @@ export function GithubSection() {
   const { data: view } = useGithub();
   const queries = useQueryClient();
   const confirm = useConfirm();
-  if (!view?.available) return null;
+  // Until an administrator has registered the server, there is nothing for anyone else here.
+  if (!view?.available || (!view.app && !isAdmin)) return null;
   const remove = () =>
     confirm.ask({
       title: "Remove the GitHub App?",
-      text: "Everyone who connected through it has to connect again once GitHub is set up anew. Projects keep their links, and saved tokens keep working. The app itself stays at GitHub until you delete it there.",
+      text: "Everyone who connected through it has to connect again once GitHub is set up anew. Projects keep their links. The app itself stays at GitHub until you delete it there.",
       label: "Remove",
       cancel: "Keep it",
       action: async () => {
@@ -262,8 +220,8 @@ export function GithubSection() {
       {confirm.element}
       <Account view={view} confirm={confirm} />
       {isAdmin && (
-        <div className="grid gap-3 border-t pt-4">
-          <h3 className="text-md font-medium">GitHub App</h3>
+        <div className={view.app ? "grid gap-3 border-t pt-4" : "grid gap-3"}>
+          <h3 className="text-md font-medium">{view.app ? "This server’s registration at GitHub" : "Set up once for this server"}</h3>
           {view.app ? (
             <>
               <Note>

@@ -41,7 +41,7 @@ test("an administrator makes the GitHub App with one button: Chat's own page tak
 test("an app made by hand is entered with the addresses to register shown", async () => {
   const calls = mockApi((_path, options) => (options.method === "PUT" ? view({ app, setup }) : view({ setup })), { connections: true });
   renderPage(<GithubSection />, { user: { role: "admin" } });
-  await userEvent.click(await screen.findByText("Enter an app made by hand"));
+  await userEvent.click(await screen.findByText("Already registered an app at GitHub yourself? Enter it"));
   expect(await screen.findByLabelText("Callback URL")).toHaveValue("https://chat.example.edu/api/github/callback");
   await userEvent.type(screen.getByLabelText("The app’s address or short name"), "https://github.com/apps/hand-made");
   await userEvent.type(screen.getByLabelText("Client ID"), "Iv1.abc");
@@ -75,13 +75,15 @@ test("someone connected sees who they are, chooses repositories on GitHub, and c
   await waitFor(() => expect(toast).toHaveBeenCalledWith("GitHub disconnected"));
 });
 
-test("without an app, a person saves a token once", async () => {
-  const calls = mockApi((_path, options) => (options.method === "PUT" ? view({ account: { kind: "token", login: "kim", status: "connected" } }) : view()), { connections: true });
-  renderPage(<GithubSection />, { user: { role: "user" } });
-  await userEvent.type(await screen.findByLabelText("Personal access token"), "github_pat_abc123456789");
-  await userEvent.click(screen.getByRole("button", { name: "Save token" }));
-  await waitFor(() => expect(calls.find((c) => c.method === "PUT")).toEqual({ path: "/api/github/token", method: "PUT", body: { token: "github_pat_abc123456789" } }));
-  await waitFor(() => expect(toast).toHaveBeenCalledWith("GitHub connected as kim"));
+test("until the server is registered, only an administrator sees the section, and nobody is asked for a token", async () => {
+  mockApi(() => view({ setup }), { connections: true });
+  const person = renderPage(<GithubSection />, { user: { role: "user" } });
+  await waitFor(() => expect(person.container).toBeEmptyDOMElement());
+  person.unmount();
+  renderPage(<GithubSection />, { user: { role: "admin" } });
+  expect(await screen.findByRole("heading", { name: "Set up once for this server" })).toBeInTheDocument();
+  expect(screen.getByText(/no access to anyone’s GitHub/)).toBeInTheDocument();
+  expect(screen.queryByLabelText("Personal access token")).toBeNull();
 });
 
 test("a connection that ended asks to connect again", async () => {

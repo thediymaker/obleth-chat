@@ -20,6 +20,7 @@ import { ApiError, api } from "@/lib/api";
 import { type CodeLink, type GithubRepository, type GithubView, connectGithub, githubReady, linkSays, needsGithub, useGithub, useGithubRepositories } from "@/lib/code/github";
 import { type CodeOverview, projectCodePath, slug } from "@/lib/code/model";
 import { ago, count } from "@/lib/format";
+import { useSession } from "@/lib/session";
 import { cn } from "@/lib/utils";
 import { codeKeys } from "./export-dialog";
 
@@ -32,14 +33,19 @@ type LinkAnswer = { link: CodeLink | null };
 /** The connect prompt, for someone who has not connected GitHub (or has to again). */
 function ConnectPrompt({ view, again }: { view: GithubView; again?: boolean }) {
   const [busy, setBusy] = useState(false);
+  const { isAdmin } = useSession();
   if (!view.app)
     return (
       <Note>
-        {again ? "Your saved GitHub token no longer works. " : ""}
-        <Link href="/settings/mcp" className="underline underline-offset-2">
-          Save a GitHub token in Settings
-        </Link>{" "}
-        to push and pull.
+        GitHub is not set up on this server yet.{" "}
+        {isAdmin ? (
+          <Link href="/settings/mcp" className="underline underline-offset-2">
+            Set it up once in Settings › Connections
+          </Link>
+        ) : (
+          "An administrator sets it up once"
+        )}
+        ; after that everyone connects their own GitHub account here.
       </Note>
     );
   return (

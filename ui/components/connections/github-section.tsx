@@ -48,17 +48,14 @@ function Account({ view, confirm }: { view: GithubView; confirm: ReturnType<type
   const disconnect = () =>
     confirm.ask({
       title: "Disconnect GitHub?",
-      text:
-        account?.kind === "token"
-          ? "Chat deletes your saved token. The token itself stays valid at GitHub until you remove it there. Projects keep their links; you connect again to push or pull."
-          : "Chat asks GitHub to take back its access to your account and deletes what it kept. Projects keep their links; you connect again to push or pull.",
+      text: "Chat asks GitHub to take back its access to your account and deletes what it kept. Projects keep their links; you connect again to push or pull.",
       label: "Disconnect",
       cancel: "Keep it",
       action: async () => {
         const answer = await api.request<GithubView>("/api/github/account", { method: "DELETE" });
         queries.setQueryData(githubKey, answer);
         void queries.invalidateQueries({ queryKey: githubKey });
-        toast(account?.kind === "app" && answer.revoked === false ? "Disconnected. GitHub could not be reached to take back access; you can do that at GitHub under Settings › Applications." : "GitHub disconnected");
+        toast(answer.revoked === false ? "Disconnected. GitHub could not be reached to take back access; you can do that at GitHub under Settings › Applications." : "GitHub disconnected");
       },
     });
   if (!view.app) return null;
@@ -91,26 +88,16 @@ function Account({ view, confirm }: { view: GithubView; confirm: ReturnType<type
             <Check className="size-3.5 shrink-0 text-success" />
             <span className="min-w-0 break-all">
               Connected as <strong className="font-medium">{account.login}</strong>
-              {account.kind === "token" && <span className="text-muted-foreground"> · with a saved token</span>}
             </span>
           </p>
-          {account.kind === "app" && (
-            <Button asChild size="xs" variant="outline">
-              <a href={view.app.installUrl}>
-                Choose repositories <ExternalLink />
-              </a>
-            </Button>
-          )}
-        </div>
-      )}
-      {account.kind === "app" && account.status === "connected" && <Note>Chat reaches only the repositories you chose for {view.app.name} on GitHub. Add or remove them there any time.</Note>}
-      {account.kind === "token" && account.status === "connected" && (
-        <div>
-          <Button size="xs" variant="outline" onClick={go} disabled={busy}>
-            Connect with {view.app.name} instead <ArrowRight />
+          <Button asChild size="xs" variant="outline">
+            <a href={view.app.installUrl}>
+              Choose repositories <ExternalLink />
+            </a>
           </Button>
         </div>
       )}
+      {account.status === "connected" && <Note>Chat reaches only the repositories you chose for {view.app.name} on GitHub. Add or remove them there any time.</Note>}
       <div>
         <DangerButton size="xs" onClick={disconnect}>
           Disconnect

@@ -748,7 +748,6 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
     assert_eq!(back, format!("/projects/{p}/code?github=connected"));
     let (_, view) = call(&app, "GET", "/api/github", Value::Null, &jen).await;
     assert_eq!(view["account"]["login"], "jen");
-    assert_eq!(view["account"]["kind"], "app");
     assert_eq!(view["account"]["status"], "connected");
     let sealed: Vec<u8> =
         sqlx::query_scalar("SELECT tokens FROM github_accounts WHERE owner_id = $1")
@@ -969,17 +968,9 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
     assert_eq!(status, StatusCode::OK, "{checked}");
     assert_eq!(checked["link"]["repository"], "jen/gaudi-bench");
 
-    // Kim saves a token instead, and pushes as herself.
+    // Nobody can hand Chat a personal token any more: Kim connects her own account
+    // the same way, and pushes as herself.
     let (status, _) = call(
-        &app,
-        "PUT",
-        "/api/github/token",
-        json!({"token":"ghp_gone_0000000000"}),
-        &kim,
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, view) = call(
         &app,
         "PUT",
         "/api/github/token",
@@ -987,11 +978,13 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
         &kim,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{view}");
-    assert_eq!(
-        (&view["account"]["login"], &view["account"]["kind"]),
-        (&json!("kim"), &json!("token"))
+    assert!(
+        status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED,
+        "{status}"
     );
+    connect(&app, &kim, "code-kim", "/settings/mcp").await;
+    let (_, view) = call(&app, "GET", "/api/github", Value::Null, &kim).await;
+    assert_eq!(view["account"]["login"], "kim");
     let (status, pushed) = call(
         &app,
         "POST",
@@ -1198,26 +1191,29 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
     let (_, view) = call(&app, "GET", "/api/github", Value::Null, &jen).await;
     assert_eq!(view["account"]["status"], "reconnect");
 
-    // Removing the app ends the connections made through it, not a saved token:
-    // their tokens are dropped and taken back at GitHub.
+    // Removing the app ends the connections made through it: their tokens are
+    // dropped and taken back at GitHub.
     connect(&app, &jen, "code-jenagain", "/settings/mcp").await;
     let (status, _) = call(&app, "DELETE", "/api/github/app", Value::Null, &kim).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, view) = call(&app, "DELETE", "/api/github/app", Value::Null, &admin).await;
     assert_eq!(status, StatusCode::OK);
     assert!(view["app"].is_null());
-    let (_, view) = call(&app, "GET", "/api/github", Value::Null, &kim).await;
-    assert_eq!(view["account"]["status"], "connected");
-    let (_, view) = call(&app, "GET", "/api/github", Value::Null, &jen).await;
-    assert_eq!(view["account"]["status"], "reconnect");
+    for s in [&jen, &kim] {
+        let (_, view) = call(&app, "GET", "/api/github", Value::Null, s).await;
+        assert_eq!(view["account"]["status"], "reconnect");
+    }
     let kept: Vec<(String, i32)> =
         sqlx::query_as("SELECT kind, OCTET_LENGTH(tokens) FROM github_accounts ORDER BY kind")
             .fetch_all(&pool)
             .await
             .unwrap();
     assert_eq!(kept.len(), 2, "{kept:?}");
-    assert_eq!((kept[0].0.as_str(), kept[0].1), ("app", 0));
-    assert!(kept[1].0 == "token" && kept[1].1 > 0);
+    assert!(
+        kept.iter()
+            .all(|(kind, length)| kind == "app" && *length == 0),
+        "{kept:?}"
+    );
     for _ in 0..100 {
         if hub
             .seen

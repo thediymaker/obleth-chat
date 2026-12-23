@@ -301,7 +301,7 @@ export function LinkDialog({ projectId, name, view, hasCode, open, onOpenChange 
   // What is typed in the search box may be a repository that is not in the list.
   const typed = /^[\w.-]+\/[\w.-]+$/.test(filter.trim()) || /^https:\/\//.test(filter.trim()) ? filter.trim() : "";
   const owners = [repos.data?.login ?? view.account?.login ?? "", ...(repos.data?.accounts ?? []).filter((a) => a.organization).map((a) => a.login)].filter(Boolean);
-  const cannotCreate = view.account?.kind === "app" && view.app && !view.app.createsRepositories;
+  const cannotCreate = view.app && !view.app.createsRepositories;
 
   const submit = useSubmit(async (form) => {
     const branch = String(form.get("code-link-branch") || "").trim();
@@ -371,7 +371,7 @@ export function LinkDialog({ projectId, name, view, hasCode, open, onOpenChange 
             )}
             <Note>
               {repos.data?.more && "Only the most recent are listed; type owner/name for another. "}
-              {view.account?.kind === "app" && view.app ? (
+              {view.app && (
                 <>
                   Missing one?{" "}
                   <a href={view.app.installUrl} className="underline underline-offset-2">
@@ -379,8 +379,6 @@ export function LinkDialog({ projectId, name, view, hasCode, open, onOpenChange 
                   </a>
                   .
                 </>
-              ) : (
-                "Your saved token decides which repositories show here."
               )}
             </Note>
             <TextField id="code-link-branch" label="Branch (optional)" placeholder="The repository’s default branch" maxLength={200} autoComplete="off" spellCheck={false} className="max-w-xs" />

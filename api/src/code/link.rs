@@ -280,12 +280,7 @@ fn refused(said: &str) -> bool {
 
 /// Fetches the linked branch into `repo`. None when GitHub has no such branch yet,
 /// as in a repository that is still empty.
-async fn fetch_tip(
-    repo: &Repo,
-    remote: &Remote,
-    link: &Link,
-    kind: &str,
-) -> Result<Option<String>, ApiError> {
+async fn fetch_tip(repo: &Repo, remote: &Remote, link: &Link) -> Result<Option<String>, ApiError> {
     let refspec = format!("+refs/heads/{}:{TIP}", link.branch);
     let out = remote
         .git(
@@ -320,22 +315,14 @@ async fn fetch_tip(
     Err(if refused(&said) {
         ApiError::bad(format!(
             "GitHub would not let you read {}/{}. {}",
-            link.owner,
-            link.name,
-            reach_hint(kind)
+            link.owner, link.name, REACH_HINT
         ))
     } else {
         ApiError::upstream("Could not reach the repository on GitHub")
     })
 }
 
-fn reach_hint(kind: &str) -> &'static str {
-    if kind == "app" {
-        "Check that your GitHub account can use it, and that this server's GitHub App was given the repository"
-    } else {
-        "Check that your saved token can use it"
-    }
-}
+const REACH_HINT: &str = "Check that your GitHub account can use it, and that this server's GitHub App was given the repository";
 
 /// How the project's main and the branch on GitHub stand to each other.
 struct Seen {
@@ -427,9 +414,7 @@ async fn current(
         403 | 404 => {
             return Err(ApiError::bad(format!(
                 "GitHub would not show you {}/{}. {}",
-                link.owner,
-                link.name,
-                reach_hint(&account.kind)
+                link.owner, link.name, REACH_HINT
             )))
         }
         _ => {
@@ -540,8 +525,7 @@ async fn create(
         403 | 404 => {
             tracing::info!(status, detail = %said["message"].as_str().unwrap_or(""), "GitHub refused to create a repository");
             let app = github::app(s).await?;
-            return Err(ApiError::bad(if account.kind == "app" {
-                match app {
+            return Err(ApiError::bad(match app {
                     Some(app) if !app.creates_repositories => format!(
                         "This server's GitHub App was not given the permission to create repositories. Create {place}/{} on GitHub, give the app access to it, then pick it here",
                         input.name
@@ -549,14 +533,11 @@ async fn create(
                     _ => format!(
                         "GitHub would not let Chat create a repository in {place}. Add this server's GitHub App to that account first, or create the repository on GitHub and pick it here"
                     ),
-                }
-            } else {
-                format!("Your saved token cannot create repositories in {place}")
             }));
         }
         _ => return Err(ApiError::upstream("GitHub could not create the repository")),
     };
-    if account.kind == "app" && find(account, &made.owner, &made.name).await?.is_none() {
+    if find(account, &made.owner, &made.name).await?.is_none() {
         // The installation covers chosen repositories: add this one to them.
         let installation = github::installations(&account.api)
             .await?
@@ -611,7 +592,7 @@ async fn link(
             let found = find(&account, &owner, &name).await?.ok_or_else(|| {
                 ApiError::bad(format!(
                     "GitHub has no repository {owner}/{name} that you can reach from here. {}",
-                    reach_hint(&account.kind)
+                    REACH_HINT
                 ))
             })?;
             (found, false)
@@ -640,7 +621,7 @@ async fn link(
     let remote = Remote::new(&link.owner, &link.name, account.api.token());
     let tip = match created {
         true => None,
-        false => fetch_tip(&repo, &remote, &link, &account.kind).await?,
+        false => fetch_tip(&repo, &remote, &link).await?,
     };
     let seen = compare(&repo, tip).await?;
     if !seen.related {
@@ -745,7 +726,7 @@ async fn check(
     let _turn = RUNNING.acquire().await.map_err(|_| ApiError::internal())?;
     let repo = Repo::load(&mut *pool.acquire().await?, id).await?;
     let remote = Remote::new(&link.owner, &link.name, account.api.token());
-    let tip = fetch_tip(&repo, &remote, &link, &account.kind).await?;
+    let tip = fetch_tip(&repo, &remote, &link).await?;
     let seen = compare(&repo, tip).await?;
     record(pool, id, repo.main.as_deref(), &seen).await?;
     Ok(Json(
@@ -754,16 +735,15 @@ async fn check(
 }
 
 /// What a refused push means, from what git said.
-fn push_refusal(said: &str, link: &Link, kind: &str) -> ApiError {
+fn push_refusal(said: &str, link: &Link) -> ApiError {
     let lower = said.to_lowercase();
     let at = format!("{}/{}", link.owner, link.name);
     if lower.contains("workflow")
         && (lower.contains("refusing to allow") || lower.contains("permission"))
     {
-        ApiError::bad(format!(
-            "GitHub refused the push because it changes files under .github/workflows, and {} may not change workflows",
-            if kind == "app" { "this server's GitHub App" } else { "your saved token" }
-        ))
+        ApiError::bad(
+            "GitHub refused the push because it changes files under .github/workflows, and this server's GitHub App may not change workflows",
+        )
     } else if lower.contains("protected branch")
         || lower.contains("gh006")
         || lower.contains("gh013")
@@ -784,12 +764,7 @@ fn push_refusal(said: &str, link: &Link, kind: &str) -> ApiError {
         .with_code(error::code::GITHUB_BEHIND)
     } else if refused(said) {
         ApiError::bad(format!(
-            "GitHub would not let you push to {at}. {}",
-            if kind == "app" {
-                "Your GitHub account needs write access to it, and this server's GitHub App has to be given the repository"
-            } else {
-                "Your saved token needs write access to its contents"
-            }
+            "GitHub would not let you push to {at}. Your GitHub account needs write access to it, and this server's GitHub App has to be given the repository"
         ))
     } else {
         ApiError::upstream("Could not push to GitHub")
@@ -814,7 +789,7 @@ async fn push_now(
         ));
     };
     let remote = Remote::new(&link.owner, &link.name, account.api.token());
-    let tip = fetch_tip(&repo, &remote, link, &account.kind).await?;
+    let tip = fetch_tip(&repo, &remote, link).await?;
     let seen = compare(&repo, tip).await?;
     if !seen.related {
         return Err(other_history());
@@ -836,7 +811,7 @@ async fn push_now(
         if !out.ok {
             let said = remote.clean(&out.stderr);
             tracing::info!(repository = %format!("{}/{}", link.owner, link.name), said = %said.trim(), "push to GitHub failed");
-            return Err(push_refusal(&said, link, &account.kind));
+            return Err(push_refusal(&said, link));
         }
     }
     sqlx::query("UPDATE project_code_links SET remote_tip = $2, checked_main = $2, ahead = 0, behind = 0, checked_at = NOW(), pushed_at = NOW(), pushed_by = $3, push_error = NULL WHERE project_id = $1")
@@ -907,7 +882,7 @@ async fn pull(
     let turn = RUNNING.acquire().await.map_err(|_| ApiError::internal())?;
     let repo = Repo::load(&mut *pool.acquire().await?, id).await?;
     let remote = Remote::new(&link.owner, &link.name, account.api.token());
-    let tip = fetch_tip(&repo, &remote, &link, &account.kind).await?;
+    let tip = fetch_tip(&repo, &remote, &link).await?;
     let seen = compare(&repo, tip.clone()).await?;
     if !seen.related {
         return Err(other_history());
@@ -1067,7 +1042,7 @@ async fn pull_request(
     if !out.ok {
         let said = remote.clean(&out.stderr);
         tracing::info!(said = %said.trim(), "push of a pull request's branch failed");
-        return Err(push_refusal(&said, &link, &account.kind));
+        return Err(push_refusal(&said, &link));
     }
     drop(repo);
     drop(turn);
@@ -1182,19 +1157,17 @@ mod tests {
         let protected = push_refusal(
             "remote: error: GH006: Protected branch update failed for refs/heads/main.",
             &link,
-            "app",
         );
         assert_eq!(protected.code(), Some(error::code::GITHUB_PROTECTED));
-        let behind = push_refusal(" ! [rejected] main -> main (fetch first)", &link, "app");
+        let behind = push_refusal(" ! [rejected] main -> main (fetch first)", &link);
         assert_eq!(behind.code(), Some(error::code::GITHUB_BEHIND));
         let workflow = push_refusal(
             "refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission",
             &link,
-            "app",
         );
         assert!(workflow.1.contains(".github/workflows"), "{}", workflow.1);
-        let denied = push_refusal("remote: Permission to jen/gaudi.git denied to kim.\nfatal: unable to access: The requested URL returned error: 403", &link, "token");
-        assert!(denied.1.contains("saved token"), "{}", denied.1);
+        let denied = push_refusal("remote: Permission to jen/gaudi.git denied to kim.\nfatal: unable to access: The requested URL returned error: 403", &link);
+        assert!(denied.1.contains("write access"), "{}", denied.1);
         assert_eq!(denied.code(), None);
     }
 

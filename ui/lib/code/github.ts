@@ -12,7 +12,7 @@ export interface GithubView {
   /** Whether this server can keep GitHub connections at all. */
   available: boolean;
   app: { name: string; slug: string; url: string; installUrl: string; createsRepositories: boolean } | null;
-  account: { kind: "app" | "token"; login: string; name?: string | null; status: "connected" | "reconnect"; connectedAt?: string; url?: string } | null;
+  account: { login: string; name?: string | null; status: "connected" | "reconnect"; connectedAt?: string; url?: string } | null;
   /** Only for administrators: the addresses a hand-made app has to carry. */
   setup?: { homepage: string; callbackUrl: string; setupUrl: string };
   /** After Disconnect: whether GitHub took the revocation. */
@@ -35,7 +35,6 @@ export interface GithubRepository {
 /** GET /api/github/repositories */
 export interface GithubRepositories {
   login: string;
-  kind: "app" | "token";
   repositories: GithubRepository[];
   /** The accounts the app was added to. */
   accounts: { id: number; login: string; organization: boolean; all: boolean; manageUrl?: string | null }[];

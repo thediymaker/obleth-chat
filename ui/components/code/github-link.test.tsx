@@ -13,7 +13,7 @@ vi.mock("sonner", () => ({ toast: vi.fn() }));
 vi.mock("next/navigation", () => ({ usePathname: () => "/projects/p1/code", useRouter: () => ({ push: vi.fn() }) }));
 
 const app = { name: "Example Chat Git", slug: "example-chat-git", url: "https://github.com/apps/example-chat-git", installUrl: "https://github.com/apps/example-chat-git/installations/new", createsRepositories: true };
-const connected: GithubView = { available: true, app, account: { kind: "app", login: "jen", status: "connected" } };
+const connected: GithubView = { available: true, app, account: { login: "jen", status: "connected" } };
 const link = (more: Partial<CodeLink> = {}): CodeLink => ({
   repository: "jen/gaudi",
   owner: "jen",
@@ -31,7 +31,6 @@ const link = (more: Partial<CodeLink> = {}): CodeLink => ({
 const overview = (more: Partial<CodeOverview> = {}): CodeOverview => ({ main: { sha: "b".repeat(40), commits: 3, bytes: 10 }, chats: [], exports: [], limits: { bytes: 1 }, ...more });
 const repos = {
   login: "jen",
-  kind: "app",
   more: false,
   accounts: [
     { id: 1, login: "jen", organization: false, all: false },

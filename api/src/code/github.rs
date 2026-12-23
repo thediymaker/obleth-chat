@@ -8,8 +8,7 @@
 //! A person's tokens are sealed with the installation's secret key, bound to them. An
 //! access token of the app lasts eight hours and is renewed with its refresh token,
 //! one replica at a time (the row is locked while GitHub answers). When GitHub
-//! refuses the refresh token the person is asked to connect again. Where no app is
-//! set up, a person can save a personal access token instead, once.
+//! refuses the refresh token the person is asked to connect again.
 
 use crate::audit::{self, Action, Target};
 use crate::{auth::Identity, connections::Connections, error, error::ApiError, AppState};
@@ -266,9 +265,6 @@ impl Tokens {
 /// A connected person, ready to act on GitHub.
 pub(crate) struct Account {
     pub login: String,
-    /// Whether the token is the installation's GitHub App's ("app") or one the
-    /// person saved ("token").
-    pub kind: String,
     pub api: Api,
 }
 
@@ -294,9 +290,9 @@ async fn token_request(app: &App, form: &[(&str, &str)]) -> Result<(u16, Value),
 pub(crate) async fn account(s: &AppState, user: Uuid) -> Result<Account, ApiError> {
     let connections = connections(s)?;
     let again = || connect_first("Your GitHub connection has ended. Connect GitHub again");
-    type Row = (String, String, Vec<u8>, String);
-    let read = |row: Option<Row>| -> Result<(String, String, Tokens), ApiError> {
-        let Some((kind, login, sealed, status)) = row else {
+    type Row = (String, Vec<u8>, String);
+    let read = |row: Option<Row>| -> Result<(String, Tokens), ApiError> {
+        let Some((login, sealed, status)) = row else {
             return Err(connect_first("Connect your GitHub account first"));
         };
         let tokens = connections
@@ -304,22 +300,20 @@ pub(crate) async fn account(s: &AppState, user: Uuid) -> Result<Account, ApiErro
             .and_then(|t| serde_json::from_str::<Tokens>(&t).ok())
             .filter(|t| !t.access.is_empty());
         match (tokens, status.as_str()) {
-            (Some(tokens), "connected") => Ok((kind, login, tokens)),
+            (Some(tokens), "connected") => Ok((login, tokens)),
             _ => Err(again()),
         }
     };
-    const READ: &str =
-        "SELECT kind, login, tokens, status FROM github_accounts WHERE owner_id = $1";
+    const READ: &str = "SELECT login, tokens, status FROM github_accounts WHERE owner_id = $1";
     // Most of the time the token works as it is, and nothing is locked.
     let row: Option<Row> = sqlx::query_as(READ)
         .bind(user)
         .fetch_optional(&s.store.pool)
         .await?;
-    let (kind, login, tokens) = read(row)?;
+    let (login, tokens) = read(row)?;
     if tokens.fresh() {
         return Ok(Account {
             login,
-            kind,
             api: Api::new(&tokens.access),
         });
     }
@@ -330,11 +324,10 @@ pub(crate) async fn account(s: &AppState, user: Uuid) -> Result<Account, ApiErro
         .bind(user)
         .fetch_optional(&mut *tx)
         .await?;
-    let (kind, login, tokens) = read(row)?;
+    let (login, tokens) = read(row)?;
     if tokens.fresh() {
         return Ok(Account {
             login,
-            kind,
             api: Api::new(&tokens.access),
         });
     }
@@ -382,7 +375,6 @@ pub(crate) async fn account(s: &AppState, user: Uuid) -> Result<Account, ApiErro
     tx.commit().await?;
     Ok(Account {
         login,
-        kind,
         api: Api::new(&new.access),
     })
 }
@@ -396,7 +388,6 @@ pub fn router() -> Router<AppState> {
         .route("/api/github/app/created", get(created))
         .route("/api/github/connect", post(connect))
         .route("/api/github/callback", get(callback))
-        .route("/api/github/token", put(save_token))
         .route("/api/github/account", delete(disconnect))
         .route("/api/github/repositories", get(repositories))
 }
@@ -411,13 +402,12 @@ async fn view(s: &AppState, user: &Identity) -> Result<Value, ApiError> {
     let app = app(s).await?;
     type Row = (
         String,
-        String,
         Option<String>,
         String,
         chrono::DateTime<chrono::Utc>,
     );
     let row: Option<Row> = sqlx::query_as(
-        "SELECT kind, login, name, status, connected_at FROM github_accounts WHERE owner_id = $1",
+        "SELECT login, name, status, connected_at FROM github_accounts WHERE owner_id = $1",
     )
     .bind(user.id)
     .fetch_optional(&s.store.pool)
@@ -432,8 +422,8 @@ async fn view(s: &AppState, user: &Identity) -> Result<Value, ApiError> {
             "installUrl": format!("{web}/apps/{}/installations/new", a.slug),
             "createsRepositories": a.creates_repositories,
         })),
-        "account": row.map(|(kind, login, name, status, at)| json!({
-            "kind": kind, "login": login, "name": name, "status": status, "connectedAt": at,
+        "account": row.map(|(login, name, status, at)| json!({
+            "login": login, "name": name, "status": status, "connectedAt": at,
             "url": format!("{web}/{login}"),
         })),
     });
@@ -822,14 +812,15 @@ async fn end_everyone(
     tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
     old: Option<&App>,
 ) -> Result<(), ApiError> {
-    let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
-        "SELECT owner_id, tokens FROM github_accounts WHERE kind = 'app' FOR UPDATE",
+    let rows: Vec<(Uuid, Vec<u8>)> =
+        sqlx::query_as("SELECT owner_id, tokens FROM github_accounts FOR UPDATE")
+            .fetch_all(&mut **tx)
+            .await?;
+    sqlx::query(
+        "UPDATE github_accounts SET status = 'reconnect', tokens = ''::bytea, updated_at = NOW()",
     )
-    .fetch_all(&mut **tx)
+    .execute(&mut **tx)
     .await?;
-    sqlx::query("UPDATE github_accounts SET status = 'reconnect', tokens = ''::bytea, updated_at = NOW() WHERE kind = 'app'")
-        .execute(&mut **tx)
-        .await?;
     let (Some(app), Some(connections)) = (old.cloned(), s.connections.clone()) else {
         return Ok(());
     };
@@ -1081,16 +1072,14 @@ async fn whoami(api: &Api) -> Result<Option<(i64, String, Option<String>)>, ApiE
 async fn save_account(
     s: &AppState,
     user: Uuid,
-    kind: &str,
     who: &(i64, String, Option<String>),
     tokens: &Tokens,
 ) -> Result<(), ApiError> {
     let connections = connections(s)?;
     let saved = serde_json::to_string(tokens).map_err(|_| ApiError::internal())?;
-    sqlx::query("INSERT INTO github_accounts(owner_id,kind,github_id,login,name,tokens) VALUES($1,$2,$3,$4,$5,$6)
-        ON CONFLICT (owner_id) DO UPDATE SET kind=$2, github_id=$3, login=$4, name=$5, tokens=$6, status='connected', connected_at=NOW(), updated_at=NOW()")
+    sqlx::query("INSERT INTO github_accounts(owner_id,kind,github_id,login,name,tokens) VALUES($1,'app',$2,$3,$4,$5)
+        ON CONFLICT (owner_id) DO UPDATE SET kind='app', github_id=$2, login=$3, name=$4, tokens=$5, status='connected', connected_at=NOW(), updated_at=NOW()")
         .bind(user)
-        .bind(kind)
         .bind(who.0)
         .bind(&who.1)
         .bind(&who.2)
@@ -1101,10 +1090,10 @@ async fn save_account(
 }
 
 /// The token a person holds now, to take it back at GitHub when it is replaced.
-async fn held(s: &AppState, user: Uuid) -> Option<(String, String)> {
+async fn held(s: &AppState, user: Uuid) -> Option<String> {
     let connections = s.connections.as_ref()?;
-    let (kind, sealed): (String, Vec<u8>) =
-        sqlx::query_as("SELECT kind, tokens FROM github_accounts WHERE owner_id = $1")
+    let (sealed,): (Vec<u8>,) =
+        sqlx::query_as("SELECT tokens FROM github_accounts WHERE owner_id = $1")
             .bind(user)
             .fetch_optional(&s.store.pool)
             .await
@@ -1112,7 +1101,7 @@ async fn held(s: &AppState, user: Uuid) -> Option<(String, String)> {
             .flatten()?;
     let tokens: Tokens =
         serde_json::from_str(&connections.open_value(&account_aad(user), &sealed)?).ok()?;
-    Some((kind, tokens.access)).filter(|(_, access)| !access.is_empty())
+    Some(tokens.access).filter(|access| !access.is_empty())
 }
 
 /// Takes a token of the app back at GitHub: the one token, or with `grant` the
@@ -1182,66 +1171,22 @@ async fn callback(
         return back(&to, "failed");
     };
     let before = held(&s, user.id).await;
-    if let Err(error) = save_account(&s, user.id, "app", &who, &tokens).await {
+    if let Err(error) = save_account(&s, user.id, &who, &tokens).await {
         tracing::warn!("could not save a GitHub connection: {}", error.1);
         let access = tokens.access.clone();
         tokio::spawn(async move { revoke(&app, &access, false).await });
         return back(&to, "failed");
     }
     // The token this trip replaced is of no more use.
-    if let Some((kind, old)) = before {
-        if kind == "app" && old != tokens.access {
-            tokio::spawn(async move { revoke(&app, &old, false).await });
-        }
+    if let Some(old) = before.filter(|old| *old != tokens.access) {
+        tokio::spawn(async move { revoke(&app, &old, false).await });
     }
     back(&to, "connected")
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TokenInput {
-    token: String,
-}
-
-pub(crate) fn plausible_token(token: &str) -> bool {
-    (10..=400).contains(&token.len()) && !token.chars().any(|c| c.is_whitespace() || c.is_control())
-}
-
-/// Saves a personal access token as the person's GitHub connection, once GitHub has
-/// said whose it is. For servers without a GitHub App, and for people who prefer a
-/// token they scoped themselves.
-async fn save_token(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<TokenInput>,
-) -> Result<Json<Value>, ApiError> {
-    let user = s.auth.require(&headers, true).await?;
-    connections(&s)?;
-    let token = body.token.trim();
-    if !plausible_token(token) {
-        return Err(ApiError::bad("Paste a GitHub token"));
-    }
-    let who = whoami(&Api::new(token))
-        .await?
-        .ok_or_else(|| ApiError::bad("GitHub did not accept that token"))?;
-    let before = held(&s, user.id).await;
-    let tokens = Tokens {
-        access: token.to_owned(),
-        ..Tokens::default()
-    };
-    save_account(&s, user.id, "token", &who, &tokens).await?;
-    if let (Some((kind, old)), Ok(Some(app))) = (before, app(&s).await) {
-        if kind == "app" {
-            tokio::spawn(async move { revoke(&app, &old, true).await });
-        }
-    }
-    Ok(Json(view(&s, &user).await?))
-}
-
 /// Disconnects the person's GitHub account: Chat's authorization is taken back at
 /// GitHub and the tokens are deleted. They are deleted even when GitHub cannot be
-/// reached; the answer says whether GitHub took it. A saved token is only deleted
-/// here: it stays valid at GitHub until the person removes it there.
+/// reached; the answer says whether GitHub took it.
 async fn disconnect(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -1253,8 +1198,7 @@ async fn disconnect(
         .await?;
     let before = held(&s, user.id).await;
     let revoked = match (before, app(&s).await?) {
-        (Some((kind, access)), Some(app)) if kind == "app" => revoke(&app, &access, true).await,
-        (Some((kind, _)), _) if kind == "token" => false,
+        (Some(access), Some(app)) => revoke(&app, &access, true).await,
         _ => true,
     };
     sqlx::query("DELETE FROM github_accounts WHERE owner_id = $1")
@@ -1324,41 +1268,24 @@ async fn repositories(
     let user = s.auth.require(&headers, false).await?;
     let account = account(&s, user.id).await?;
     let mut found: Vec<Value> = Vec::new();
-    let mut accounts: Vec<Value> = Vec::new();
-    let more;
-    if account.kind == "app" {
-        accounts = installations(&account.api).await?;
-        let mut partial = accounts.len() > MAX_INSTALLATIONS;
-        for installation in accounts.iter().take(MAX_INSTALLATIONS) {
-            let id = installation["id"].as_i64().unwrap_or(0);
-            let (status, said) = account
-                .api
-                .get(&format!(
-                    "/user/installations/{id}/repositories?per_page=100"
-                ))
-                .await?;
-            if status != 200 {
-                continue;
-            }
-            let list = said["repositories"].as_array().cloned().unwrap_or_default();
-            partial |= said["total_count"].as_i64().unwrap_or(0) > list.len() as i64;
-            found.extend(list.iter().filter_map(repository_json));
-        }
-        more = partial;
-    } else {
+    let accounts = installations(&account.api).await?;
+    let mut partial = accounts.len() > MAX_INSTALLATIONS;
+    for installation in accounts.iter().take(MAX_INSTALLATIONS) {
+        let id = installation["id"].as_i64().unwrap_or(0);
         let (status, said) = account
             .api
-            .get("/user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member")
+            .get(&format!(
+                "/user/installations/{id}/repositories?per_page=100"
+            ))
             .await?;
-        if status == 401 {
-            return Err(connect_first(
-                "GitHub no longer accepts your saved token. Connect GitHub again",
-            ));
+        if status != 200 {
+            continue;
         }
-        let list = said.as_array().cloned().unwrap_or_default();
-        more = list.len() >= 100;
+        let list = said["repositories"].as_array().cloned().unwrap_or_default();
+        partial |= said["total_count"].as_i64().unwrap_or(0) > list.len() as i64;
         found.extend(list.iter().filter_map(repository_json));
     }
+    let more = partial;
     let needle = q.q.as_deref().map(str::trim).unwrap_or("").to_lowercase();
     if !needle.is_empty() {
         found.retain(|r| {
@@ -1376,7 +1303,6 @@ async fn repositories(
     found.truncate(MAX_LISTED);
     Ok(Json(json!({
         "login": account.login,
-        "kind": account.kind,
         "repositories": found,
         "accounts": accounts,
         "more": more,
@@ -1473,7 +1399,5 @@ mod tests {
     fn logins_and_tokens_are_checked_before_they_reach_github() {
         assert!(valid_login("example-lab"));
         assert!(!valid_login("-x") && !valid_login("a/b") && !valid_login(""));
-        assert!(plausible_token("ghp_testtoken1234567890"));
-        assert!(!plausible_token("short") && !plausible_token("has space in it"));
     }
 }

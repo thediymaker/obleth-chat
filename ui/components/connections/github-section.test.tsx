@@ -64,7 +64,7 @@ test("a person connects with one button and comes back to the page they were on"
 });
 
 test("someone connected sees who they are, chooses repositories on GitHub, and can disconnect", async () => {
-  const connected = view({ app, account: { kind: "app", login: "jen", status: "connected" } });
+  const connected = view({ app, account: { login: "jen", status: "connected" } });
   const calls = mockApi((_path, options) => (options.method === "DELETE" ? { ...view({ app }), revoked: true } : connected), { connections: true });
   renderPage(<GithubSection />, { user: { role: "user" } });
   expect(await screen.findByText("jen")).toBeInTheDocument();
@@ -87,7 +87,7 @@ test("until the server is registered, only an administrator sees the section, an
 });
 
 test("a connection that ended asks to connect again", async () => {
-  mockApi(() => view({ app, account: { kind: "app", login: "jen", status: "reconnect" } }), { connections: true });
+  mockApi(() => view({ app, account: { login: "jen", status: "reconnect" } }), { connections: true });
   renderPage(<GithubSection />, { user: { role: "user" } });
   expect(await screen.findByRole("alert")).toHaveTextContent("has ended");
   expect(screen.getByRole("button", { name: "Connect again" })).toBeInTheDocument();

@@ -449,6 +449,37 @@ async fn a_request_to_remember_is_read_at_once_and_other_chats_wait_until_quiet(
     assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
+/// A reply that holds as many steps as it may still teaches, and goes without the note
+/// of what was learned.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_reply_full_of_steps_still_teaches(pool: PgPool) {
+    let ((state, _, _), _) = fixture_asked(&pool).await;
+    enable(&pool).await;
+    let person = session(&pool, "user").await;
+    let (id, reply) = chat(&pool, person.id, &["I study hydrology"], false).await;
+    sqlx::query("UPDATE messages SET activity = (SELECT jsonb_agg(jsonb_build_object('id', n)) FROM generate_series(1, 200) n) WHERE id = $1")
+        .bind(reply)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(quiet(&state).await, 1);
+    assert!(!contents(&pool, person.id).await.is_empty());
+    let steps: i32 =
+        sqlx::query_scalar("SELECT jsonb_array_length(activity) FROM messages WHERE id = $1")
+            .bind(reply)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(steps, 200);
+    let read: Option<i32> =
+        sqlx::query_scalar("SELECT read_through FROM memory_reads WHERE conversation_id = $1")
+            .bind(id)
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert!(read.is_some_and(|n| n >= 0), "{read:?}");
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn quiet_chats_are_read_without_object_storage(pool: PgPool) {
     let (mut state, _, seen) = fixture(&pool).await;

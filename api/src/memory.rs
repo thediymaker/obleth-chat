@@ -784,13 +784,15 @@ impl Pass<'_> {
         if !items.is_empty() {
             let entry = json!({"id":"memory-learned","kind":"learned","status":"completed",
                 "summary":format!("Memory updated: {}", count(items.len())),"items":items});
+            // A reply whose activity is full keeps its steps and goes without the note.
             sqlx::query(
                 "UPDATE messages SET activity = activity || jsonb_build_array($2::jsonb)
-                 WHERE id = $1 AND conversation_id = $3",
+                 WHERE id = $1 AND conversation_id = $3 AND jsonb_array_length(activity) < $4",
             )
             .bind(reply)
             .bind(entry)
             .bind(conversation)
+            .bind(crate::store::ACTIVITY_MAX as i32)
             .execute(self.pool)
             .await?;
         }

@@ -400,7 +400,7 @@ async fn metrics_endpoint(
     ))
 }
 async fn capabilities(State(s): State<AppState>, headers: HeaderMap) -> Json<Value> {
-    let mut value = json!({"application":"obleth-chat","mode":"connected","liveExecution":s.sandboxes.is_some(),"integrations":{"gateway":{"configured":s.gateway.is_some()},"oidc":{"configured":s.auth.oidc_enabled()},"rag":{"configured":s.knowledge.is_some()},"kubernetes":{"configured":s.sandboxes.is_some()},"slurm":{"configured":false}},"features":{"localAuth":s.auth.password_sign_in(),"durableConversations":true,"streaming":s.gateway.is_some(),"metrics":true,"modelAccess":true,"history":true,"savedPreferences":true,"workspaces":false,"connections":s.connections.is_some(),"clusters":s.connections.as_ref().is_some_and(|c| c.clusters_enabled()),"devices":s.connections.as_ref().is_some_and(|c| c.devices_enabled()),"jobOutput":s.connections.as_ref().is_some_and(|c| c.clusters_enabled() && c.job_output_available()),"autoMode":s.connections.as_ref().is_some_and(|c| c.auto_mode_allowed()),"knowledge":s.knowledge.is_some() && s.gateway.is_some()}});
+    let mut value = json!({"application":"obleth-chat","mode":"connected","liveExecution":s.sandboxes.is_some(),"integrations":{"gateway":{"configured":s.gateway.is_some()},"oidc":{"configured":s.auth.oidc_enabled()},"rag":{"configured":s.knowledge.is_some()},"kubernetes":{"configured":s.sandboxes.is_some()},"slurm":{"configured":false}},"features":{"localAuth":s.auth.password_sign_in(),"durableConversations":true,"streaming":s.gateway.is_some(),"metrics":true,"modelAccess":true,"history":true,"savedPreferences":true,"workspaces":false,"connections":s.connections.is_some(),"clusters":s.connections.as_ref().is_some_and(|c| c.clusters_enabled()),"devices":s.connections.as_ref().is_some_and(|c| c.devices_enabled()),"folders":s.connections.as_ref().is_some_and(|c| c.folders_enabled()),"jobOutput":s.connections.as_ref().is_some_and(|c| c.clusters_enabled() && c.job_output_available()),"autoMode":s.connections.as_ref().is_some_and(|c| c.auto_mode_allowed()),"knowledge":s.knowledge.is_some() && s.gateway.is_some()}});
     value["features"]["memory"] = json!(memory::available(&s).await);
     value["features"]["batches"] = json!(s.gateway.is_some());
     value["features"]["sourceCheck"] = json!(check::available(&s).await);
@@ -794,6 +794,36 @@ pub(crate) enum Started {
     Routine(routines::tools::Run),
 }
 
+/// Whether a turn is one the person sends from the browser and watches, which
+/// alone is offered tools on the person's folders. A routine, an Auto mode nudge, a
+/// script or any token never is.
+pub(crate) fn attended(starter: &Started) -> bool {
+    match starter {
+        Started::Session(_) => true,
+        Started::Token(_) | Started::Alone | Started::Routine(_) => false,
+    }
+}
+
+/// Whether "Allow for this chat" skips the card for this call. For a tool on the
+/// person's folder it counts only in a message sent from the browser while the chat
+/// is not in Auto mode, as it is at this call; that is read with the grant itself,
+/// so a read that fails is no grant (see `folder_granted`).
+async fn chat_granted(
+    s: &AppState,
+    starter: &Started,
+    conversation: Uuid,
+    folder: bool,
+    grant: (Uuid, &str),
+) -> bool {
+    if !folder {
+        return connections::granted(&s.store.pool, conversation, grant).await;
+    }
+    match &s.connections {
+        Some(c) if attended(starter) => c.folder_granted(conversation, grant).await,
+        _ => false,
+    }
+}
+
 /// Starts a turn and its background worker.
 pub(crate) async fn launch_turn(
     s: AppState,
@@ -835,9 +865,18 @@ pub(crate) async fn launch_turn(
     // Connection tools go to every chat whose model may call tools.
     // Without any tool to offer, the model is still told about connections the person
     // has that this chat cannot use yet, so it can say what is missing.
+    // The browser session that sent the message: only its tabs carry out folder calls.
+    let session = match &starter {
+        Started::Session(headers) => s.auth.session_id(headers).await.ok().flatten(),
+        _ => None,
+    };
     let (toolset, unready) = match &s.connections {
         Some(c) if resolved.capabilities.supports_function_calling != Some(false) => {
-            let set = c.toolset(user.id, id).await.with_actions(resolved.actions);
+            let set = c
+                .toolset_in(user.id, id, attended(&starter))
+                .await
+                .with_actions(resolved.actions)
+                .with_session(session);
             if set.is_empty() {
                 (None, set.unready_prompt())
             } else {
@@ -1017,13 +1056,25 @@ fn show_card(
     }
 }
 
-/// Adds a tool step to the activity log, or updates the step just added.
+/// The most steps `record` keeps: one fewer than the messages table takes, which leaves
+/// room for the note on what memory learned from the reply (see memory.rs).
+const STEPS_KEPT: usize = store::ACTIVITY_MAX - 1;
+
+/// Adds a tool step to the activity log, or updates the step just added. A full log
+/// makes room by dropping its oldest step that has ended; one that runs or waits for
+/// the person stays.
 fn record(activity: &mut Vec<Value>, entry: &Value, new: bool) {
     match activity.last_mut() {
         Some(last) if !new => *last = entry.clone(),
         _ => {
-            if activity.len() >= 300 {
-                activity.remove(0);
+            while activity.len() >= STEPS_KEPT {
+                let ended = activity.iter().position(|step| {
+                    !matches!(
+                        step["status"].as_str(),
+                        Some("running" | "awaiting" | "asked")
+                    )
+                });
+                activity.remove(ended.unwrap_or(0));
             }
             activity.push(entry.clone());
         }
@@ -1610,6 +1661,16 @@ async fn run_generation(
     if offers_device {
         tools.push(connections::device::request_definition());
     }
+    // In a message the person sends from the browser, the model can ask for a folder
+    // of theirs, unless they have one: a folder that is off in this chat is named
+    // with what is missing instead.
+    let offers_folder = offers
+        && attended(&starter)
+        && s.connections.as_ref().is_some_and(|c| c.folders_enabled())
+        && !connections::folder::owns_any(&s.store.pool, user.id).await;
+    if offers_folder {
+        tools.push(connections::folder::request_definition());
+    }
     // Long work can be paused at the person's request, with a note to carry on from.
     let offers_pause = workspace.is_some()
         || research_tools
@@ -2163,6 +2224,7 @@ async fn run_generation(
                     && c.name != browser::tools::HANDOFF
                     && c.name != browser::tools::REQUEST
                     && c.name != connections::device::REQUEST
+                    && c.name != connections::folder::REQUEST
                     && c.name != agents::TOOL
                     && c.name != notebook::web::TOOL
                     && !routines::tools::is_tool(&c.name)
@@ -2308,6 +2370,15 @@ async fn run_generation(
                     let card = offers_device
                         .then(|| Ok(connections::device::card_entry(&call.id, &call.arguments)));
                     let shown = connections::device::REQUEST_SHOWN;
+                    let output =
+                        show_card(card, shown, &call.name, &mut asked, &mut activity, &mut tx);
+                    tool_result(&mut payload, &call.id, output);
+                    continue;
+                }
+                if call.name == connections::folder::REQUEST {
+                    let card = offers_folder
+                        .then(|| Ok(connections::folder::card_entry(&call.id, &call.arguments)));
+                    let shown = connections::folder::REQUEST_SHOWN;
                     let output =
                         show_card(card, shown, &call.name, &mut asked, &mut activity, &mut tx);
                     tool_result(&mut payload, &call.id, output);
@@ -2729,16 +2800,27 @@ async fn run_generation(
                 }
                 let connection = toolset.as_ref().and_then(|t| t.find(&call.name));
                 if let (Some(index), Some(set)) = (connection, toolset.as_mut()) {
-                    let mut entry = json!({"id":call.id,"generationId":generation_id,"tool":call.name,"connection":set.connection(index),"summary":set.label(index),"status":"running","startedAt":chrono::Utc::now()});
+                    let mut entry = json!({"id":call.id,"generationId":generation_id,"tool":call.name,"connection":set.connection(index),"summary":set.summary(index, &call.arguments),"status":"running","startedAt":chrono::Utc::now()});
                     if let (Some(entry), Value::Object(about)) =
                         (entry.as_object_mut(), set.describe(index))
                     {
                         entry.extend(about);
                     }
                     record(&mut activity, &entry, true);
+                    // A folder call that breaks its rules or the reply's limits ends
+                    // here: nothing is filed and nobody is asked.
+                    if let Err(error) = set.precheck(index, &call.arguments) {
+                        entry["status"] = json!("error");
+                        entry["detail"] = json!(error);
+                        record(&mut activity, &entry, false);
+                        emit(&mut tx, "tool", entry);
+                        tool_result(&mut payload, &call.id, error);
+                        continue;
+                    }
+                    // Auto mode never covers a change in the person's folders.
                     let auto = match &s.connections {
-                        Some(c) => c.auto(id).await,
-                        None => false,
+                        Some(c) if !set.is_folder(index) => c.auto(id).await,
+                        _ => false,
                     };
                     // A routine's grants skip the card as "Allow for this chat" does,
                     // but never for a change that may destroy or replace what exists.
@@ -2753,12 +2835,23 @@ async fn run_generation(
                     // Nobody watches a routine's run: there a change that may destroy or
                     // replace waits for a person, whatever Auto or a chat grant allow.
                     let unattended = routine.is_some() && replaces;
-                    if set.needs_approval(index)
+                    // A folder change to a file that runs programs, or past the first
+                    // deletes of a reply, shows the card whatever else allows it.
+                    let always = set.always_asks(index, &call.arguments);
+                    let asks = set.needs_approval(index) || set.asks_now(index).await;
+                    if (asks || always)
                         && (unattended
+                            || always
                             || (!auto
                                 && !routine_granted
-                                && !connections::granted(&s.store.pool, id, set.grant(index))
-                                    .await))
+                                && !chat_granted(
+                                    &s,
+                                    &starter,
+                                    id,
+                                    set.is_folder(index),
+                                    set.grant(index),
+                                )
+                                .await))
                     {
                         // What the card shows comes from the code that will carry the
                         // call out; a call it would refuse is refused without asking.
@@ -2803,8 +2896,15 @@ async fn run_generation(
                             record(&mut activity, &entry, false);
                         } else {
                             entry["status"] = json!("awaiting");
-                            entry["detail"] =
-                                json!(connections::arguments_preview(&call.arguments));
+                            // A folder card shows the whole change in its items; the
+                            // arguments are never shown beside it in short.
+                            if !set.is_folder(index) {
+                                entry["detail"] =
+                                    json!(connections::arguments_preview(&call.arguments));
+                            }
+                            if always {
+                                entry["alwaysAsks"] = json!(true);
+                            }
                             entry["change"] = review;
                             // In a routine's run, a change that cannot destroy may be
                             // allowed for the routine from now on.
@@ -2860,6 +2960,7 @@ async fn run_generation(
                             // Answered: the full arguments are not kept with the reply.
                             if let Some(entry) = entry.as_object_mut() {
                                 entry.remove("change");
+                                entry.remove("alwaysAsks");
                             }
                             if decision != connections::Decision::Allow {
                                 entry["status"] = json!("declined");
@@ -2908,6 +3009,27 @@ async fn run_generation(
                         )
                         .await;
                     }
+                    if set.is_folder(index) {
+                        // Filed before any tab sees the step, so a tab never runs a
+                        // copy of the call: it runs what it claims.
+                        if let Err(error) = set.file(index, &call.id, &call.arguments).await {
+                            entry["status"] = json!("error");
+                            entry["detail"] = json!(error);
+                            record(&mut activity, &entry, false);
+                            emit(&mut tx, "tool", entry);
+                            tool_result(&mut payload, &call.id, error);
+                            continue;
+                        }
+                        // Saved so a reloaded page sees the step running too.
+                        let _ = lifecycle::save_activity(
+                            &s.store.pool,
+                            user.id,
+                            id,
+                            generation_id,
+                            &activity,
+                        )
+                        .await;
+                    }
                     emit(&mut tx, "tool", entry.clone());
                     let began = Instant::now();
                     let limit = set.limit(index, &limits);
@@ -2919,6 +3041,7 @@ async fn run_generation(
                             detail: output.clone(),
                             output,
                             card: None,
+                            summary: None,
                         },
                     )
                     .await;
@@ -2927,6 +3050,9 @@ async fn run_generation(
                     }
                     entry["status"] = json!(if outcome.ok { "completed" } else { "error" });
                     entry["detail"] = json!(outcome.detail);
+                    if let Some(summary) = &outcome.summary {
+                        entry["summary"] = json!(summary);
+                    }
                     if let Some(card) = outcome.card {
                         entry["card"] = card;
                     }
@@ -3380,7 +3506,15 @@ async fn run_generation(
                 entry["detail"] = json!("The run stopped here for your say");
             } else if entry["status"] == "running" || entry["status"] == "awaiting" {
                 entry["status"] = json!("error");
-                entry["detail"] = json!("Stopped before this step finished");
+                entry["detail"] = json!(store::STEP_STOPPED);
+                // What a folder change would have written is not kept with the reply.
+                if let Some(entry) = entry
+                    .as_object_mut()
+                    .filter(|e| e.get("service") == Some(&json!("folder")))
+                {
+                    entry.remove("change");
+                    entry.remove("alwaysAsks");
+                }
             }
         }
         let _ =
@@ -3597,8 +3731,57 @@ async fn run_generation(
 }
 
 #[cfg(test)]
+mod started_tests {
+    use super::*;
+
+    /// Only a message the person sends from the browser gets a folder's tools: a
+    /// routine's run, an Auto mode nudge and a token's message never do.
+    #[test]
+    fn only_a_browser_turn_is_attended() {
+        let run = routines::tools::Run {
+            id: Uuid::nil(),
+            routine: Uuid::nil(),
+            name: String::new(),
+            notes: String::new(),
+            last: None,
+            quiet: false,
+            zone: String::new(),
+            card: None,
+            workspace: false,
+        };
+        assert!(attended(&Started::Session(HeaderMap::new())));
+        assert!(!attended(&Started::Token(Uuid::nil())));
+        assert!(!attended(&Started::Alone));
+        assert!(!attended(&Started::Routine(run)));
+    }
+}
+
+#[cfg(test)]
 mod loop_watch_tests {
     use super::*;
+
+    /// The log keeps fewer steps than the messages table takes, and gives up the oldest
+    /// that has ended, never one that runs or waits for the person.
+    #[test]
+    fn a_full_log_drops_its_oldest_step_that_has_ended() {
+        let step = |id: usize, status: &str| json!({"id":id,"status":status});
+        let mut activity = vec![];
+        record(&mut activity, &step(0, "awaiting"), true);
+        record(&mut activity, &step(1, "running"), true);
+        for id in 2..450 {
+            record(&mut activity, &step(id, "running"), true);
+            record(&mut activity, &step(id, "completed"), false);
+            assert!(activity.len() < store::ACTIVITY_MAX);
+            assert_eq!(activity.last(), Some(&step(id, "completed")));
+        }
+        assert_eq!(activity.len(), STEPS_KEPT);
+        assert_eq!(
+            activity[..2],
+            [step(0, "awaiting"), step(1, "running")],
+            "a step under way stays"
+        );
+        assert_eq!(activity[2]["id"], 450 - (STEPS_KEPT - 2));
+    }
 
     #[test]
     fn a_reply_with_only_the_sources_and_memories_chat_added_said_nothing() {

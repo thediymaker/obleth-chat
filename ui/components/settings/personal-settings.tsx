@@ -1,7 +1,8 @@
 "use client";
 
 // Settings › Personal: usage, profile, conversation defaults, the workspace agent,
-// presets, the browser, security, API tokens, appearance, files and favorites.
+// presets, the browser, security, API tokens, appearance, files and
+// favorites.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { File, Plus } from "lucide-react";

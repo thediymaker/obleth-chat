@@ -672,9 +672,13 @@ impl Grants {
     /// false and ends nothing. The provider already refused the token, so it is not
     /// queued for revocation.
     /// `shut_out` says the person's groups no longer let them in at all, which ends the
-    /// tokens of their other single sign-ons too.
+    /// tokens of their other single sign-ons too, as a refused sign-in does.
     async fn end(&self, grant: &GrantRow, reason: &str, shut_out: bool) -> Result<bool, ApiError> {
         let mut tx = self.pool.begin().await?;
+        if shut_out {
+            // The account's row before anything of theirs, as `note_refusal` takes it.
+            crate::store::lock_owner(&mut tx, grant.user_id, crate::store::Require::Any).await?;
+        }
         let ended = sqlx::query("DELETE FROM oidc_grants WHERE id = $1 AND refresh_token = $2")
             .bind(grant.id)
             .bind(&grant.refresh_token)

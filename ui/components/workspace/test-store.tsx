@@ -10,6 +10,8 @@ import { vi } from "vitest";
 import { createBrowserBridge } from "@/lib/browser/bridge";
 import { createCodeBridge } from "@/lib/code/bridge";
 import { createDevicesBridge } from "@/lib/devices/bridge";
+import { createFoldersBridge } from "@/lib/folders/bridge";
+import { memoryStore } from "@/lib/folders/handles";
 import { createWorkspaceBridge } from "@/lib/workspace/bridge";
 import { api } from "@/lib/api";
 
@@ -69,12 +71,15 @@ function makeStore() {
     browser: null as unknown as ReturnType<typeof createBrowserBridge>,
     code: null as unknown as ReturnType<typeof createCodeBridge>,
     devices: null as unknown as ReturnType<typeof createDevicesBridge>,
+    folders: null as unknown as ReturnType<typeof createFoldersBridge>,
   };
   const context = { api, enabled: () => true, changed: () => store.emit(), showTab: (id: string, tab: string) => store.showTab(id, tab) };
   store.workspace = createWorkspaceBridge({ ...context, viewing: () => false, toast: () => {} });
   store.browser = createBrowserBridge(context);
   store.code = createCodeBridge({ api, toast: () => {} });
   store.devices = createDevicesBridge({ api, enabled: () => true, changed: () => store.emit(), serial: null });
+  // Handles in memory, no other tabs, and a browser that cannot open folders unless a test says so.
+  store.folders = createFoldersBridge({ api, enabled: () => true, changed: () => store.emit(), store: memoryStore(), support: () => "missing", channel: () => null });
   return store;
 }
 

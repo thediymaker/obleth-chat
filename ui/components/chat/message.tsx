@@ -8,6 +8,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "rea
 import { BrandLogo } from "@/components/brand";
 import { BrowserCard } from "@/components/browser/browser-card";
 import { DeviceCard } from "@/components/devices/device-card";
+import { FolderRequestCard } from "@/components/folders/folder-request-card";
 import { MessageActivity } from "@/components/workspace/message-activity";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
@@ -541,6 +542,7 @@ export const MessageView = memo(
               <CompareCard m={m} />
               <BrowserCard m={m} index={index} isLast={isLast} streaming={store.streaming} />
               <DeviceCard m={m} index={index} isLast={isLast} streaming={store.streaming} />
+              <FolderRequestCard m={m} index={index} isLast={isLast} streaming={store.streaming} />
             </>
           )}
           {work && <TurnAfter m={m} />}

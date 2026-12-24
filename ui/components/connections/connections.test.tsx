@@ -5,7 +5,7 @@ import { mockApi, renderPage } from "@/components/manage/test-utils";
 import { ApiError } from "@/lib/api";
 import { applyToolsDraft, resetToolsDraft, startAutoDraft } from "@/lib/chat/tools-draft";
 import { ToolsButton } from "./chat-tools";
-import { addedMessage, connectionBody, type Connection } from "./connections";
+import { addedMessage, connectionBody, isFolder, KINDS, kindOf, TOKEN_HELP, type Connection } from "./connections";
 import { McpServersPage } from "./mcp-page";
 
 vi.mock("@/lib/session", () => import("@/components/manage/test-utils"));
@@ -27,6 +27,7 @@ const server = (more: Partial<Connection> = {}): Connection => ({
   ],
   ...more,
 });
+const folderTools = (n: number) => ["list", "read", "search", "edit", "write", "move", "delete"].slice(0, n).map((name, i) => ({ name, readOnly: i < 3 }));
 const form = (values: Record<string, string>) => {
   const f = new FormData();
   for (const [k, v] of Object.entries(values)) f.set(k, v);
@@ -118,5 +119,37 @@ test("a new chat keeps its tool choices until it exists, then stores them", asyn
     { path: "/api/conversations/chat9/connections", method: "PATCH", body: { auto: true } },
   ]);
   startAutoDraft();
+  resetToolsDraft();
+});
+
+test("a folder is its own kind, listed in the chat's tools with its icon, beside a link to Folders, and the Auto note says its changes still ask", async () => {
+  const thesis = server({ id: "f1", kind: "folder", name: "thesis", url: "browser://folder", mode: "change", folder: "thesis", tools: folderTools(7) });
+  const loose = server({ id: "f2", kind: "folder", name: "plots", url: "browser://folder", mode: "change", folder: "plots", confirmActions: false, tools: folderTools(7) });
+  const readOnly = server({ id: "f3", kind: "folder", name: "papers", url: "browser://folder", mode: "read", folder: "papers", tools: folderTools(3) });
+  expect(kindOf(thesis)).toBe("folder");
+  expect(isFolder(thesis)).toBe(true);
+  expect(isFolder(server())).toBe(false);
+  expect(KINDS.folder.label).toBe("Folder");
+  expect(KINDS.folder.about).toBe("A folder on your computer, opened through this browser: list, read and search its files, and change them when you allow it.");
+  expect(TOKEN_HELP.folder).toBe("");
+  const note = /Every tool runs without asking/;
+  const chooser = async (list: Connection[]) => {
+    resetToolsDraft();
+    mockApi(() => ({ connections: list }), { connections: true, devices: true, folders: true, autoMode: true });
+    const page = renderPage(<ToolsButton chatId={null} />);
+    await userEvent.click(await screen.findByRole("button", { name: `Tools: ${list.length} of ${list.length} on` }));
+    return page;
+  };
+  let page = await chooser([server(), thesis]);
+  expect(screen.getByText("The model can use the clusters, devices, folders, Globus and MCP servers that are on. Changes apply from the next message.")).toBeInTheDocument();
+  const row = screen.getByRole("switch", { name: "Use thesis in this chat" }).parentElement!;
+  expect(row.querySelector("svg.lucide-folder-open")).not.toBeNull();
+  expect(screen.getByRole("link", { name: "Folders" })).toHaveAttribute("href", "/folders");
+  expect(screen.getAllByRole("link").map((a) => a.textContent)).toEqual(["Devices", "Folders", "Connections"]);
+  expect(screen.getByText(note).textContent).toMatch(/you won’t be watching\. Changes in your folders still ask\.$/);
+  page.unmount();
+  // A folder whose changes run without asking adds nothing, nor does one set to Read.
+  await chooser([server(), loose, readOnly]);
+  expect(screen.getByText(note).textContent).toMatch(/you won’t be watching\.$/);
   resetToolsDraft();
 });

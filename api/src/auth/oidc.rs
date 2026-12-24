@@ -776,7 +776,7 @@ async fn resume_sign_in(
 
 /// Records a refused sign-in for administrators, and when the required-groups rule
 /// refuses someone who has an account here, ends that account's single sign-on
-/// sessions with the API tokens made in them: the provider has just said, in a
+/// sessions and every API token made with single sign-on: the provider has just said, in a
 /// verified token, that they are not listed. A missing claim counts, since some
 /// providers leave it out for a person in no group. Sessions that began with a
 /// password are another credential and stay.
@@ -798,6 +798,9 @@ async fn note_refusal(auth: &Auth, issuer: &str, refusal: &Refusal) -> Result<()
     let (mut ended, mut tokens_ended) = (0, 0);
     // Only the rule's refusals name the claim it read.
     if let (Some(user), true) = (user, refusal.claim.is_some()) {
+        // The account's row first, as every other change to a person's sign-ins
+        // takes it.
+        crate::store::lock_owner(&mut tx, user, crate::store::Require::Any).await?;
         ended = sqlx::query("DELETE FROM auth_sessions WHERE user_id = $1 AND single_sign_on")
             .bind(user)
             .execute(&mut *tx)

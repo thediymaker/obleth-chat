@@ -148,3 +148,42 @@ test("a gateway's tool step in the thinking reads as words, never as its raw arg
   expect(readableReasoning(reasoning)).toBe("Let me make the picture.\n\n🔎 Making an image\n\n");
   expect(gist(readableReasoning(reasoning).trim().split(/\n\s*\n/).at(-1))).toBe("🔎 Making an image");
 });
+
+test("a folder change is read strictly: a diff that does not add up is marked, never dropped", () => {
+  const diff = { added: 1, removed: 1, lines: [[" ", "We measured"], ["-", "a 4% gain"], ["+", "a 4.2% gain"]] };
+  const folder = (items: unknown) => changeOf({ service: "folder", action: "edit", change: { items, arguments: [] } })!;
+  const edit = folder([{ verb: "Edit", what: "chapters/ch2.tex", facts: [], diff }]);
+  expect(edit.items).toEqual([{ verb: "Edit", what: "chapters/ch2.tex", where: undefined, facts: [], diff }]);
+  expect(folder([{ verb: "Create", what: "notes.md", facts: [], bytes: 3, diff: { added: 1, removed: 0, lines: [["+", "abc"]] } }]).items[0].malformed).toBeUndefined();
+  expect(folder([{ verb: "Move", what: "a.tex", facts: [["To", "old/a.tex"]] }]).items[0].malformed).toBeUndefined();
+  expect(folder([{ verb: "Delete", what: "draft.tex", facts: [["Deleted", "for good, not to the trash"]] }]).items[0].malformed).toBeUndefined();
+  // An edit with no changed line hides what it does; a new empty file has nothing to show.
+  expect(folder([{ verb: "Edit", what: "run.sh", facts: [], diff: { added: 0, removed: 0, lines: [[" ", "# "]] } }]).items[0].malformed).toBe(true);
+  expect(folder([{ verb: "Create", what: "empty.md", facts: [], bytes: 0, diff: { added: 0, removed: 0, lines: [] } }]).items[0].malformed).toBeUndefined();
+  const marked = (items: unknown) => folder(items).items.map((i) => i.malformed === true);
+  // Counts that disagree with the lines, a sign other than " ", "-" or "+", a line that is not text.
+  expect(marked([{ verb: "Edit", what: "a", facts: [], diff: { ...diff, added: 2 } }])).toEqual([true]);
+  expect(marked([{ verb: "Edit", what: "a", facts: [], diff: { added: 0, removed: 0, lines: [["*", "x"]] } }])).toEqual([true]);
+  expect(marked([{ verb: "Edit", what: "a", facts: [], diff: { added: 1, removed: 0, lines: [["+", 3]] } }])).toEqual([true]);
+  expect(marked([{ verb: "Edit", what: "a", facts: [], diff: { added: 1, removed: 0, lines: [["+", "x", "y"]] } }])).toEqual([true]);
+  // What writes text needs its diff (and, for a file, its size); a move needs exactly its To.
+  expect(marked([{ verb: "Edit", what: "a", facts: [] }])).toEqual([true]);
+  expect(marked([{ verb: "Replace", what: "a", facts: [["Replaces", "the whole file"]], diff: { added: 0, removed: 0, lines: [] } }])).toEqual([true]);
+  expect(marked([{ verb: "Move", what: "a", facts: [] }])).toEqual([true]);
+  expect(marked([{ verb: "Move", what: "a", facts: [["To", "b"], ["Also", "c"]] }])).toEqual([true]);
+  expect(marked([{ verb: "Run", what: "a", facts: [] }])).toEqual([true]);
+  // A fact that is not a pair of text is not left out: the item is marked.
+  expect(marked([{ verb: "Delete", what: "a", facts: [["Deleted", "for good"], ["x"]] }])).toEqual([true]);
+  // An item that is not an object marks the whole change, as does none at all.
+  expect(marked([{ verb: "Delete", what: "a", facts: [] }, "x"])).toEqual([true]);
+  expect(marked([])).toEqual([true]);
+  // Another service's change is read as before.
+  expect(changeOf({ service: "kubernetes", change: { items: [{ verb: "Apply", what: "Pod/p", facts: [] }], arguments: [] } })!.items[0].malformed).toBeUndefined();
+});
+
+test("the live headline never names a folder change it cannot show", () => {
+  const reply = (change: unknown): Message => ({ role: "assistant", content: "", status: "streaming", activity: [{ id: "call_1", tool: "thesis__edit", service: "folder", summary: "thesis · edit chapters/ch2.tex", status: "awaiting", change }] as never });
+  const head = (m: Message) => runState(m, workOf(m)).headline;
+  expect(head(reply({ items: [{ verb: "Edit", what: "chapters/ch2.tex", facts: [], diff: { added: 1, removed: 0, lines: [["+", "b"]] } }], arguments: [] }))).toBe("Waiting for you: edit chapters/ch2.tex");
+  expect(head(reply({ items: [{ verb: "Edit", what: "x", facts: [] }], arguments: [] }))).toBe("Waiting for you: thesis · edit chapters/ch2.tex");
+});

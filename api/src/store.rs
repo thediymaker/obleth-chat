@@ -88,6 +88,11 @@ pub fn shareable_settings(settings: &Value) -> Value {
     )
 }
 
+/// The most entries the messages table takes in a reply's activity.
+pub const ACTIVITY_MAX: usize = 200;
+/// What a step says that was running or waiting when its reply ended.
+pub const STEP_STOPPED: &str = "Stopped before this step finished";
+
 /// The kinds of activity entry that only a chat's owner sees: what Chat recalled
 /// from, or added to, the owner's memory while answering. Everything else in a
 /// reply's activity (tool steps, sources, notes) is part of the conversation.
@@ -1190,6 +1195,8 @@ async fn recover_expired_in(
     owner: Uuid,
 ) -> Result<u64, ApiError> {
     // A reply the person stopped is recorded as stopped, so Auto mode leaves it alone.
+    // A folder change that waited for the person ends with the reply, and the text it
+    // would have written is not kept.
     let result = sqlx::query(
         "WITH old AS (
            SELECT id, generation_cancel_requested AS stopped FROM conversations
@@ -1202,11 +1209,17 @@ async fn recover_expired_in(
            RETURNING c.id, old.stopped
          )
          UPDATE messages SET status = 'interrupted', error_message = CASE WHEN expired.stopped THEN $2
-             ELSE 'The response was interrupted when its generation lease expired. You can retry it.' END FROM expired
+             ELSE 'The response was interrupted when its generation lease expired. You can retry it.' END,
+           activity = CASE WHEN activity @> '[{\"service\":\"folder\",\"status\":\"awaiting\"}]' THEN (
+             SELECT jsonb_agg(CASE WHEN step->>'service' = 'folder' AND step->>'status' = 'awaiting'
+                      THEN (step - 'change' - 'alwaysAsks') || jsonb_build_object('status', 'error', 'detail', $3::text)
+                      ELSE step END ORDER BY position)
+             FROM jsonb_array_elements(activity) WITH ORDINALITY steps(step, position)) ELSE activity END FROM expired
          WHERE messages.conversation_id = expired.id AND messages.status = 'pending'",
     )
     .bind(owner)
     .bind(crate::lifecycle::TurnEnd::Stopped.message().as_ref())
+    .bind(STEP_STOPPED)
     .execute(&mut **tx)
     .await?;
     crate::operations::recover_in(tx, owner).await?;

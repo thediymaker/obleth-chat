@@ -278,8 +278,9 @@ pub async fn grant_in(
             .bind(owner)
             .fetch_one(&mut **tx)
             .await?;
+    // A folder's tools are never offered to a routine, so never allowed for one.
     let usable: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM connections WHERE id=$1 AND (owner_id=$2 OR owner_id IS NULL))",
+        "SELECT EXISTS(SELECT 1 FROM connections WHERE id=$1 AND (owner_id=$2 OR owner_id IS NULL) AND kind<>'folder')",
     )
     .bind(connection)
     .bind(owner)

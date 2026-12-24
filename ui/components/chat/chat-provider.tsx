@@ -9,6 +9,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { usePathname, useRouter } from "next/navigation";
 import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
+import { folderConnection, isFolder, useConnections } from "@/components/connections/connections";
 import { api } from "@/lib/api";
 import { ChatStore, routeOf } from "@/lib/chat/store";
 import type { Conversation, ModelInfo, Preset } from "@/lib/chat/types";
@@ -30,7 +31,7 @@ const summary = (c: Conversation): ConversationSummary => {
 export function ChatProvider({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const queries = useQueryClient();
-  const { isAdmin } = useSession();
+  const { isAdmin, phase, user } = useSession();
   const routerRef = useRef(router);
   routerRef.current = router;
   const [store] = useState(
@@ -65,15 +66,31 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     };
     window.addEventListener("pagehide", leave);
     const unhook = onBeforeSignOut(() => store.leaveOpenTemporary());
+    // Folders opened in this browser are forgotten in every tab before the session ends.
+    const unhookFolders = onBeforeSignOut(() => store.folders.forgetAll());
     const fresh = () => store.newChat();
     window.addEventListener(NEW_CHAT_EVENT, fresh);
     return () => {
       window.removeEventListener("pagehide", leave);
       window.removeEventListener(NEW_CHAT_EVENT, fresh);
       unhook();
+      unhookFolders();
       store.dispose();
     };
   }, [store]);
+
+  // Folders kept in this browser belong to the person signed in: another person's go. This
+  // is mounted only while someone is; the layout forgets them when a session has ended.
+  const userId = phase === "ready" ? (user?.id ?? null) : undefined;
+  useEffect(() => {
+    if (userId !== undefined) void store.folders.setUser(userId);
+  }, [store, userId]);
+
+  // The folders bridge knows the person's folder connections, and loads their stored folders.
+  const connections = useConnections().data;
+  useEffect(() => {
+    if (connections && userId) void store.folders.known(connections.filter(isFolder).map(folderConnection));
+  }, [store, connections, userId]);
 
   const path = usePathname();
   useEffect(() => {

@@ -8,7 +8,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { toast } from "sonner";
-import { KINDS, type Connection } from "@/components/connections/connections";
+import { isFolder, KINDS, type Connection } from "@/components/connections/connections";
 import { useCollections } from "@/components/knowledge/api";
 import { CheckField, Columns, Field, FormActions, FormDialog, FormError, Note, SelectField, TextAreaField, TextField, useSubmit } from "@/components/manage/kit";
 import { Button } from "@/components/ui/button";
@@ -28,7 +28,8 @@ const KIND_OPTIONS: [ScheduleKind, string][] = [
 function useConnections(on: boolean) {
   return useQuery({
     queryKey: ["routines", "connections"],
-    queryFn: async () => ((await api.request<{ connections?: Connection[] }>("/api/connections")).connections ?? []).filter((c) => c.active),
+    // A folder's tools are never offered to an unattended run.
+    queryFn: async () => ((await api.request<{ connections?: Connection[] }>("/api/connections")).connections ?? []).filter((c) => c.active && !isFolder(c)),
     enabled: on,
   });
 }

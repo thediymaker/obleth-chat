@@ -55,7 +55,7 @@ obleth-chat runs on your own servers in front of [obleth](https://github.com/the
     </td>
     <td width="50%" valign="top">
       <h3>Connections</h3>
-      MCP servers, Slurm clusters, Kubernetes clusters and Globus become tools, acting as your own account. Anything that changes state waits for you to Allow or Deny it.
+      MCP servers, Slurm clusters, Kubernetes clusters and Globus become tools, acting as your own account. A folder on your computer, opened in Chrome or Edge, can be listed, read and searched, and changed when you allow it. Anything that changes state waits for you to Allow or Deny it.
       <br><a href="https://www.obleth.com/docs/chat/connections">Connections →</a>
     </td>
   </tr>
@@ -209,6 +209,10 @@ volumes:
 ```
 
 Recreate the container after adding the mounts. Subsequent branding edits only need a browser reload. Keep image URLs local to the app, for example `./assets/custom/logo-light.svg`; externally hosted images are not supported by the site's security policy.
+
+## A folder of yours in a chat
+
+Under **Compute › Folders** a person adds a folder from their computer in Chrome or Edge; a Chat tab where it is open lists, reads and searches its text files for the model, and changes them when the person allows it. Nothing in the folder runs, and Chat learns only its name.
 
 ## Repository
 

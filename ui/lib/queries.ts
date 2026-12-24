@@ -36,6 +36,8 @@ export interface Capabilities {
     connections?: boolean;
     clusters?: boolean;
     devices?: boolean;
+    /** Folders on the person's computer, opened through the browser; follows devices. */
+    folders?: boolean;
     autoMode?: boolean;
     history?: boolean;
     [feature: string]: boolean | undefined;

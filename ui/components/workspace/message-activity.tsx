@@ -8,8 +8,9 @@ import { ChevronDown, Orbit, Shield, Terminal } from "lucide-react";
 import { useChatStore } from "@/components/chat/chat-provider";
 import type { ActivityEntry, Message } from "@/lib/chat/types";
 import { NamedIcon } from "@/components/chat/icon";
+import { FolderChange, folderChangeOf, folderForChat, visibleText } from "@/components/chat/folder-change";
 
-const HIDDEN_KINDS = new Set(["sources", "thought", "saved", "recalled", "learned", "question", "workspace", "research", "project", "browser-request", "browser-handoff", "device-request"]);
+const HIDDEN_KINDS = new Set(["sources", "thought", "saved", "recalled", "learned", "question", "workspace", "research", "project", "browser-request", "browser-handoff", "device-request", "folder-request"]);
 const TOOL_ICONS: Record<string, string> = { sync_code: "branch", write_file: "edit", edit_file: "edit", read_file: "file", list_files: "grid", run_command: "terminal", start_server: "play", server_logs: "file", check_preview: "monitor", pause_work: "pause", paper_read: "file", paper_edit: "edit", paper_write: "edit" };
 const STEP_STATE: Record<string, string> = { running: "Running…", awaiting: "Needs your answer", error: "Failed", declined: "Declined" };
 
@@ -19,17 +20,21 @@ export const activitySteps = (m: Message) =>
 function Step({ s }: { s: ActivityEntry }) {
   const store = useChatStore();
   const time = STEP_STATE[s.status || ""] || (s.durationMs != null ? `${(s.durationMs / 1000).toFixed(1)}s` : "");
+  const folder = s.service === "folder";
+  // A folder change is allowed only as shown in full; one that always asks is never allowed for the whole chat.
+  const decisions = folder && folderChangeOf(s).malformed ? (["deny"] as const) : (["allow", "chat", "deny"] as const).filter((d) => d !== "chat" || s.alwaysAsks !== true);
   return (
     <li className="flex gap-2 py-1">
-      <NamedIcon name={s.connection ? "link" : TOOL_ICONS[s.tool || ""] || "terminal"} className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+      <NamedIcon name={folder ? "folder" : s.connection ? "link" : TOOL_ICONS[s.tool || ""] || "terminal"} className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
       <div className="min-w-0 flex-1 text-md">
-        <span>{s.summary}</span>
-        {s.detail && s.status !== "running" && <pre className="mt-1 max-h-48 overflow-auto rounded bg-code px-2 py-1 font-mono text-[12px] whitespace-pre-wrap">{s.detail}</pre>}
+        <span>{folder ? visibleText(String(s.summary || "")) : s.summary}</span>
+        {s.detail && s.status !== "running" && !(folder && s.status === "awaiting") && <pre className="mt-1 max-h-48 overflow-auto rounded bg-code px-2 py-1 font-mono text-[12px] whitespace-pre-wrap">{s.detail}</pre>}
+        {folder && s.status === "awaiting" && <FolderChange s={s} compact />}
         {s.status === "awaiting" && (
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-sm">
             <span className="flex-1">{s.question || `Allow ${s.connection || "this tool"} to run this?`}</span>
-            {(["allow", "chat", "deny"] as const).map((d) => (
-              <button key={d} type="button" className="rounded-md border px-2 py-0.5" title={d === "chat" ? `Run ${s.summary} without asking for the rest of this chat` : undefined} onClick={() => store.decide(s.id!, d, s.generationId)}>
+            {decisions.map((d) => (
+              <button key={d} type="button" className="rounded-md border px-2 py-0.5" title={d === "chat" ? folderForChat(s) || `Run ${s.summary} without asking for the rest of this chat` : undefined} onClick={() => store.decide(s.id!, d, s.generationId)}>
                 {d === "allow" ? (s.question ? "Allow once" : "Allow") : d === "chat" ? s.remember || "Allow for this chat" : "Deny"}
               </button>
             ))}

@@ -9,6 +9,7 @@ use crate::error::ApiError;
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use serde::Deserialize;
@@ -55,7 +56,7 @@ pub fn card_entry(call_id: &str, arguments: &str) -> Value {
     json!({"id":call_id,"kind":"device-request","tool":REQUEST,"status":"asked","summary":"Asked for a device","reason":text("reason", 240),"name":text("name", 40)})
 }
 
-fn tool(
+pub(super) fn tool(
     name: &str,
     title: &str,
     description: &str,
@@ -289,44 +290,191 @@ pub async fn run(
     tool: &str,
     arguments: &Value,
 ) -> Result<(bool, String), String> {
+    file(
+        pool,
+        owner,
+        conversation,
+        generation,
+        connection,
+        call,
+        tool,
+        arguments,
+        None,
+    )
+    .await
+    .map_err(|e| match e {
+        NotFiled::Failed => NOT_SENT,
+        NotFiled::Dropped | NotFiled::SignedOut => DROPPED,
+    })?;
+    match wait(pool, generation, call, false, CALL_WAIT).await {
+        Waited::Done(ok, output, _) => Ok((ok, output)),
+        Waited::Dropped => Err(DROPPED.into()),
+        Waited::TimedOut | Waited::Lapsed | Waited::SetToRead => Err("No browser carried this out within 10 minutes. The device must be attached in the browser tab that shows this chat.".into()),
+    }
+}
+
+/// What the step says when a call's row is gone: the chat, the connection or the
+/// browser session ended.
+pub const DROPPED: &str = "The call was dropped";
+/// What the step says when the database did not take a call.
+pub const NOT_SENT: &str = "The call could not be sent to the browser";
+
+/// Why a call was not filed.
+#[derive(Debug, PartialEq)]
+pub enum NotFiled {
+    /// The browser session that sent the message was signed out.
+    SignedOut,
+    /// The chat or the connection is gone.
+    Dropped,
+    /// The database failed. The log has its error: neither the step nor the model does.
+    Failed,
+}
+
+/// Files one call for the browser. `session`: the browser session that sent the
+/// message, for a folder call, which only that session's tabs may claim. A call
+/// filed again under the same id starts over, unclaimed.
+#[allow(clippy::too_many_arguments)]
+pub async fn file(
+    pool: &PgPool,
+    owner: Uuid,
+    conversation: Uuid,
+    generation: Uuid,
+    connection: Uuid,
+    call: &str,
+    tool: &str,
+    arguments: &Value,
+    session: Option<Uuid>,
+) -> Result<(), NotFiled> {
     let _ = sqlx::query("DELETE FROM device_calls WHERE created_at < NOW() - INTERVAL '1 day'")
         .execute(pool)
         .await;
-    sqlx::query("INSERT INTO device_calls(generation_id,call_id,conversation_id,owner_id,connection_id,tool_name,arguments) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (generation_id,call_id) DO UPDATE SET ok=NULL,output=NULL,detail=NULL,connection_id=EXCLUDED.connection_id,tool_name=EXCLUDED.tool_name,arguments=EXCLUDED.arguments,created_at=NOW()")
-        .bind(generation).bind(call).bind(conversation).bind(owner).bind(connection).bind(tool).bind(arguments)
-        .execute(pool).await.map_err(|e| format!("The call could not be sent to the browser: {e}"))?;
-    let deadline = tokio::time::Instant::now() + CALL_WAIT;
-    while tokio::time::Instant::now() < deadline {
-        let done: Result<Option<(Option<bool>, Option<String>)>, _> = sqlx::query_as(
-            "SELECT ok, output FROM device_calls WHERE generation_id=$1 AND call_id=$2",
+    sqlx::query("INSERT INTO device_calls(generation_id,call_id,conversation_id,owner_id,connection_id,tool_name,arguments,session_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (generation_id,call_id) DO UPDATE SET ok=NULL,output=NULL,detail=NULL,connection_id=EXCLUDED.connection_id,tool_name=EXCLUDED.tool_name,arguments=EXCLUDED.arguments,session_id=EXCLUDED.session_id,claimed_by=NULL,claimed_at=NULL,created_at=NOW()")
+        .bind(generation).bind(call).bind(conversation).bind(owner).bind(connection).bind(tool).bind(arguments).bind(session)
+        .execute(pool).await.map_err(|e| match e.as_database_error() {
+            Some(db) if db.is_foreign_key_violation() => {
+                match db.constraint() {
+                    Some("device_calls_session_id_fkey") => NotFiled::SignedOut,
+                    _ => NotFiled::Dropped,
+                }
+            }
+            _ => {
+                tracing::error!("a call could not be filed for the browser: {e}");
+                NotFiled::Failed
+            }
+        })?;
+    Ok(())
+}
+
+/// How a filed call ended.
+#[derive(Debug, PartialEq)]
+pub enum Waited {
+    /// The browser's result: whether it worked, its output and its note.
+    Done(bool, String, Option<String>),
+    /// The row is gone: the chat, the connection or the browser session ended.
+    Dropped,
+    /// No browser answered in time.
+    TimedOut,
+    /// A change whose tab stopped renewing its claim, or still held it when the time
+    /// was up: it may or may not have run.
+    Lapsed,
+    /// A folder change no tab holds, in a folder set to Read meanwhile: it did not run.
+    SetToRead,
+}
+
+/// A filed call as `wait` reads it: the browser's result, its output and note,
+/// whether its claim has run out, and whether no tab holds it in a folder that is
+/// set to Read.
+type Answer = (Option<bool>, Option<String>, Option<String>, bool, bool);
+
+/// Waits at most `most` for the browser's result of a filed call. `change`: the call
+/// changes something, so a claim that is not renewed in time ends the wait, since the
+/// tab that holds it may have died half way and no other tab may take it over; and a
+/// folder set to Read ends it while no tab holds it, since none may claim it then.
+///
+/// The row is removed only while what ends the wait still holds, so a result or a
+/// claim that arrives in between is never lost.
+pub async fn wait(
+    pool: &PgPool,
+    generation: Uuid,
+    call: &str,
+    change: bool,
+    most: Duration,
+) -> Waited {
+    let lease = super::folder::CLAIM_LEASE_SECS as f64;
+    // `held`: remove the call because its claim ran out; otherwise because no tab has it.
+    let removed = |held: bool| async move {
+        sqlx::query(
+            "DELETE FROM device_calls WHERE generation_id=$1 AND call_id=$2 AND ok IS NULL \
+             AND CASE WHEN $3 THEN claimed_at < NOW() - make_interval(secs => $4) ELSE claimed_at IS NULL END",
         )
         .bind(generation)
         .bind(call)
-        .fetch_optional(pool)
-        .await;
+        .bind(held)
+        .bind(lease)
+        .execute(pool)
+        .await
+        .is_ok_and(|done| done.rows_affected() == 1)
+    };
+    let deadline = tokio::time::Instant::now() + most;
+    while tokio::time::Instant::now() < deadline {
+        let done: Result<Option<Answer>, _> = sqlx::query_as(
+                "SELECT d.ok, d.output, d.detail, COALESCE(d.claimed_at < NOW() - make_interval(secs => $3), FALSE), \
+                 (d.claimed_at IS NULL AND c.kind='folder' AND c.options->>'mode' IS DISTINCT FROM 'change') \
+                 FROM device_calls d JOIN connections c ON c.id=d.connection_id WHERE d.generation_id=$1 AND d.call_id=$2",
+            )
+            .bind(generation)
+            .bind(call)
+            .bind(lease)
+            .fetch_optional(pool)
+            .await;
         match done {
-            Ok(Some((Some(ok), output))) => {
+            Ok(Some((Some(ok), output, detail, ..))) => {
                 let _ =
                     sqlx::query("DELETE FROM device_calls WHERE generation_id=$1 AND call_id=$2")
                         .bind(generation)
                         .bind(call)
                         .execute(pool)
                         .await;
-                return Ok((ok, output.unwrap_or_default()));
+                return Waited::Done(ok, output.unwrap_or_default(), detail);
+            }
+            Ok(Some((None, _, _, true, _))) if change => {
+                if removed(true).await {
+                    return Waited::Lapsed;
+                }
+            }
+            Ok(Some((None, _, _, _, true))) if change => {
+                if removed(false).await {
+                    return Waited::SetToRead;
+                }
             }
             Ok(Some(_)) => {}
             // The row is gone: the chat was deleted.
-            Ok(None) => return Err("The call was dropped".into()),
+            Ok(None) => return Waited::Dropped,
             Err(_) => {}
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    let _ = sqlx::query("DELETE FROM device_calls WHERE generation_id=$1 AND call_id=$2")
-        .bind(generation)
-        .bind(call)
-        .execute(pool)
-        .await;
-    Err("No browser carried this out within 10 minutes. The device must be attached in the browser tab that shows this chat.".into())
+    // The time is up. A result that came with it still counts, and a change that a tab
+    // holds may already be made.
+    type Last = (Option<bool>, Option<String>, Option<String>, bool);
+    let last: Result<Option<Last>, _> = sqlx::query_as(
+        "DELETE FROM device_calls WHERE generation_id=$1 AND call_id=$2 RETURNING ok, output, detail, claimed_at IS NOT NULL",
+    )
+    .bind(generation)
+    .bind(call)
+    .fetch_optional(pool)
+    .await;
+    match last {
+        Ok(Some((Some(ok), output, detail, _))) => {
+            Waited::Done(ok, output.unwrap_or_default(), detail)
+        }
+        Ok(Some((None, _, _, claimed))) if change && claimed => Waited::Lapsed,
+        Ok(Some(_)) => Waited::TimedOut,
+        Ok(None) => Waited::Dropped,
+        // Without an answer from the database, nobody knows whether a tab holds it.
+        Err(_) if change => Waited::Lapsed,
+        Err(_) => Waited::TimedOut,
+    }
 }
 
 pub async fn finish(pool: &PgPool, generation: Uuid) {
@@ -352,7 +500,10 @@ async fn owned(pool: &PgPool, user: Uuid, conversation: Uuid) -> Result<(), ApiE
 }
 
 /// The calls of a chat still waiting for a browser, oldest first, so a page that
-/// opens or reloads while a response runs can pick them up.
+/// opens or reloads while a response runs can pick them up. A folder call says
+/// whether it was sent from this browser session (`here`), which alone may carry
+/// it out, and whether a tab holds it now (`claimedLive`); what it asks for comes
+/// only with the claim.
 pub async fn pending(
     State(s): State<crate::AppState>,
     headers: HeaderMap,
@@ -360,19 +511,145 @@ pub async fn pending(
 ) -> Result<Json<Value>, ApiError> {
     let user = s.auth.require(&headers, false).await?;
     owned(&s.store.pool, user.id, conversation).await?;
-    let rows: Vec<(Uuid, String, Uuid, String, Value, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
-        "SELECT generation_id,call_id,connection_id,tool_name,arguments,created_at FROM device_calls WHERE conversation_id=$1 AND ok IS NULL ORDER BY created_at",
+    let session = s.auth.session_id(&headers).await?;
+    type Pending = (
+        Uuid,
+        String,
+        Uuid,
+        String,
+        Value,
+        chrono::DateTime<chrono::Utc>,
+        String,
+        Option<chrono::DateTime<chrono::Utc>>,
+        bool,
+        bool,
+    );
+    let rows: Vec<Pending> = sqlx::query_as(
+        "SELECT d.generation_id,d.call_id,d.connection_id,d.tool_name,d.arguments,d.created_at,c.kind,d.claimed_at,\
+         COALESCE(d.claimed_at > NOW() - make_interval(secs => $2), FALSE),\
+         (d.session_id IS NULL OR d.session_id IS NOT DISTINCT FROM $3) \
+         FROM device_calls d JOIN connections c ON c.id=d.connection_id \
+         WHERE d.conversation_id=$1 AND d.ok IS NULL ORDER BY d.created_at",
     )
     .bind(conversation)
+    .bind(super::folder::CLAIM_LEASE_SECS as f64)
+    .bind(session)
     .fetch_all(&s.store.pool)
     .await?;
     let calls: Vec<Value> = rows
         .into_iter()
-        .map(|(generation, call, connection, tool, arguments, created)| {
-            json!({"generationId":generation,"callId":call,"connectionId":connection,"tool":tool,"arguments":arguments,"createdAt":created})
-        })
+        .map(
+            |(generation, call, connection, tool, arguments, created, kind, claimed, live, here)| {
+                let mut entry = json!({"generationId":generation,"callId":call,"connectionId":connection,"kind":kind,"tool":tool,"createdAt":created,"claimedAt":claimed,"claimedLive":live,"here":here});
+                if kind == "device" {
+                    entry["arguments"] = arguments;
+                }
+                entry
+            },
+        )
         .collect();
     Ok(Json(json!({"calls": calls})))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Claim {
+    /// The reply the call belongs to: call ids repeat across replies.
+    generation_id: Uuid,
+    /// The id the claiming tab made for itself.
+    tab: String,
+    /// Gives the call back instead of taking it (see `claim`).
+    #[serde(default)]
+    release: bool,
+}
+
+/// Whether a tab id has the form tabs make: 16 to 64 letters, digits, - or _.
+fn valid_tab(tab: &str) -> bool {
+    (16..=64).contains(&tab.len())
+        && tab
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// A tab of the browser session that sent the message takes a folder call to carry
+/// out, and gets back what was filed, which it runs as it is. Only one tab holds a
+/// call; the same tab claiming again renews its hold, as a change does just before
+/// the step that cannot be undone. A read whose tab stopped renewing may be taken
+/// over; a change never is.
+///
+/// A change is claimed only while its folder is set to Change. When the tab that holds
+/// it asks again and the folder is set to Read, the call is taken from the tab, which
+/// has not made the change yet, and `wait` ends it.
+///
+/// With `release`, the tab gives a call back that it has not carried out, because the
+/// folder closed there meanwhile: the call waits again, for this tab or another.
+pub async fn claim(
+    State(s): State<crate::AppState>,
+    headers: HeaderMap,
+    Path((conversation, call)): Path<(Uuid, String)>,
+    Json(body): Json<Claim>,
+) -> Result<Response, ApiError> {
+    let user = s.auth.require(&headers, true).await?;
+    if !valid_tab(&body.tab) {
+        return Err(ApiError::bad(
+            "tab must be 16 to 64 letters, digits, - or _",
+        ));
+    }
+    owned(&s.store.pool, user.id, conversation).await?;
+    let session = s.auth.session_id(&headers).await?;
+    // Takes the call from this tab; without `any`, only a change whose folder is not set
+    // to Change.
+    let give_back = |any: bool| {
+        sqlx::query(
+            "UPDATE device_calls d SET claimed_by=NULL, claimed_at=NULL \
+               FROM connections c \
+              WHERE c.id=d.connection_id AND c.kind='folder' \
+                AND d.conversation_id=$1 AND d.call_id=$2 AND d.owner_id=$3 AND d.generation_id=$4 \
+                AND d.ok IS NULL AND d.claimed_by=$5 AND d.session_id=$6 \
+                AND ($7 OR (d.tool_name NOT IN ('list','read','search') AND c.options->>'mode' IS DISTINCT FROM 'change'))",
+        )
+        .bind(conversation)
+        .bind(&call)
+        .bind(user.id)
+        .bind(body.generation_id)
+        .bind(&body.tab)
+        .bind(session)
+        .bind(any)
+        .execute(&s.store.pool)
+    };
+    if body.release {
+        return match give_back(true).await?.rows_affected() {
+            0 => Err(ApiError::conflict("This tab does not hold the step")),
+            _ => Ok(StatusCode::NO_CONTENT.into_response()),
+        };
+    }
+    let claimed: Option<(String, Value, Uuid)> = sqlx::query_as(
+        "UPDATE device_calls d SET claimed_by=$5, claimed_at=NOW() \
+           FROM connections c \
+          WHERE c.id=d.connection_id AND c.kind='folder' \
+            AND d.conversation_id=$1 AND d.call_id=$2 AND d.owner_id=$3 AND d.generation_id=$4 \
+            AND d.ok IS NULL AND d.session_id=$6 \
+            AND (d.tool_name IN ('list','read','search') OR c.options->>'mode'='change') \
+            AND (d.claimed_by IS NULL OR d.claimed_by=$5 \
+                 OR (d.claimed_at < NOW() - make_interval(secs => $7) AND d.tool_name IN ('list','read','search'))) \
+        RETURNING d.tool_name, d.arguments, d.connection_id",
+    )
+    .bind(conversation)
+    .bind(&call)
+    .bind(user.id)
+    .bind(body.generation_id)
+    .bind(&body.tab)
+    .bind(session)
+    .bind(super::folder::CLAIM_LEASE_SECS as f64)
+    .fetch_optional(&s.store.pool)
+    .await?;
+    let Some((tool, arguments, connection)) = claimed else {
+        give_back(false).await?;
+        return Err(ApiError::conflict(
+            "Another tab is carrying this out, or the step no longer waits",
+        ));
+    };
+    Ok(Json(json!({"tool":tool,"arguments":arguments,"connectionId":connection})).into_response())
 }
 
 #[derive(Deserialize)]
@@ -384,10 +661,15 @@ pub struct Result_ {
     #[serde(default)]
     output: String,
     detail: Option<String>,
+    /// For a folder call, the tab that claimed it: only that tab may answer.
+    tab: Option<String>,
 }
 
 /// The browser's result for one call. The output is cut to what the model reads:
-/// what the device printed keeps its newest lines, everything else its start.
+/// what a device printed keeps its newest lines, everything else its start. A
+/// folder call is answered only by the tab that claimed it, in the browser session
+/// that sent the message, and its note is kept to one short line. U+0000, which the
+/// database cannot store, is kept as U+FFFD.
 pub async fn resolve(
     State(s): State<crate::AppState>,
     headers: HeaderMap,
@@ -395,8 +677,8 @@ pub async fn resolve(
     Json(body): Json<Result_>,
 ) -> Result<StatusCode, ApiError> {
     let user = s.auth.require(&headers, true).await?;
-    let tool: Option<String> = sqlx::query_scalar(
-        "SELECT tool_name FROM device_calls WHERE conversation_id=$1 AND call_id=$2 AND owner_id=$3 AND generation_id=$4",
+    let found: Option<(String, String)> = sqlx::query_as(
+        "SELECT d.tool_name, c.kind FROM device_calls d JOIN connections c ON c.id=d.connection_id WHERE d.conversation_id=$1 AND d.call_id=$2 AND d.owner_id=$3 AND d.generation_id=$4",
     )
     .bind(conversation)
     .bind(&call)
@@ -404,22 +686,32 @@ pub async fn resolve(
     .bind(body.generation_id)
     .fetch_optional(&s.store.pool)
     .await?;
-    let output = if tool.as_deref() == Some("read") {
-        output::tail(&body.output, output::MODEL_OUTPUT)
-    } else {
-        output::head(&body.output, output::MODEL_OUTPUT)
+    let folder = found.as_ref().is_some_and(|(_, kind)| kind == "folder");
+    let storable = |text: &str| text.replace('\0', "\u{FFFD}");
+    let output = storable(&body.output);
+    let output = match &found {
+        Some((tool, kind)) if kind == "device" && tool == "read" => {
+            output::tail(&output, output::MODEL_OUTPUT)
+        }
+        _ => output::head(&output, output::MODEL_OUTPUT),
     };
-    let detail = body
-        .detail
-        .as_deref()
-        .map(|d| output::head(d, output::DETAIL_OUTPUT));
-    let done = sqlx::query("UPDATE device_calls SET ok=$4,output=$5,detail=$6 WHERE conversation_id=$1 AND call_id=$2 AND owner_id=$3 AND generation_id=$7 AND ok IS NULL")
-        .bind(conversation).bind(&call).bind(user.id).bind(body.ok).bind(output).bind(detail).bind(body.generation_id)
+    let detail = body.detail.as_deref().map(storable).map(|d| match folder {
+        true => super::folder::clean_note(&d),
+        false => output::head(&d, output::DETAIL_OUTPUT),
+    });
+    let session = match folder {
+        true => s.auth.session_id(&headers).await?,
+        false => None,
+    };
+    let done = sqlx::query("UPDATE device_calls d SET ok=$4,output=$5,detail=$6 FROM connections c WHERE c.id=d.connection_id AND d.conversation_id=$1 AND d.call_id=$2 AND d.owner_id=$3 AND d.generation_id=$7 AND d.ok IS NULL AND (c.kind='device' OR (d.claimed_by=$8 AND d.session_id=$9))")
+        .bind(conversation).bind(&call).bind(user.id).bind(body.ok).bind(output).bind(detail).bind(body.generation_id).bind(&body.tab).bind(session)
         .execute(&s.store.pool).await?;
     if done.rows_affected() == 0 {
-        return Err(ApiError::conflict(
-            "This step is no longer waiting for the device",
-        ));
+        return Err(ApiError::conflict(if folder {
+            "This step is no longer waiting for the folder"
+        } else {
+            "This step is no longer waiting for the device"
+        }));
     }
     Ok(StatusCode::NO_CONTENT)
 }

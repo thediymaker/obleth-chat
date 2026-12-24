@@ -24,6 +24,9 @@ import { Markdown } from "./markdown-view";
 import { duration, count, compact } from "@/lib/format";
 import { JobCards } from "./job-card";
 import { TransferCards } from "./transfer-card";
+import { FolderChange, folderChangeOf, folderForChat, visibleText } from "./folder-change";
+import { UNSUPPORTED } from "@/lib/folders/support";
+import { folderConnection, useConnections } from "@/components/connections/connections";
 
 const MARK_TONE: Record<string, string> = {
   bad: "text-destructive-foreground",
@@ -95,6 +98,8 @@ function FileButton({ path }: { path: string }) {
 /** A step in words: what it did, the file it wrote, the host it browsed. */
 function StepText({ s }: { s: ActivityEntry }) {
   const store = useChatStore();
+  // A folder step's line is the server's, with what the folder or the model wrote in it drawn as marks.
+  if (s.service === "folder") return <>{visibleText(String(s.summary || s.tool || ""))}</>;
   if (s.tool === "delegate") {
     const model = s.workerModel || s.agents?.[0]?.model,
       getting = s.status === "running" && !s.agents && s.detail;
@@ -147,13 +152,21 @@ const DECISIONS: ["allow" | "chat" | "routine" | "deny", (s: ActivityEntry) => s
   ["deny", () => "Deny", false],
 ];
 const decisionTitle = (decision: string, s: ActivityEntry) =>
-  decision === "chat" ? `Run ${s.summary} without asking for the rest of this chat` : decision === "routine" ? `Run ${s.summary} without asking in this routine's runs from now on` : undefined;
-function Decisions({ s, size = "xs" }: { s: ActivityEntry; size?: "xs" | "sm" }) {
+  decision === "chat" && folderForChat(s)
+    ? folderForChat(s)
+    : decision === "chat"
+      ? `Run ${s.summary} without asking for the rest of this chat`
+      : decision === "routine"
+        ? `Run ${s.summary} without asking in this routine's runs from now on`
+        : undefined;
+/** The answers a waiting step offers. `denyOnly` when what it would do cannot be shown in
+ *  full; a step that always asks (the server marks it `alwaysAsks`) offers no "for this chat". */
+function Decisions({ s, size = "xs", denyOnly = false }: { s: ActivityEntry; size?: "xs" | "sm"; denyOnly?: boolean }) {
   const store = useChatStore();
   const [busy, setBusy] = useState(false);
   // A card in a routine's run may allow the tool for the routine, when the change
   // cannot destroy anything (the server says so with `routine`).
-  const decisions = DECISIONS.filter(([decision]) => decision !== "routine" || s.routine);
+  const decisions = DECISIONS.filter(([decision]) => (denyOnly ? decision === "deny" : (decision !== "routine" || s.routine) && !(decision === "chat" && s.alwaysAsks === true)));
   return (
     <>
       {decisions.map(([decision, label, primary]) => (
@@ -176,13 +189,13 @@ function Decisions({ s, size = "xs" }: { s: ActivityEntry; size?: "xs" | "sm" })
   );
 }
 const EYEBROW_ASK = "text-2xs font-medium tracking-[.08em] text-amber uppercase";
-function Approval({ s }: { s: ActivityEntry }) {
+function Approval({ s, denyOnly }: { s: ActivityEntry; denyOnly?: boolean }) {
   return (
     <div className="mt-2 grid gap-2 rounded-lg border border-amber/40 bg-amber/[0.06] px-3 py-2.5">
       <span className={EYEBROW_ASK}>Needs your say</span>
       <span className="text-md">{s.question || `Allow ${s.connection || "this tool"} to run this?`}</span>
       <div className="flex flex-wrap items-center gap-2">
-        <Decisions s={s} />
+        <Decisions s={s} denyOnly={denyOnly} />
       </div>
     </div>
   );
@@ -260,6 +273,46 @@ function DeviceStep({ s }: { s: ActivityEntry }) {
       </div>
     );
   return progress ? <p className="mt-1 text-sm text-muted-foreground">{progress}</p> : null;
+}
+
+/**
+ * A folder step this browser may carry out: the note when this browser cannot open
+ * folders, or the button that opens the folder when the call waits for it in this tab.
+ * Nothing otherwise, since another tab of this browser may be carrying it out.
+ */
+function FolderStep({ s }: { s: ActivityEntry }) {
+  const store = useChatStore();
+  const [, bump] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  // Loaded before the click, so the browser's prompt is the first thing Open waits for.
+  const connections = useConnections().data;
+  useEffect(() => store.folders.subscribe(() => bump((n) => n + 1)), [store]);
+  const support = store.folders.support();
+  if (support !== "ok") return <p className="mt-1.5 text-sm text-amber">{UNSUPPORTED[support]}</p>;
+  const waiting = s.generationId && s.id ? store.folders.waiting(s.generationId, s.id) : undefined;
+  if (!waiting) return null;
+  const c = connections?.find((x) => x.id === waiting.connectionId);
+  const open = async () => {
+    if (!c) return;
+    setBusy(true);
+    setError("");
+    try {
+      await store.folders.open(folderConnection(c));
+    } catch (e) {
+      if ((e as Error).name !== "AbortError") setError((e as Error).message);
+    }
+    setBusy(false);
+  };
+  return (
+    <div aria-live="polite" className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-amber/40 bg-amber/5 px-2.5 py-2 text-sm">
+      <span className="min-w-0 flex-1">{waiting.connection} is not open in this browser tab. Open it and the reply goes on; unanswered for 10 minutes, the model is told nobody opened it.</span>
+      <Button size="xs" disabled={busy || !c} onClick={open}>
+        Open {waiting.connection}
+      </Button>
+      {error && <span className="basis-full text-destructive-foreground">{error}</span>}
+    </div>
+  );
 }
 
 // The most steps a worker takes (the server's limit), so a lane never outgrows its row.
@@ -342,7 +395,7 @@ function Agents({ s }: { s: ActivityEntry }) {
 
 function Step({ s }: { s: ActivityEntry }) {
   const mark = stepMark(s);
-  const glyph = s.connection ? "link" : TOOL_ICONS[s.tool || ""] || "terminal";
+  const glyph = s.service === "folder" ? "folder" : s.connection ? "link" : TOOL_ICONS[s.tool || ""] || "terminal";
   const thumb = s.thumb && String(s.thumb).startsWith("data:image/jpeg;base64,") ? s.thumb : "";
   const head = (
     <span className="flex min-w-0 flex-1 items-center gap-2">
@@ -370,6 +423,22 @@ function Step({ s }: { s: ActivityEntry }) {
       <>
         <div className="flex items-center">{head}</div>
         <DeviceStep s={s} />
+      </>
+    );
+  else if (s.service === "folder" && s.status === "running")
+    body = (
+      <>
+        <div className="flex items-center">{head}</div>
+        <FolderStep s={s} />
+      </>
+    );
+  // A folder change shows in full beside its buttons, never as raw arguments.
+  else if (s.service === "folder" && s.status === "awaiting")
+    body = (
+      <>
+        <div className="flex items-center">{head}</div>
+        <FolderChange s={s} compact />
+        <Approval s={s} denyOnly={folderChangeOf(s).malformed} />
       </>
     );
   else if (s.status === "awaiting")
@@ -621,20 +690,32 @@ function useTraceOpen(id: string): [boolean, () => void] {
   ];
 }
 
-/** One argument of a call waiting for approval, whole: a line beside its name, or a block that scrolls. */
-function Asked({ name, text }: { name: string; text: string }) {
+/**
+ * One argument of a call waiting for approval, whole: a line beside its name, or a block that scrolls.
+ * A value that is not text shows its type as a badge of its own, apart from the name, so a name
+ * ending in " (number)" cannot pass for the number it is not.
+ */
+function Asked({ name, text, type }: { name: string; text: string; type?: string }) {
+  const kind = type && type !== "text" ? (
+    <span data-kind={type} className="rounded border px-1 font-mono text-[11px] leading-4 text-muted-foreground" title={`Not text: ${type}`}>
+      {type}
+    </span>
+  ) : null;
   const lines = text.split("\n").length;
   if (lines === 1 && text.length <= 120)
     return (
       <div className="flex flex-wrap items-baseline gap-x-2 text-sm">
         <span className="text-muted-foreground">{name}</span>
+        {kind}
         <span className="break-all font-mono text-[12px]">{text}</span>
       </div>
     );
   return (
     <div className="grid gap-1">
-      <span className="text-sm text-muted-foreground">
-        {name} · {count(lines, "line")}
+      <span className="flex flex-wrap items-baseline gap-x-2 text-sm text-muted-foreground">
+        <span>{name}</span>
+        {kind}
+        <span>· {count(lines, "line")}</span>
       </span>
       <Pre text={text} className="max-h-80" />
     </div>
@@ -695,6 +776,7 @@ export function TransferAsk({ c }: { c: ChangeItem }) {
 /** Why a change waits, in the words that fit where it runs. */
 export function changeNote(service?: string): string {
   if (service === "device") return "It changes the device, so it waits for you. Your browser sends it.";
+  if (service === "folder") return "It changes a file in a folder on your computer, so it waits for you. Your browser writes it.";
   if (service === "slurm" || service === "kubernetes") return "It changes the cluster, so it waits for you. It runs as your own account.";
   if (service === "globus") return "It acts on Globus as your own account, so it waits for you.";
   return "It changes something outside Chat, so it waits for you. It runs as your own account.";
@@ -721,6 +803,20 @@ function AskCard({ s, now }: { s: ActivityEntry; now: number }) {
           <span className="text-sm text-muted-foreground">{changeNote(s.service)}</span>
         )}
       </div>
+      {s.service === "folder" ? <FolderChange s={s} /> : <AskDetails s={s} />}
+      <div className="flex flex-wrap items-center gap-2">
+        <Decisions s={s} size="sm" denyOnly={s.service === "folder" && folderChangeOf(s).malformed} />
+      </div>
+      {change?.items.some((c) => c.transfer) && <p className="text-xs text-muted-foreground">{TRANSFER_FOR_CHAT}</p>}
+    </div>
+  );
+}
+
+/** What a call other than a folder change does, item by item, and its arguments in full. */
+function AskDetails({ s }: { s: ActivityEntry }) {
+  const change = changeOf(s);
+  return (
+    <>
       {change && change.items.length > 0 && (
         <div className="grid gap-2">
           {change.items.map((c, i) =>
@@ -752,7 +848,7 @@ function AskCard({ s, now }: { s: ActivityEntry; now: number }) {
         change.arguments.length > 0 && (
           <div className="grid gap-2">
             {change.arguments.map((a) => (
-              <Asked key={a.name} name={a.name} text={a.text} />
+              <Asked key={a.name} name={a.name} text={a.text} type={a.type} />
             ))}
           </div>
         )
@@ -764,11 +860,7 @@ function AskCard({ s, now }: { s: ActivityEntry; now: number }) {
           </div>
         )
       )}
-      <div className="flex flex-wrap items-center gap-2">
-        <Decisions s={s} size="sm" />
-      </div>
-      {change?.items.some((c) => c.transfer) && <p className="text-xs text-muted-foreground">{TRANSFER_FOR_CHAT}</p>}
-    </div>
+    </>
   );
 }
 
@@ -974,6 +1066,11 @@ function RunCard({ m, work }: { m: Message; work: Work }) {
           </ol>
         )}
         {pane}
+        {/* A folder call that waits for this tab says so here while the steps are folded away; unfolded, its step does. */}
+        {!open &&
+          work.steps
+            .filter((x) => x.service === "folder" && x.status === "running")
+            .map((x) => <FolderStep key={`${x.generationId}/${x.id}`} s={x} />)}
         <div className="flex items-start gap-2 text-sm text-muted-foreground">
           <Orbit className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
           <span className={cn("line-clamp-1", !run.ticker && "text-faint")}>{run.ticker || "No thinking yet"}</span>

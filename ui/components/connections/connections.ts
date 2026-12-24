@@ -1,17 +1,18 @@
 "use client";
 
 // Connections the model can use in chats: MCP servers and Globus (Settings ›
-// Connections) and Slurm or Kubernetes clusters (the Clusters page). The pages share
-// these types, the list query, and the request bodies their dialogs send.
+// Connections), Slurm or Kubernetes clusters (the Clusters page), devices and
+// folders. The pages share these types, the list query, and the request bodies their
+// dialogs send.
 
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeftRight, Box, Cpu, Link2, Server } from "lucide-react";
+import { ArrowLeftRight, Box, Cpu, FolderOpen, Link2, Server } from "lucide-react";
 import { api } from "@/lib/api";
 import { useCapabilities } from "@/lib/queries";
 import { useSession } from "@/lib/session";
 import { count } from "@/lib/format";
 
-export type ConnectionKind = "mcp" | "slurm" | "kubernetes" | "device" | "globus";
+export type ConnectionKind = "mcp" | "slurm" | "kubernetes" | "device" | "globus" | "folder";
 export interface ConnectionTool {
   name: string;
   title?: string;
@@ -53,6 +54,9 @@ export interface Connection {
   label?: string | null;
   /** A device's console sign-in: the password is in the secret of that name. */
   secret?: string | null;
+  /** A folder: whether the model may change files there, and the folder's own name on disk. */
+  mode?: "read" | "change" | null;
+  folder?: string | null;
   tools: ConnectionTool[];
 }
 
@@ -86,12 +90,24 @@ export const KINDS: Record<ConnectionKind, { label: string; icon: typeof Link2; 
     urlHelp: "",
     about: "Find collections, look in folders, and start and follow transfers between them as your Globus account.",
   },
+  folder: {
+    label: "Folder",
+    icon: FolderOpen,
+    url: "",
+    urlHelp: "",
+    about: "A folder on your computer, opened through this browser: list, read and search its files, and change them when you allow it.",
+  },
 };
 export const kindOf = (c: { kind?: string } | null | undefined): ConnectionKind => (c?.kind && c.kind in KINDS ? (c.kind as ConnectionKind) : "mcp");
 export const native = (c: { kind?: string } | null | undefined) => kindOf(c) === "slurm" || kindOf(c) === "kubernetes";
 export const isDevice = (c: { kind?: string } | null | undefined) => kindOf(c) === "device";
+/** A folder on the person's computer, added and opened on the Folders page through this browser. */
+export const isFolder = (c: { kind?: string } | null | undefined) => kindOf(c) === "folder";
+/** A folder connection as the browser's folders bridge takes it. */
+export const folderConnection = (c: Pick<Connection, "id" | "name" | "mode" | "folder">) => ({ id: c.id, name: c.name, mode: c.mode === "change" ? ("change" as const) : ("read" as const), folder: c.folder ?? "" });
 export const TOKEN_HELP: Record<ConnectionKind, string> = {
   device: "",
+  folder: "",
   globus: "",
   slurm: "On a login node run scontrol token lifespan=2592000 and paste the part after SLURM_JWT=. It acts as the Slurm user named above.",
   kubernetes: "For a service account run kubectl create token NAME -n NAMESPACE --duration=720h, or use the token from your kubeconfig.",

@@ -242,6 +242,22 @@ describe("the dialog", () => {
     expect(screen.getByLabelText("Ends on")).toHaveValue(dayFromToday(30));
   });
 
+  test("a folder is never offered to a routine, while other connections are", async () => {
+    const connection = (id: string, kind: string, name: string) => ({ id, kind, name, url: "", shared: false, enabled: true, active: true, confirmActions: false, tools: [] });
+    mockApi(
+      (path) =>
+        path === "/api/connections"
+          ? { connections: [connection("c1", "slurm", "Sol cluster"), connection("c2", "folder", "thesis")] }
+          : path === "/api/models"
+            ? { models: [{ id: "m1", name: "Model One" }] }
+            : { projects: [], collections: [] },
+      { routines: true, connections: true, folders: true },
+    );
+    renderPage(<RoutineDialog open onOpenChange={vi.fn()} limits={limits} />);
+    expect(await screen.findByText("Sol cluster")).toBeInTheDocument();
+    expect(screen.queryByText("thesis")).toBeNull();
+  });
+
   const models = (path: string) =>
     path === "/api/models"
       ? { models: [{ id: "m1", name: "Model One", metadata: { supportsFunctionCalling: false } }, { id: "m2", name: "Model Two", metadata: { supportsFunctionCalling: null } }] }

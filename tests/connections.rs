@@ -2930,7 +2930,7 @@ async fn a_secret_key_takes_over_tokens_sealed_with_the_signing_key(pool: PgPool
     let secret_only = Connections::with_keys(pool.clone(), None, Some(key.clone()), true).unwrap();
     assert!(
         secret_only
-            .toolset(admin_id, Uuid::new_v4())
+            .toolset_in(admin_id, Uuid::new_v4(), true)
             .await
             .is_empty(),
         "tokens sealed with the signing key need it until they move"
@@ -2956,7 +2956,7 @@ async fn a_secret_key_takes_over_tokens_sealed_with_the_signing_key(pool: PgPool
     // Without the signing key, the secret key alone now reads every token.
     assert_eq!(
         secret_only
-            .toolset(admin_id, Uuid::new_v4())
+            .toolset_in(admin_id, Uuid::new_v4(), true)
             .await
             .definitions()
             .len(),

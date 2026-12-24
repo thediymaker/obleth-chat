@@ -5,6 +5,7 @@
 
 import type { ActivityEntry, Message } from "./types";
 import { count as counted, duration } from "@/lib/format";
+import { shown } from "@/lib/folders/names";
 
 export const TOOL_ICONS: Record<string, string> = {
   search_knowledge: "book", write_file: "edit", edit_file: "edit", read_file: "file", list_files: "grid", run_command: "terminal",
@@ -38,7 +39,7 @@ const STAGES: Record<string, Stages> = {
 };
 export const stagesOf = (e: ActivityEntry) => STAGES[e.service as string] || STAGES.mcp!;
 export const browsing = (e: ActivityEntry) => String(e.tool || "").startsWith("browser_");
-const CARDS = new Set(["sources", "saved", "recalled", "learned", "question", "workspace", "research", "project", "browser-handoff", "browser-request", "device-request"]);
+const CARDS = new Set(["sources", "saved", "recalled", "learned", "question", "workspace", "research", "project", "browser-handoff", "browser-request", "device-request", "folder-request"]);
 export const FILE_TOOLS = new Set(["write_file", "edit_file"]);
 export const COMMANDS = new Set(["run_command", "start_server", "run_in_terminal"]);
 // Searching knowledge, saving and asking are not work to show: their cards sit below the answer.
@@ -170,6 +171,17 @@ export interface ChangeItem {
   facts: [string, string][];
   /** A Globus transfer: from where to where, each item, and its options in words. */
   transfer?: TransferChange;
+  /** A folder change: every line it removes and adds, in full. */
+  diff?: LineDiff;
+  /** A folder file created or replaced: its size in bytes. */
+  bytes?: number;
+  /** The change came in a shape the card cannot show in full, so it cannot be allowed. */
+  malformed?: true;
+}
+export interface LineDiff {
+  added: number;
+  removed: number;
+  lines: [" " | "-" | "+", string][];
 }
 export interface TransferChange {
   from: { id: string; name: string };
@@ -180,6 +192,8 @@ export interface TransferChange {
 export interface AskedArgument {
   name: string;
   text: string;
+  /** The kind of value the server read: number, true/false, nothing, list, object. Absent or "text" for words. */
+  type?: string;
 }
 /**
  * What a call waiting for approval does, and each of its arguments in full, as the
@@ -193,18 +207,65 @@ export function changeOf(s: ActivityEntry): { items: ChangeItem[]; arguments: As
   if (!change || typeof change !== "object") return null;
   const text = (v: unknown) => (typeof v === "string" ? v : "");
   const list = (v: unknown): any[] => (Array.isArray(v) ? v.filter((x) => x && typeof x === "object") : []);
+  const items: ChangeItem[] = list(change.items).map((i) => ({
+    verb: text(i.verb),
+    what: text(i.what),
+    where: text(i.where) || undefined,
+    facts: list(i.facts)
+      .filter((f) => Array.isArray(f) && f.length === 2)
+      .map((f) => [String(f[0]), String(f[1])] as [string, string]),
+    ...(i.transfer && typeof i.transfer === "object" ? { transfer: transferOf(i.transfer) } : {}),
+    ...("diff" in i ? diffOf(i.diff) : {}),
+    ...(typeof i.bytes === "number" && Number.isSafeInteger(i.bytes) && i.bytes >= 0 ? { bytes: i.bytes } : {}),
+  }));
+  // A folder change shows everything it does, or it is not offered for Allow at all:
+  // an item is marked, never dropped, so a list cannot quietly lose part of a change.
+  if (s.service === "folder") {
+    const raw = Array.isArray(change.items) ? change.items : [];
+    if (raw.length !== items.length || !raw.length) items.forEach((i) => (i.malformed = true));
+    raw.forEach((r: any, n: number) => {
+      const i = items[n];
+      if (i && !folderItemShown(r, i)) i.malformed = true;
+    });
+    if (!items.length) items.push({ verb: "", what: "", facts: [], malformed: true });
+  }
   return {
-    items: list(change.items).map((i) => ({
-      verb: text(i.verb),
-      what: text(i.what),
-      where: text(i.where) || undefined,
-      facts: list(i.facts)
-        .filter((f) => Array.isArray(f) && f.length === 2)
-        .map((f) => [String(f[0]), String(f[1])] as [string, string]),
-      ...(i.transfer && typeof i.transfer === "object" ? { transfer: transferOf(i.transfer) } : {}),
-    })),
-    arguments: list(change.arguments).map((a) => ({ name: text(a.name), text: text(a.text) })),
+    items,
+    arguments: list(change.arguments).map((a) => ({ name: text(a.name), text: text(a.text), ...(text(a.type) ? { type: text(a.type) } : {}) })),
   };
+}
+
+/** A diff as the server sent it, or the malformed mark: every line a [" "|"-"|"+", text]
+ *  pair, and the counts equal to the lines marked "+" and "-". */
+function diffOf(d: unknown): { diff: LineDiff } | { malformed: true } {
+  const v = d as { added?: unknown; removed?: unknown; lines?: unknown } | null;
+  if (!v || typeof v !== "object" || !Array.isArray(v.lines)) return { malformed: true };
+  let added = 0,
+    removed = 0;
+  for (const line of v.lines) {
+    if (!Array.isArray(line) || line.length !== 2 || typeof line[1] !== "string" || (line[0] !== " " && line[0] !== "-" && line[0] !== "+")) return { malformed: true };
+    if (line[0] === "+") added++;
+    else if (line[0] === "-") removed++;
+  }
+  if (v.added !== added || v.removed !== removed) return { malformed: true };
+  return { diff: { added, removed, lines: v.lines.map((l: [" " | "-" | "+", string]) => [l[0], l[1]]) } };
+}
+
+const FOLDER_VERBS = new Set(["Edit", "Create", "Replace", "Move", "Delete"]);
+/** Whether a folder item, as sent, shows all it does: a known verb, a path, facts that
+ *  are all pairs of text, a diff (with a changed line for an edit, and a size for a whole
+ *  file) for what writes text, and exactly the To
+ *  fact for a move. */
+function folderItemShown(raw: any, i: ChangeItem): boolean {
+  if (!raw || typeof raw !== "object" || !FOLDER_VERBS.has(i.verb) || typeof raw.what !== "string" || !raw.what) return false;
+  const facts = Array.isArray(raw.facts) ? raw.facts : [];
+  if (!Array.isArray(raw.facts) && raw.facts !== undefined) return false;
+  if (!facts.every((f: unknown) => Array.isArray(f) && f.length === 2 && typeof f[0] === "string" && typeof f[1] === "string")) return false;
+  // An edit always changes a line: one that shows none would hide what it does.
+  if (i.verb === "Edit") return !!i.diff && !i.malformed && i.diff.added + i.diff.removed > 0;
+  if (i.verb === "Create" || i.verb === "Replace") return !!i.diff && !i.malformed && i.bytes !== undefined;
+  if (i.verb === "Move") return facts.length === 1 && facts[0][0] === "To" && !!facts[0][1];
+  return true;
 }
 
 /** A transfer as the server read it for the Allow card. */
@@ -342,9 +403,10 @@ export function runState(m: Message, work: Work, now = Date.now()) {
   const fresh = work.reasoning.slice(lastThought ? lastThought.to : 0).trim();
   const draft = m._draft && !work.steps.some((x) => x.id === m._draft!.id) ? m._draft : null;
   const answering = !running && !waiting.length && !draft && !!String(m.content || "").trim();
-  const asked = waiting[0] && changeOf(waiting[0])?.items[0];
+  const first = waiting[0] && changeOf(waiting[0])?.items[0];
+  const asked = first && !first.malformed ? first : undefined;
   const headline = asked
-    ? `Waiting for you: ${asked.verb.toLowerCase()} ${asked.what}`
+    ? `Waiting for you: ${asked.verb.toLowerCase()} ${waiting[0].service === "folder" ? shown(asked.what) : asked.what}`
     : waiting[0]
       ? `Waiting for you: ${waiting[0].summary}`
       : draft

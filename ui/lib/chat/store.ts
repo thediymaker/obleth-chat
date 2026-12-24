@@ -13,6 +13,7 @@ import { NOT_MODIFIED, readEvents as readEventsDefault } from "@/lib/api";
 import { createBrowserBridge, type BrowserBridge } from "@/lib/browser/bridge";
 import { createCodeBridge, type CodeBridge } from "@/lib/code/bridge";
 import { createDevicesBridge, type DevicesBridge } from "@/lib/devices/bridge";
+import { createFoldersBridge, type FoldersBridge } from "@/lib/folders/bridge";
 import { createWorkspaceBridge, type WorkspaceBridge } from "@/lib/workspace/bridge";
 import { createAttachments, type Attachments } from "./attachments";
 import { checksKey } from "./checks";
@@ -199,6 +200,7 @@ export class ChatStore {
   browser: BrowserBridge;
   code: CodeBridge;
   devices: DevicesBridge;
+  folders: FoldersBridge;
   follow: Follow | null = null;
   scroller: HTMLElement | null = null;
 
@@ -249,6 +251,7 @@ export class ChatStore {
     this.browser = createBrowserBridge({ api, enabled: () => this.feature("browser"), changed: () => this.emit(), showTab });
     this.code = createCodeBridge();
     this.devices = createDevicesBridge({ api, enabled: () => this.feature("devices"), changed: () => this.emit() });
+    this.folders = createFoldersBridge({ api, enabled: () => this.feature("folders"), changed: () => this.emit() });
   }
 
   // ---- Subscription ----
@@ -291,6 +294,7 @@ export class ChatStore {
   start() {
     // React runs effects twice in development: a dispose, then start again.
     this.disposed = false;
+    this.folders.start();
     // While a reply waits for its first words, ask how busy its model is, so its notice
     // can say.
     this.timers.push(
@@ -332,6 +336,7 @@ export class ChatStore {
     this.workspace.reset();
     this.browser.reset();
     this.devices.reset();
+    this.folders.dispose();
     // What was set up for a chat not yet started, or typed and not sent, is this
     // person's: the next one to sign in on this page starts clean, with Auto off.
     resetToolsDraft();
@@ -848,8 +853,13 @@ export class ChatStore {
     if (this.conversationIdIs(c.id)) this.active = c;
   }
   private observeConversation(c: Conversation) {
-    // A device step saved mid-call is carried out by this tab (a reloaded page).
-    if (conversationBusy(c)) for (const m of c.messages) if (isPendingMessage(m) && Array.isArray(m.activity)) this.devices.sync(c.id, m.activity);
+    // A device or folder step saved mid-call is carried out by this tab (a reloaded page).
+    if (conversationBusy(c))
+      for (const m of c.messages)
+        if (isPendingMessage(m) && Array.isArray(m.activity)) {
+          this.devices.sync(c.id, m.activity);
+          this.folders.sync(c.id, m.activity);
+        }
     if (conversationBusy(c) && !this.operations.has(c.id)) {
       this.operations.set(c.id, {
         key: c.id,
@@ -1418,6 +1428,7 @@ export class ChatStore {
     }
     this.browser.observe(event, c.id);
     this.devices.observe(event, c.id);
+    this.folders.observe(event, c.id);
     if (this.workspace.onEvent(event, assistant, c.id) && !op.terminal) assistant.status = "streaming";
   }
 

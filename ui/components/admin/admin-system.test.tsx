@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { vi } from "vitest";
@@ -6,6 +6,7 @@ import { choose, mockApi, renderPage } from "@/components/manage/test-utils";
 import { AboutCard, workspaceStatus } from "./about-card";
 import { bannerBody } from "./banner-card";
 import { SystemTab } from "./system-tab";
+import { showAgain } from "@/components/settings/shown-setting";
 
 vi.mock("@/lib/session", () => import("@/components/manage/test-utils"));
 
@@ -231,4 +232,49 @@ test("an address for something this server does not have says so", async () => {
   expect(await screen.findByText("Knowledge search is not available on this server.")).toBeInTheDocument();
   await open("Banner");
   expect(screen.queryByText(/is not available on this server/)).toBeNull();
+});
+
+test("after a save the heading has the focus, unless the person moved on meanwhile", async () => {
+  let answer: (() => void) | undefined;
+  mockApi((path, options) =>
+    path === "/api/admin/banner" && options.method === "PATCH"
+      ? new Promise((done) => {
+          answer = () => done({ ...(options.body as object), updatedAt: "2026-12-24T12:00:00Z" });
+        })
+      : saved(path),
+  );
+  renderPage(<SystemTab />);
+  await open("Banner");
+  await userEvent.type(await screen.findByLabelText("Text"), "Maintenance");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(answer).toBeDefined());
+  await act(async () => answer!());
+  await waitFor(() => expect(screen.getByRole("heading", { level: 2, name: "Banner" })).toHaveFocus());
+
+  answer = undefined;
+  await userEvent.type(screen.getByLabelText("Text"), " Friday");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(answer).toBeDefined());
+  const search = screen.getByLabelText("Filter this page");
+  act(() => search.focus());
+  await act(async () => answer!());
+  await waitFor(async () => expect(await row("Banner")).not.toHaveTextContent("Not saved yet"));
+  expect(search).toHaveFocus();
+});
+
+test("a found setting whose address is already open comes back over the filtered list", async () => {
+  // On a narrow screen, where the list and the form take turns.
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  mockApi(saved);
+  window.history.replaceState(null, "", "/settings/admin/system?show=routines");
+  renderPage(<SystemTab />);
+  await screen.findByRole("heading", { level: 2, name: "Routines" });
+  const back = () => screen.getByRole("button", { name: "All settings" }).parentElement!;
+  expect(back()).not.toHaveClass("max-lg:hidden");
+  await userEvent.type(screen.getByLabelText("Filter this page"), "ban");
+  expect(back()).toHaveClass("max-lg:hidden");
+  act(() => showAgain("/settings/admin/system?show=routines"));
+  expect(back()).not.toHaveClass("max-lg:hidden");
+  expect(screen.getByLabelText("Filter this page")).toHaveValue("");
+  expect(screen.getByRole("heading", { level: 2, name: "Routines" })).toHaveFocus();
 });

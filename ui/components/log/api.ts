@@ -138,6 +138,28 @@ export function browserZone(): string {
   }
 }
 
+const ZONE_KEY = "obleth.log.zone";
+/** Saves the browser's time zone for the log when it is not the saved one, and says
+ *  whether it did. The server may keep a zone under its newer name (Asia/Kolkata for
+ *  Asia/Calcutta), so what it answered is remembered with what was sent. */
+export async function syncLogZone(saved: string | null | undefined): Promise<boolean> {
+  const zone = browserZone();
+  if (!zone || saved === zone) return false;
+  const pair = (kept: string) => `${zone} ${kept}`;
+  try {
+    if (saved && localStorage.getItem(ZONE_KEY) === pair(saved)) return false;
+  } catch {
+    // No storage: the zone is saved again.
+  }
+  const { timeZone } = await saveLogChoice({ timeZone: zone });
+  try {
+    if (timeZone) localStorage.setItem(ZONE_KEY, pair(timeZone));
+  } catch {
+    // As above.
+  }
+  return true;
+}
+
 /** A day as YYYY-MM-DD, from a date's own calendar fields. */
 export function isoDay(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, "0");

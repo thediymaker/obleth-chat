@@ -56,6 +56,7 @@ beforeEach(() => {
   push.mockReset();
   search = new URLSearchParams();
   chatDraft.reset();
+  localStorage.clear();
 });
 
 test("a log that is off on this server says so in the app's form", async () => {
@@ -148,4 +149,19 @@ test("references and prompts are built from plain values", () => {
   const p = logPrompts("2026-10-23", "2026-11-22", "2026-11-16");
   expect(p.weekly).toContain("from 2026-11-16 to 2026-11-22");
   expect(p.methods).toContain("from 2026-10-23 to 2026-11-22");
+});
+
+test("a zone the server keeps under its newer name is saved once, not on every visit", async () => {
+  const newer = "Test/Newer_Name";
+  serve(day(), { timeZone: newer });
+  const answer = request.getMockImplementation()!;
+  request.mockImplementation(async (path: string, options?: { method?: string }) => (path === "/api/log/settings" ? { available: true, enabled: true, timeZone: newer } : answer(path, options)));
+  const puts = () => request.mock.calls.filter(([path]) => path === "/api/log/settings").length;
+  const first = renderWithQueries(<ProjectLog projectId="p9" />);
+  await waitFor(() => expect(puts()).toBe(1));
+  await waitFor(() => expect(localStorage.getItem("obleth.log.zone")).toBe(`${zone} ${newer}`));
+  first.unmount();
+  renderWithQueries(<ProjectLog projectId="p9" />);
+  await screen.findByRole("heading", { name: /The sweep ran/ });
+  expect(puts()).toBe(1);
 });

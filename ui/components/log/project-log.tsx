@@ -21,7 +21,6 @@ import { cn } from "@/lib/utils";
 import {
   addDays,
   addNote,
-  browserZone,
   deleteNote,
   editLine,
   editNote,
@@ -35,8 +34,8 @@ import {
   refHref,
   refreshLog,
   refText,
-  saveLogChoice,
   shortDay,
+  syncLogZone,
   useLogDay,
   useLogDays,
   useLogWeek,
@@ -61,11 +60,10 @@ export function ProjectLog({ projectId }: { projectId: string }) {
   const savedZone = list.data?.timeZone;
   const loaded = !!list.data;
   useEffect(() => {
-    const zone = browserZone();
-    if (!loaded || synced.current || !zone || savedZone === zone) return;
+    if (!loaded || synced.current) return;
     synced.current = true;
-    saveLogChoice({ timeZone: zone })
-      .then(() => refreshLog(client, projectId))
+    syncLogZone(savedZone)
+      .then((changed) => (changed ? refreshLog(client, projectId) : undefined))
       .catch(() => {});
   }, [loaded, savedZone, client, projectId]);
 

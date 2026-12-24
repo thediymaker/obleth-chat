@@ -160,6 +160,8 @@ export function UsageChart({
   const scope = `${days}:${period[0]?.key}`;
   const [hovered, setHovered] = useState<{ scope: string; i: number } | null>(null);
   const [picked, setPicked] = useState<{ scope: string; i: number } | null>(null);
+  // The day that has the focus, which Escape lets go of without leaving it.
+  const [focused, setFocused] = useState<{ scope: string; i: number } | null>(null);
   const [table, setTable] = useState(false);
   const pressedOn = useRef<number | null>(null);
   const box = useRef<HTMLDivElement>(null);
@@ -241,14 +243,17 @@ export function UsageChart({
     type: "button" as const,
     "data-moment": period[i]!.key,
     "aria-label": `${period[i]!.long}: ${said(metric, totals[i]!)}`,
-    tabIndex: i === (pickedAt ?? n - 1) ? 0 : -1,
+    tabIndex: i === (within(focused) ?? n - 1) ? 0 : -1,
     onPointerEnter: (e: React.PointerEvent) => {
       if (e.pointerType !== "touch") setHovered({ scope, i });
     },
     onPointerDown: () => {
       pressedOn.current = pickedAt;
     },
-    onFocus: () => setPicked({ scope, i }),
+    onFocus: () => {
+      setPicked({ scope, i });
+      setFocused({ scope, i });
+    },
     // A second press on the same day lets go of it again.
     onClick: () => {
       setPicked(pressedOn.current === i ? null : { scope, i });
@@ -262,7 +267,9 @@ export function UsageChart({
     onKeyDown,
     onPointerLeave: () => setHovered(null),
     onBlur: (e: React.FocusEvent) => {
-      if (!e.currentTarget.contains(e.relatedTarget)) setPicked(null);
+      if (e.currentTarget.contains(e.relatedTarget)) return;
+      setPicked(null);
+      setFocused(null);
     },
   };
 
@@ -273,7 +280,14 @@ export function UsageChart({
       // Keeps the focus on a chosen day until the click: letting go of it first can move
       // the button from under the pointer.
       onMouseDown={(e) => e.preventDefault()}
-      onClick={() => setTable((v) => !v)}
+      onClick={(e) => {
+        // The day goes away with the chart, so it is let go of here.
+        e.currentTarget.focus();
+        setPicked(null);
+        setFocused(null);
+        setHovered(null);
+        setTable((v) => !v);
+      }}
       className="inline-flex h-[30px] shrink-0 items-center rounded-lg border border-line-strong px-2.5 text-sm hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring"
     >
       {table ? "Show as a chart" : "Show as a table"}

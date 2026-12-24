@@ -213,3 +213,23 @@ test("people an older server counts but does not name are not said to be nobody"
   render(<UsageChart tiles={[{ id: "people", label: "People", value: "12" }]} metric="people" onMetric={() => {}} days={7} start="2026-12-18T00:00:00Z" series={[]} people={{ counts: [1, 2, 3, 4, 5, 6, 7], total: 12, series: [] }} most="Most used model" />);
   expect(list()).toHaveTextContent("This server does not say who they are.");
 });
+
+test("after Escape the next stop is still past the days", async () => {
+  render(<Chart />);
+  screen.getByRole("button", { name: "Days" }).focus();
+  await userEvent.tab();
+  await userEvent.keyboard("{ArrowLeft}{ArrowLeft}{Escape}");
+  expect(day(/Dec 22/)).toHaveFocus();
+  await userEvent.tab();
+  expect(screen.getByRole("button", { name: "Show as a table" })).toHaveFocus();
+  expect(list()).toHaveTextContent("Last 30 days");
+});
+
+test("a chosen day is let go of when the chart becomes a table", async () => {
+  render(<Chart />);
+  await userEvent.click(day(/Dec 22/));
+  await userEvent.click(screen.getByRole("button", { name: "Show as a table" }));
+  expect(screen.getByRole("button", { name: "Show as a chart" })).toHaveFocus();
+  await userEvent.click(screen.getByRole("button", { name: "Show as a chart" }));
+  expect(list()).toHaveTextContent("Last 30 days");
+});

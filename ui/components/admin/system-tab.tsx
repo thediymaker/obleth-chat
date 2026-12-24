@@ -12,6 +12,7 @@ import { ErrorBox, Loading } from "@/components/app-shell/page";
 import { Section, useConfirm } from "@/components/manage/kit";
 import { SettingsHeader } from "@/components/settings/settings-header";
 import { SETTINGS } from "@/components/settings/settings-index";
+import { useShowAgain } from "@/components/settings/shown-setting";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
@@ -114,14 +115,23 @@ export function SystemTab() {
   const [chosen, setChosen] = useState(named ?? "about");
   // On a narrow screen the list and the panel take turns.
   const [open, setOpen] = useState(!!named);
-  const focus = useRef<"heading" | "row" | "undone" | null>(named ? "heading" : null);
+  const focus = useRef<"heading" | "row" | "undone" | "saved" | null>(named ? "heading" : null);
   if (named !== seen) {
     setSeen(named);
     if (named) setChosen(named);
     setOpen(!!named);
   }
 
+  const page = useRef<HTMLDivElement>(null);
   const [filter, setFilter] = useState("");
+  // Typing in the filter puts the list back while the address still names the item.
+  useShowAgain(() => {
+    if (!named) return;
+    focus.current = "heading";
+    setFilter("");
+    setChosen(named);
+    setOpen(true);
+  });
   const [unsaved, setUnsaved] = useState<Record<string, boolean>>({});
   const [versions, setVersions] = useState<Record<string, number>>({});
   const onUnsaved = useCallback((id: string, value: boolean) => setUnsaved((old) => (!!old[id] === value ? old : { ...old, [id]: value })), []);
@@ -136,6 +146,10 @@ export function SystemTab() {
   );
   const saved = <T,>(id: string, key: string) => (value: T) => {
     queries.setQueryData(["admin", key], value);
+    // The pressed button goes with the old form. Someone who moved on meanwhile stays there.
+    const at = document.activeElement;
+    const panel = page.current?.querySelector<HTMLElement>(`[data-panel="${id}"]`);
+    if (panel && !panel.hidden && (!at || at === document.body || panel.contains(at))) focus.current = "saved";
     renew(id);
   };
   const feature = <T,>(id: string, key: string) => (value: T) => {
@@ -323,9 +337,8 @@ export function SystemTab() {
     .map(([group, list]) => [group, list.filter((i) => !words || `${group} ${i.name} ${i.state}`.toLowerCase().includes(words))] as const)
     .filter(([, list]) => list.length);
 
-  const page = useRef<HTMLDivElement>(null);
-  // On a narrow screen one side replaces the other, so focus follows. After Undo the form
-  // with the button is a new one, on every screen.
+  // On a narrow screen one side replaces the other, so focus follows. After a save or
+  // Undo the form with the button is a new one, on every screen.
   useEffect(() => {
     const target = focus.current;
     if (!target) return;
@@ -333,9 +346,10 @@ export function SystemTab() {
     // A named item may not be listed yet while the server's features load.
     if (!element || current !== chosen) return;
     focus.current = null;
-    if (target !== "undone" && wide()) return;
+    const renewed = target === "undone" || target === "saved";
+    if (!renewed && wide()) return;
     if (target !== "row") element.tabIndex = -1;
-    element.focus();
+    element.focus({ preventScroll: target === "saved" });
   });
 
   function choose(id: string) {

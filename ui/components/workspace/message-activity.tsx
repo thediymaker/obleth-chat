@@ -8,7 +8,7 @@ import { ChevronDown, Orbit, Shield, Terminal } from "lucide-react";
 import { useChatStore } from "@/components/chat/chat-provider";
 import type { ActivityEntry, Message } from "@/lib/chat/types";
 import { NamedIcon } from "@/components/chat/icon";
-import { FolderChange, folderChangeOf, folderForChat, visibleText } from "@/components/chat/folder-change";
+import { FolderChange, folderChangeOf, folderForChat, OWNER_ANSWERS, visibleText } from "@/components/chat/folder-change";
 
 const HIDDEN_KINDS = new Set(["sources", "thought", "saved", "recalled", "learned", "question", "workspace", "research", "project", "browser-request", "browser-handoff", "device-request", "folder-request"]);
 const TOOL_ICONS: Record<string, string> = { sync_code: "branch", write_file: "edit", edit_file: "edit", read_file: "file", list_files: "grid", run_command: "terminal", start_server: "play", server_logs: "file", check_preview: "monitor", pause_work: "pause", paper_read: "file", paper_edit: "edit", paper_write: "edit" };
@@ -29,8 +29,9 @@ function Step({ s }: { s: ActivityEntry }) {
       <div className="min-w-0 flex-1 text-md">
         <span>{folder ? visibleText(String(s.summary || "")) : s.summary}</span>
         {s.detail && s.status !== "running" && !(folder && s.status === "awaiting") && <pre className="mt-1 max-h-48 overflow-auto rounded bg-code px-2 py-1 font-mono text-[12px] whitespace-pre-wrap">{s.detail}</pre>}
-        {folder && s.status === "awaiting" && <FolderChange s={s} compact />}
-        {s.status === "awaiting" && (
+        {folder && s.status === "awaiting" && !store.shared && <FolderChange s={s} compact />}
+        {s.status === "awaiting" && store.shared && <p className="mt-1 text-sm text-muted-foreground">{OWNER_ANSWERS}</p>}
+        {s.status === "awaiting" && !store.shared && (
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-sm">
             <span className="flex-1">{s.question || `Allow ${s.connection || "this tool"} to run this?`}</span>
             {decisions.map((d) => (

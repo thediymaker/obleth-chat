@@ -24,7 +24,7 @@ import { Markdown } from "./markdown-view";
 import { duration, count, compact } from "@/lib/format";
 import { JobCards } from "./job-card";
 import { TransferCards } from "./transfer-card";
-import { FolderChange, folderChangeOf, folderForChat, visibleText } from "./folder-change";
+import { FolderChange, folderChangeOf, folderForChat, OWNER_ANSWERS, visibleText } from "./folder-change";
 import { UNSUPPORTED } from "@/lib/folders/support";
 import { folderConnection, useConnections } from "@/components/connections/connections";
 
@@ -190,6 +190,8 @@ function Decisions({ s, size = "xs", denyOnly = false }: { s: ActivityEntry; siz
 }
 const EYEBROW_ASK = "text-2xs font-medium tracking-[.08em] text-amber uppercase";
 function Approval({ s, denyOnly }: { s: ActivityEntry; denyOnly?: boolean }) {
+  const store = useChatStore();
+  if (store.shared) return <p className="mt-1 text-sm text-muted-foreground">{OWNER_ANSWERS}</p>;
   return (
     <div className="mt-2 grid gap-2 rounded-lg border border-amber/40 bg-amber/[0.06] px-3 py-2.5">
       <span className={EYEBROW_ASK}>Needs your say</span>
@@ -394,6 +396,7 @@ function Agents({ s }: { s: ActivityEntry }) {
 }
 
 function Step({ s }: { s: ActivityEntry }) {
+  const shared = !!useChatStore().shared;
   const mark = stepMark(s);
   const glyph = s.service === "folder" ? "folder" : s.connection ? "link" : TOOL_ICONS[s.tool || ""] || "terminal";
   const thumb = s.thumb && String(s.thumb).startsWith("data:image/jpeg;base64,") ? s.thumb : "";
@@ -437,7 +440,7 @@ function Step({ s }: { s: ActivityEntry }) {
     body = (
       <>
         <div className="flex items-center">{head}</div>
-        <FolderChange s={s} compact />
+        {!shared && <FolderChange s={s} compact />}
         <Approval s={s} denyOnly={folderChangeOf(s).malformed} />
       </>
     );
@@ -788,6 +791,7 @@ export function changeNote(service?: string): string {
  * the person allows is what they could read.
  */
 function AskCard({ s, now }: { s: ActivityEntry; now: number }) {
+  const store = useChatStore();
   const change = changeOf(s),
     waits = Date.parse(s.startedAt || "") + 15 * 60000;
   const head = s.question ? s.question : s.readOnly === false && s.service !== "mcp" ? `Allow this change on ${s.connection}?` : `Allow ${s.connection || "this tool"} to run this?`;
@@ -803,10 +807,14 @@ function AskCard({ s, now }: { s: ActivityEntry; now: number }) {
           <span className="text-sm text-muted-foreground">{changeNote(s.service)}</span>
         )}
       </div>
-      {s.service === "folder" ? <FolderChange s={s} /> : <AskDetails s={s} />}
-      <div className="flex flex-wrap items-center gap-2">
-        <Decisions s={s} size="sm" denyOnly={s.service === "folder" && folderChangeOf(s).malformed} />
-      </div>
+      {s.service !== "folder" ? <AskDetails s={s} /> : store.shared ? <span className="text-md">{visibleText(String(s.summary || ""))}</span> : <FolderChange s={s} />}
+      {store.shared ? (
+        <p className="text-sm text-muted-foreground">{OWNER_ANSWERS}</p>
+      ) : (
+        <div className="flex flex-wrap items-center gap-2">
+          <Decisions s={s} size="sm" denyOnly={s.service === "folder" && folderChangeOf(s).malformed} />
+        </div>
+      )}
       {change?.items.some((c) => c.transfer) && <p className="text-xs text-muted-foreground">{TRANSFER_FOR_CHAT}</p>}
     </div>
   );

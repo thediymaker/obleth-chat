@@ -18,7 +18,7 @@ import { fakeFolder } from "@/lib/folders/fake-fs";
 import { memoryStore } from "@/lib/folders/handles";
 import type { Support } from "@/lib/folders/support";
 import { ChatStoreProvider } from "./chat-provider";
-import { CANNOT_SHOW, visibleString } from "./folder-change";
+import { CANNOT_SHOW, OWNER_ANSWERS, visibleString } from "./folder-change";
 import { MessageView, messageSignature } from "./message";
 import { polyfillLayout, renderWithQueries } from "./test-queries";
 import { changeNote } from "./turn-view";
@@ -39,10 +39,12 @@ const THESIS = { id: "f1", kind: "folder", name: "thesis", url: "browser://folde
 interface Setup {
   support?: Support;
   clock?: { now: number };
+  /** Read by someone the chat is shared with. */
+  shared?: boolean;
   handler?: (path: string, options: any) => unknown;
 }
 
-function view(m: Message, { support = "ok", clock = { now: 0 }, handler = () => ({}) }: Setup = {}) {
+function view(m: Message, { support = "ok", clock = { now: 0 }, shared = false, handler = () => ({}) }: Setup = {}) {
   const calls = mockApi(handler, { connections: true, folders: true, devices: true });
   const store = new ChatStore({ api: { request: api.request.bind(api), send: vi.fn() } as never, toast: vi.fn(), go: vi.fn(), chats: { upsert: vi.fn(), remove: vi.fn(), refresh: vi.fn(), find: vi.fn() } });
   store.folders = createFoldersBridge({ api, enabled: () => true, changed: () => store.emit(), store: memoryStore(), support: () => support, channel: () => null, now: () => clock.now });
@@ -50,6 +52,7 @@ function view(m: Message, { support = "ok", clock = { now: 0 }, handler = () => 
   const messages: Message[] = [{ id: "u1", role: "user", content: "Fix the gain", status: "completed" }, m];
   store.active = { id: "c1", title: "Thesis", model: "m1", messages } as never;
   store.route = { page: "chat", id: "c1" };
+  if (shared) store.shared = { owner: "Ada" } as never;
   renderWithQueries(
     <TooltipProvider>
       <ChatStoreProvider store={store}>
@@ -62,6 +65,13 @@ function view(m: Message, { support = "ok", clock = { now: 0 }, handler = () => 
 const live = (activity: unknown[]): Message => ({ id: "a1", role: "assistant", content: "", status: "streaming", activity: activity as never });
 
 describe("a folder step", () => {
+  it("someone_reading_a_shared_chat_sees_that_the_change_waits_and_no_buttons", async () => {
+    view(live([edit({ change: undefined })]), { shared: true });
+    expect(screen.getAllByText(OWNER_ANSWERS).length).toBeGreaterThan(0);
+    expect(screen.queryByText(CANNOT_SHOW)).toBeNull();
+    for (const name of [/Allow/, "Deny"]) expect(screen.queryByRole("button", { name })).toBeNull();
+  });
+
   it("the_step_shows_the_servers_line", async () => {
     view({
       id: "a1",

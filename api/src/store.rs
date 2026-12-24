@@ -98,7 +98,9 @@ pub const STEP_STOPPED: &str = "Stopped before this step finished";
 /// reply's activity (tool steps, sources, notes) is part of the conversation.
 pub const OWNER_ACTIVITY: [&str; 2] = ["recalled", "learned"];
 
-/// The part of a reply's activity that is shown to someone other than its owner.
+/// The part of a reply's activity that is shown to someone other than its owner. A
+/// folder change waiting for the owner's answer keeps its line but not its text: what
+/// is in the owner's files stays with the owner until they answer, and is dropped then.
 pub fn shareable_activity(activity: &Value) -> Value {
     Value::Array(
         activity
@@ -111,6 +113,14 @@ pub fn shareable_activity(activity: &Value) -> Value {
                     .is_some_and(|kind| OWNER_ACTIVITY.contains(&kind))
             })
             .cloned()
+            .map(|mut entry| {
+                if entry["service"] == "folder" {
+                    if let Some(entry) = entry.as_object_mut() {
+                        entry.remove("change");
+                    }
+                }
+                entry
+            })
             .collect(),
     )
 }

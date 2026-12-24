@@ -172,12 +172,14 @@ def main():
             int(query(f'SELECT count(*) FROM public."{table}" WHERE object_key IS NOT NULL'))
             for table in keyed if table.replace("_", "").isalnum())
         # Tokens people saved are sealed with OBLETH_CHAT_SECRET_KEY_FILE.
-        sealed = {"connection_credentials": "token", "connections": "token", "oidc_grants": "refresh_token"}
+        sealed = {"connection_credentials": "token", "connections": "token", "oidc_grants": "refresh_token",
+                  "secrets": "value", "github_app": "client_secret", "github_accounts": "tokens"}
+        pairs = ",".join(f"('{table}','{column}')" for table, column in sealed.items())
         present = set(json.loads(query(
             "SELECT COALESCE(json_agg(table_name),'[]'::json) FROM information_schema.columns WHERE table_schema='public' "
-            "AND (table_name, column_name) IN (('connection_credentials','token'),('connections','token'),('oidc_grants','refresh_token'))")))
+            f"AND (table_name, column_name) IN ({pairs})")))
         result["sealedSecrets"] = sum(
-            int(query(f"SELECT count(*) FROM public.{table} WHERE {column} IS NOT NULL"))
+            int(query(f"SELECT count(*) FROM public.{table} WHERE octet_length({column}) > 0"))
             for table, column in sealed.items() if table in present)
         print("Restore verified: " + json.dumps(result, sort_keys=True))
         # What this check cannot see, said so a drill does not stop at the database.

@@ -19,6 +19,7 @@ pub mod vault;
 pub mod wakeups;
 
 use crate::audit::{Action, Target};
+use crate::code::github;
 use crate::{
     auth::Identity,
     error::ApiError,
@@ -337,7 +338,7 @@ impl Connections {
         self
     }
 
-    /// Re-encrypts tokens and saved secrets still sealed with the key derived from the
+    /// Re-encrypts tokens, saved secrets and what Chat holds for GitHub still sealed with the key derived from the
     /// gateway signing key under the secret key, so the signing key can be removed. Each row changes
     /// only if it still holds what was read, so replicas starting together, or a
     /// second run, change nothing twice. Returns how many tokens moved.
@@ -360,12 +361,28 @@ impl Connections {
             sqlx::query_as("SELECT id, value FROM secrets WHERE get_byte(value, 0) = 1")
                 .fetch_all(&self.pool)
                 .await?;
-        if rows.is_empty() && credentials.is_empty() && secrets.is_empty() {
+        // An account whose app is gone holds no tokens, so its value may be empty.
+        let accounts: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+            "SELECT owner_id, tokens FROM github_accounts WHERE substring(tokens FROM 1 FOR 1) = '\\x01'::bytea",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let app: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT client_secret FROM github_app WHERE get_byte(client_secret, 0) = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        let waiting = rows.len()
+            + credentials.len()
+            + secrets.len()
+            + accounts.len()
+            + usize::from(app.is_some());
+        if waiting == 0 {
             return Ok(0);
         }
         if self.legacy.is_none() {
             tracing::warn!(
-                count = rows.len() + credentials.len() + secrets.len(),
+                count = waiting,
                 "saved connection tokens and secrets were sealed with the gateway signing key, which is not configured; people need to enter them again"
             );
             return Ok(0);
@@ -403,6 +420,29 @@ impl Connections {
             moved += sqlx::query("UPDATE secrets SET value=$2 WHERE id=$1 AND value=$3")
                 .bind(id)
                 .bind(self.seal(id.as_bytes(), &value))
+                .bind(&sealed)
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+        }
+        for (owner, sealed) in accounts {
+            let aad = github::account_aad(owner);
+            let Some(tokens) = self.unseal(&aad, &sealed) else {
+                continue;
+            };
+            moved +=
+                sqlx::query("UPDATE github_accounts SET tokens=$2 WHERE owner_id=$1 AND tokens=$3")
+                    .bind(owner)
+                    .bind(self.seal(&aad, &tokens))
+                    .bind(&sealed)
+                    .execute(&self.pool)
+                    .await?
+                    .rows_affected();
+        }
+        let app = app.and_then(|sealed| Some((self.unseal(github::APP_AAD, &sealed)?, sealed)));
+        if let Some((secret, sealed)) = app {
+            moved += sqlx::query("UPDATE github_app SET client_secret=$1 WHERE client_secret=$2")
+                .bind(self.seal(github::APP_AAD, &secret))
                 .bind(&sealed)
                 .execute(&self.pool)
                 .await?
@@ -3470,5 +3510,83 @@ mod tests {
         );
         assert_eq!(clean_token("").unwrap(), None);
         assert!(clean_token("two words").is_err());
+    }
+
+    /// Moving to the secret key takes the GitHub App's secret and people's GitHub
+    /// tokens along; an account whose app is gone holds none and is left alone.
+    #[tokio::test]
+    async fn a_secret_key_takes_over_what_chat_holds_for_github() {
+        let Some(db) = crate::test_support::Database::new().await else {
+            return;
+        };
+        let pool = db.pool.clone();
+        let key = secrets::SecretKey::from_bytes([5u8; 32]);
+        let both = Connections::with_keys(
+            pool.clone(),
+            Some(b"signing key material"),
+            Some(key.clone()),
+            true,
+        )
+        .unwrap();
+        let signing =
+            Connections::with_keys(pool.clone(), Some(b"signing key material"), None, true)
+                .unwrap();
+        let mut people = vec![];
+        for name in ["ada", "bea"] {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO users(id, username, display_name, password_hash) VALUES($1,$2,$2,'x')",
+            )
+            .bind(id)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+            people.push(id);
+        }
+        let (ada, bea) = (people[0], people[1]);
+        sqlx::query("INSERT INTO github_app(slug, name, client_id, client_secret) VALUES('chat', 'Chat', 'Iv1', $1)")
+            .bind(signing.seal_value(github::APP_AAD, "app secret"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (owner, tokens) in [
+            (
+                ada,
+                signing.seal_value(&github::account_aad(ada), "ada's tokens"),
+            ),
+            (bea, vec![]),
+        ] {
+            sqlx::query("INSERT INTO github_accounts(owner_id, kind, github_id, login, tokens) VALUES($1, 'app', 1, 'x', $2)")
+                .bind(owner)
+                .bind(tokens)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        // Two replicas at once move each once, and a later pass moves nothing.
+        let (first, second) = tokio::join!(both.reseal(), both.reseal());
+        assert_eq!(first.unwrap() + second.unwrap(), 2);
+        assert_eq!(both.reseal().await.unwrap(), 0);
+
+        let secret_only = Connections::with_keys(pool.clone(), None, Some(key), true).unwrap();
+        let secret: Vec<u8> = sqlx::query_scalar("SELECT client_secret FROM github_app")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            secret_only.open_value(github::APP_AAD, &secret).as_deref(),
+            Some("app secret")
+        );
+        let tokens: Vec<(Uuid, Vec<u8>)> =
+            sqlx::query_as("SELECT owner_id, tokens FROM github_accounts")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        for (owner, tokens) in tokens {
+            let opened = secret_only.open_value(&github::account_aad(owner), &tokens);
+            assert_eq!(opened.as_deref(), (owner == ada).then_some("ada's tokens"));
+        }
+        db.close().await;
     }
 }

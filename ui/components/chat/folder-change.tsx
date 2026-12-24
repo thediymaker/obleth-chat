@@ -13,6 +13,8 @@ import type { ActivityEntry } from "@/lib/chat/types";
 import { bytes } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
+/** What someone reading a shared chat sees in place of a card only its owner can answer. */
+export const OWNER_ANSWERS = "Waiting for the answer of the chat's owner.";
 /** The one sentence a folder card shows when its change came in a shape it cannot show. */
 export const CANNOT_SHOW = "This change cannot be shown, so it cannot be allowed.";
 

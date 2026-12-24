@@ -1097,6 +1097,31 @@ async fn a_folder_change_waits_for_allow_with_its_diff(pool: PgPool) {
     );
     // Nothing is filed while it waits.
     assert_eq!(device_calls(&pool).await, 0);
+    // Whoever reads the chat, once it is shared, sees that the step waits and not what
+    // the file holds.
+    sqlx::query("UPDATE conversations SET share_scope='signed_in' WHERE id=$1::uuid")
+        .bind(&chat)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, shared) = call(
+        &f.app,
+        "GET",
+        &format!("/api/shared/{chat}"),
+        Value::Null,
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shared}");
+    let text = shared.to_string();
+    assert!(
+        text.contains("call_denied") && text.contains("awaiting"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("4% gain") && !text.contains("4.2% gain"),
+        "{text}"
+    );
     decide(&f, &chat, "call_denied", json!({"decision":"deny"}), &admin).await;
     asked(&pool, "call_allowed").await;
     assert_eq!(device_calls(&pool).await, 0);

@@ -224,9 +224,9 @@ pub(crate) struct App {
     pub creates_repositories: bool,
 }
 
-const APP_AAD: &[u8] = b"github-app";
+pub(crate) const APP_AAD: &[u8] = b"github-app";
 
-fn account_aad(user: Uuid) -> Vec<u8> {
+pub(crate) fn account_aad(user: Uuid) -> Vec<u8> {
     [b"github-account:".as_slice(), user.as_bytes().as_slice()].concat()
 }
 
@@ -479,6 +479,7 @@ async fn renewed(s: &AppState, user: Uuid) -> Result<Account, ApiError> {
     if let Err(mut error) = first.await {
         // The old refresh token is spent, so the new one is worth a few more tries.
         let mut kept = false;
+        let mut sealed = sealed;
         for pause in [200, 1000, 3000] {
             tokio::time::sleep(Duration::from_millis(pause)).await;
             let again = sqlx::query(SAVE)
@@ -488,6 +489,17 @@ async fn renewed(s: &AppState, user: Uuid) -> Result<Account, ApiError> {
                 .execute(&s.store.pool)
                 .await;
             match again {
+                // The spent tokens may have been sealed again with another key
+                // meanwhile; anything else there now is newer than these.
+                Ok(done) if done.rows_affected() == 0 => match held(s, user).await {
+                    Some((now, there)) if there.refresh.as_ref() == Some(&refresh) => {
+                        sealed = Some(now);
+                    }
+                    _ => {
+                        kept = true;
+                        break;
+                    }
+                },
                 Ok(_) => {
                     kept = true;
                     break;

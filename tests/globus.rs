@@ -83,6 +83,10 @@ struct Globus {
     ids: usize,
     tasks: HashMap<String, Value>,
     looks: HashMap<String, usize>,
+    /// Files SOURCE serves over HTTPS, by path.
+    files: HashMap<String, Vec<u8>>,
+    /// SOURCE sends files whole, whatever range is asked.
+    no_ranges: bool,
 }
 type Stand = Arc<Mutex<Globus>>;
 
@@ -107,6 +111,9 @@ fn grant(stand: &mut Globus, code: &str) -> Option<Value> {
         "code-alice-top" => ("alice", false, "alice-transfer-top", 3600),
         "code-alice-short" => ("alice", true, "alice-transfer-short", 0),
         "code-alice-consent" => ("alice", true, "alice-transfer-consent", 3600),
+        "code-alice-files" => ("alice", true, "alice-transfer-files", 3600),
+        "code-alice-files-again" => ("alice", true, "alice-transfer-again", 3600),
+        "code-alice-later" => ("alice", true, "alice-transfer-later", 3600),
         "code-bob" => ("bob", true, "bob-transfer-1", 3600),
         "code-alice-slow" => ("alice", true, "alice-transfer-slow", 3600),
         _ => return None,
@@ -116,12 +123,22 @@ fn grant(stand: &mut Globus, code: &str) -> Option<Value> {
     if !auth {
         return Some(transfer_token);
     }
+    let mut others = vec![transfer_token];
+    if code == "code-alice-files" {
+        stand.live.insert("alice-files-1".into(), who.into());
+        others.push(json!({"resource_server":SOURCE,"access_token":"alice-files-1","refresh_token":"alice-files-refresh","expires_in":3600,"scope":format!("https://auth.globus.org/scopes/{SOURCE}/https"),"token_type":"Bearer"}));
+    }
+    // Consent given again: a new access token, and the same refresh token as before.
+    if code == "code-alice-files-again" {
+        stand.live.insert("alice-files-2".into(), who.into());
+        others.push(json!({"resource_server":SOURCE,"access_token":"alice-files-2","refresh_token":"alice-files-refresh","expires_in":3600,"token_type":"Bearer"}));
+    }
     let auth_token = format!("{who}-auth");
     stand.live.insert(auth_token.clone(), who.into());
     Some(json!({
         "resource_server":"auth.globus.org","access_token":auth_token,"refresh_token":format!("{who}-auth-refresh"),"expires_in":172800,
         "scope":"openid profile email","token_type":"Bearer","id_token":"not.read.here",
-        "other_tokens":[transfer_token]
+        "other_tokens":others
     }))
 }
 
@@ -201,7 +218,8 @@ async fn globus(
                 let renewed = format!("{refresh}-renewed");
                 let who = if refresh.starts_with("bob") { "bob" } else { "alice" };
                 stand.live.insert(renewed.clone(), who.into());
-                Json(json!({"resource_server":"transfer.api.globus.org","access_token":renewed,"expires_in":3600,"scope":"urn:globus:auth:scope:transfer.api.globus.org:all","token_type":"Bearer"})).into_response()
+                let server = if refresh.starts_with("alice-files") { SOURCE } else { "transfer.api.globus.org" };
+                Json(json!({"resource_server":server,"access_token":renewed,"expires_in":3600,"scope":"urn:globus:auth:scope:transfer.api.globus.org:all","token_type":"Bearer"})).into_response()
             }
             "token/revoke" => {
                 let token = form.get("token").cloned().unwrap_or_default();
@@ -217,7 +235,38 @@ async fn globus(
         };
     }
     let Some(rest) = path.strip_prefix("/v0.10/") else {
-        return fail(404, json!({"code":"ClientError.NotFound"}));
+        // Files on SOURCE's own HTTPS server; nothing else is Globus's.
+        if !path.starts_with("/data/") && !path.starts_with("/locked/") {
+            return fail(404, json!({"code":"ClientError.NotFound"}));
+        }
+        let token = header("authorization").replace("Bearer ", "");
+        if !token.starts_with("alice-files") || !stand.live.contains_key(&token) {
+            return fail(401, json!({"error":"invalid_token"}));
+        }
+        if path.starts_with("/locked/") {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        if method == "PUT" {
+            stand.files.insert(path, body.to_vec());
+            return StatusCode::CREATED.into_response();
+        }
+        let Some(file) = stand.files.get(&path).cloned() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let size = file.len();
+        let range = header("range").strip_prefix("bytes=").and_then(|r| {
+            r.split_once('-')
+                .map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))
+        });
+        return match range {
+            _ if method == "HEAD" => ([("content-length", size.to_string())], ()).into_response(),
+            Some((from, to)) if !stand.no_ranges => (
+                StatusCode::PARTIAL_CONTENT,
+                file[from..size.min(to + 1)].to_vec(),
+            )
+                .into_response(),
+            _ => file.into_response(),
+        };
     };
     let token = header("authorization")
         .strip_prefix("Bearer ")
@@ -244,7 +293,8 @@ async fn globus(
         }
         ("GET", ["endpoint", id]) => {
             let name = match *id { SOURCE => LONG_NAME, DESTINATION => "Lab scratch", _ => return fail(404, json!({"code":"EndpointNotFound","message":"No such collection"})) };
-            Json(json!({"id":id,"display_name":name})).into_response()
+            let https = (*id == SOURCE).then(|| format!("http://{}", header("host")));
+            Json(json!({"id":id,"display_name":name,"entity_type":"GCSv5_mapped_collection","https_server":https})).into_response()
         }
         ("GET", ["operation", "endpoint", id, "ls"]) => match *id {
             BIG => {
@@ -257,11 +307,21 @@ async fn globus(
             CONSENT_GENERAL => fail(403, json!({"errors":[{"code":"ConsentRequired","detail":"Consent is required","authorization_parameters":{"required_scopes":[data_scope(CONSENT_GENERAL)]}}]})),
             HIGH => fail(403, json!({"code":"AuthorizationRequired","message":"This collection requires a recent sign-in","authorization_parameters":{"session_message":"Sign in with your university identity","session_required_identities":["8f3c1d0a-0000-4000-8000-000000000001"],"session_required_mfa":true,"prompt":"login"}})),
             ECHO => fail(400, json!({"code":"BadRequest","message":format!("Bad request with Authorization: Bearer {token}")})),
+            _ if query.get("path").map(String::as_str) == Some("/home/") => Json(json!({"DATA_TYPE":"file_list","path":"/home/","absolute_path":"/home/","DATA":[
+                {"name":"alice","type":"dir","size":0},{"name":"bob","type":"dir","size":0}
+            ]})).into_response(),
             _ => Json(json!({"DATA_TYPE":"file_list","path":"/data/","absolute_path":"/data/","DATA":[
                 {"name":"run-7","type":"dir","size":0,"last_modified":"2026-12-02 08:00:00+00:00"},
                 {"name":"notes.txt","type":"file","size":812,"last_modified":"2026-12-03 09:30:00+00:00"}
             ]})).into_response(),
         },
+        ("POST", ["operation", "endpoint", _, "mkdir"]) => {
+            let asked: Value = serde_json::from_slice(&body).unwrap();
+            if asked["path"] == "/data/run-7" {
+                return fail(502, json!({"code":"ExternalError.MkdirFailed.Exists","message":"Path already exists"}));
+            }
+            (StatusCode::ACCEPTED, Json(json!({"DATA_TYPE":"mkdir_result","code":"DirectoryCreated","message":"The directory was created successfully"}))).into_response()
+        }
         ("GET", ["submission_id"]) => {
             stand.ids += 1;
             let id = match stand.ids {
@@ -627,7 +687,11 @@ async fn send(
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    if response.status() != StatusCode::OK {
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        panic!("{status}: {}", String::from_utf8_lossy(&body));
+    }
     let stream = tokio::spawn(async move {
         String::from_utf8(
             response
@@ -1949,4 +2013,391 @@ async fn approval_generation(pool: &PgPool, call: &str) -> String {
         .fetch_one(pool)
         .await
         .unwrap()
+}
+
+fn files_scopes() -> Value {
+    json!([
+        format!("https://auth.globus.org/scopes/{SOURCE}/https"),
+        format!("https://auth.globus.org/scopes/{SOURCE}/data_access")
+    ])
+}
+
+/// Connects with consent to SOURCE's files, as the card's button does.
+async fn connect_files(f: &Fixture, session: &(String, String)) {
+    let asked = start(f, session, json!({"scopes": files_scopes()})).await;
+    assert_eq!(
+        asked["scope"],
+        format!("openid profile email offline_access urn:globus:auth:scope:transfer.api.globus.org:all https://auth.globus.org/scopes/{SOURCE}/https https://auth.globus.org/scopes/{SOURCE}/data_access")
+    );
+    let to = back(
+        f,
+        session,
+        &format!("code=code-alice-files&state={}", asked["state"]),
+    )
+    .await;
+    assert!(to.ends_with("globus=connected"), "{to}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_listed_folder_is_a_card_and_points_at_the_persons_own_folder(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    let ada = person(&f, &admin, "ada").await;
+    connect(&f, &ada, "code-alice").await;
+    let (text, steps) = run(
+        &f,
+        &ada,
+        &pool,
+        &[
+            (
+                "call_all",
+                "globus__list",
+                json!({"collection_id":SOURCE,"path":"/home/"}),
+            ),
+            ("call_ls", "globus__list", json!({"collection_id":SOURCE})),
+        ],
+    )
+    .await;
+    assert!(
+        text.contains("/home/alice/ is named like the person's own account"),
+        "{text}"
+    );
+    assert!(text.contains("Do not repeat the entries"), "{text}");
+    assert_eq!(steps[0]["card"]["folder"]["home"], "/home/alice/");
+    let card = &steps[1]["card"];
+    assert_eq!(card["kind"], "globus-folder");
+    assert!(card["connectionId"].is_string());
+    assert_eq!(
+        card["folder"],
+        json!({"collection":{"id":SOURCE,"name":LONG_NAME},"path":"/data/","offset":0,"more":0,"home":null,"entries":[
+            {"name":"run-7","type":"dir","size":0,"modified":"2026-12-02 08:00:00"},
+            {"name":"notes.txt","type":"file","size":812,"modified":"2026-12-03 09:30:00"}
+        ]})
+    );
+    // Readers of a shared chat get no folder to browse.
+    let shared = obleth_chat::store::shareable_activity(&steps);
+    assert_eq!(
+        shared.as_array().unwrap().len(),
+        steps.as_array().unwrap().len()
+    );
+    assert!(!shared.to_string().contains("globus-folder"), "{shared}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_page_opens_folders_makes_them_and_starts_transfers_by_hand(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    let ada = person(&f, &admin, "ada").await;
+    let bob = person(&f, &admin, "bob").await;
+    let folder = format!("/api/globus/collections/{SOURCE}/folder");
+    let (status, refused) = call(&f.app, "GET", &folder, Value::Null, &ada).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    connect(&f, &ada, "code-alice").await;
+    connect(&f, &bob, "code-bob").await;
+
+    let (_, found) = call(
+        &f.app,
+        "GET",
+        "/api/globus/collections?query=lab",
+        Value::Null,
+        &ada,
+    )
+    .await;
+    assert_eq!(found["collections"].as_array().unwrap().len(), 2);
+    assert_eq!(found["collections"][1]["name"], "Lab scratch");
+    let (_, recent) = call(&f.app, "GET", "/api/globus/collections", Value::Null, &ada).await;
+    assert!(recent["collections"].is_array());
+    let searches = requests(&f, "GET", "/v0.10/endpoint_search");
+    assert_eq!(searches[0]["query"]["filter_scope"], "all");
+    assert_eq!(searches[1]["query"]["filter_scope"], "recently-used");
+
+    let (_, opened) = call(
+        &f.app,
+        "GET",
+        &format!("{folder}?path=%2Fdata%2F"),
+        Value::Null,
+        &ada,
+    )
+    .await;
+    assert_eq!(opened["folder"]["entries"][1]["name"], "notes.txt");
+    let (_, big) = call(
+        &f.app,
+        "GET",
+        &format!("/api/globus/collections/{BIG}/folder?offset=200"),
+        Value::Null,
+        &ada,
+    )
+    .await;
+    assert_eq!(big["folder"]["entries"][0]["name"], "frame-00200.tif");
+    // What Globus needs comes back as the card a reply would show.
+    let (status, need) = call(
+        &f.app,
+        "GET",
+        &format!("/api/globus/collections/{CONSENT}/folder"),
+        Value::Null,
+        &ada,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(need["need"]["kind"], "globus-consent");
+    assert_eq!(need["need"]["scopes"], json!([data_scope(CONSENT)]));
+
+    let (status, made) = call(&f.app, "POST", &folder, json!({"path":"/data/new"}), &ada).await;
+    assert_eq!((status, made), (StatusCode::OK, json!({"ok":true})));
+    let (status, there) = call(&f.app, "POST", &folder, json!({"path":"/data/run-7"}), &ada).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(there.to_string().contains("already exists"), "{there}");
+
+    let (_, _) = run(
+        &f,
+        &ada,
+        &pool,
+        &[("call_ls", "globus__list", json!({"collection_id":SOURCE}))],
+    )
+    .await;
+    let message: Uuid = sqlx::query_scalar("SELECT id FROM messages WHERE role='assistant'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let body = json!({"message":message,"transfer":{"source_collection":SOURCE,"destination_collection":DESTINATION,
+        "items":[{"source_path":"/data/run-7/","destination_path":"/~/run-7/","recursive":true}]}});
+    // Only the chat's owner, only with the page's own token, and only what the tool takes.
+    let (status, _) = call(&f.app, "POST", "/api/globus/transfers", body.clone(), &bob).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let forged = (ada.0.clone(), "forged".to_owned());
+    let (status, _) = call(
+        &f.app,
+        "POST",
+        "/api/globus/transfers",
+        body.clone(),
+        &forged,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let mut wrong = body.clone();
+    wrong["transfer"]["items"][0]["recursive"] = json!("true");
+    let (status, _) = call(&f.app, "POST", "/api/globus/transfers", wrong, &ada).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(requests(&f, "POST", "/v0.10/transfer").is_empty());
+
+    let (status, started) = call(&f.app, "POST", "/api/globus/transfers", body, &ada).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["card"]["kind"], "globus-transfer");
+    assert_eq!(started["card"]["transfer"]["taskId"], TASK);
+    assert_eq!(requests(&f, "POST", "/v0.10/transfer").len(), 1);
+    assert_eq!(tool_approvals(&pool).await, 0);
+    let of = format!("/api/globus/transfers?message={message}");
+    let (_, listed) = call(&f.app, "GET", &of, Value::Null, &ada).await;
+    assert_eq!(
+        listed["cards"][0]["transfer"]["id"],
+        started["card"]["transfer"]["id"]
+    );
+    let (_, others) = call(&f.app, "GET", &of, Value::Null, &bob).await;
+    assert_eq!(others["cards"], json!([]));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_file_is_read_after_consent_and_its_token_is_renewed(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    let ada = person(&f, &admin, "ada").await;
+    connect(&f, &ada, "code-alice").await;
+    let log: String = (0..10_000).map(|i| format!("step {i:05}\n")).collect();
+    {
+        let mut stand = f.stand.lock().unwrap();
+        stand
+            .files
+            .insert("/data/run%20%231.log".into(), log.into_bytes());
+        stand
+            .files
+            .insert("/data/plot.png".into(), vec![0x89, b'P', 0, 1]);
+        stand.files.insert("/data/empty".into(), vec![]);
+    }
+    let read = |path: &str, more: Value| {
+        let mut args = json!({"collection_id":SOURCE,"path":path});
+        for (key, value) in more.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        args
+    };
+    let (_, steps) = run(
+        &f,
+        &ada,
+        &pool,
+        &[(
+            "call_read",
+            "globus__read",
+            read("/data/run #1.log", json!({})),
+        )],
+    )
+    .await;
+    assert_eq!(steps[0]["status"], "error");
+    assert_eq!(steps[0]["card"]["reason"], "consent");
+    assert_eq!(steps[0]["card"]["scopes"], files_scopes());
+    assert_eq!(steps[0]["card"]["collections"][0]["name"], LONG_NAME);
+
+    connect_files(&f, &ada).await;
+    let (text, steps) = run(
+        &f,
+        &ada,
+        &pool,
+        &[
+            (
+                "call_1",
+                "globus__read",
+                read("/data/run #1.log", json!({})),
+            ),
+            (
+                "call_2",
+                "globus__read",
+                read("/data/run #1.log", json!({"from_end":true})),
+            ),
+            ("call_3", "globus__read", read("/data/plot.png", json!({}))),
+            ("call_4", "globus__read", read("/data/empty", json!({}))),
+            ("call_5", "globus__read", read("/data/none", json!({}))),
+            ("call_6", "globus__read", read("/locked/x", json!({}))),
+        ],
+    )
+    .await;
+    assert!(
+        text.contains("bytes 0 to 40960 of 110000 (read on with offset 40960)"),
+        "{text}"
+    );
+    assert!(text.contains("step 00000") && text.contains("step 09999"));
+    assert!(!text.contains("step 05000"));
+    assert!(
+        text.contains("/data/plot.png is not a text file (4 B)"),
+        "{text}"
+    );
+    assert!(text.contains("/data/empty is empty"), "{text}");
+    assert!(text.contains("There is no file /data/none"), "{text}");
+    assert!(text.contains("does not let this person"), "{text}");
+    assert_eq!(steps[0]["readOnly"], true);
+    assert_eq!(tool_approvals(&pool).await, 0);
+
+    // A later trip to Globus for something else keeps the access; a refused token is
+    // renewed; and a collection that ignores ranges is read all the same.
+    connect(&f, &ada, "code-alice-later").await;
+    {
+        let mut stand = f.stand.lock().unwrap();
+        stand.live.remove("alice-files-1");
+        stand.no_ranges = true;
+    }
+    let (text, _) = run(
+        &f,
+        &ada,
+        &pool,
+        &[(
+            "call_1",
+            "globus__read",
+            read("/data/run #1.log", json!({"from_end":true})),
+        )],
+    )
+    .await;
+    assert!(
+        text.contains("step 09999") && !text.contains("step 00000"),
+        "{text}"
+    );
+    let last = requests(&f, "GET", "/data/run%20%231.log").pop().unwrap();
+    assert_eq!(last["authorization"], "Bearer alice-files-refresh-renewed");
+    let logged = String::from_utf8_lossy(&logs().lock().unwrap()).into_owned();
+    assert!(!logged.contains("alice-files"), "a file token in the logs");
+
+    // Consent given again replaces the access token only: the refresh token Globus
+    // handed back is still in use, so it is not revoked with the old one.
+    connect(&f, &ada, "code-alice-files-again").await;
+    for _ in 0..100 {
+        if f.stand
+            .lock()
+            .unwrap()
+            .revoked
+            .iter()
+            .any(|t| t == "alice-files-refresh-renewed")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    {
+        let stand = f.stand.lock().unwrap();
+        assert!(stand
+            .revoked
+            .iter()
+            .any(|t| t == "alice-files-refresh-renewed"));
+        assert!(!stand.revoked.iter().any(|t| t == "alice-files-refresh"));
+    }
+
+    // Disconnecting revokes the access to single collections too.
+    let (status, _) = call(&f.app, "DELETE", "/api/globus/account", Value::Null, &ada).await;
+    assert_eq!(status, StatusCode::OK);
+    let revoked = f.stand.lock().unwrap().revoked.clone();
+    for token in ["alice-files-refresh", "alice-files-2"] {
+        assert!(revoked.iter().any(|t| t == token), "{token}: {revoked:?}");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_file_is_written_only_when_allowed_and_replaced_only_when_asked(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    let ada = person(&f, &admin, "ada").await;
+    connect_files(&f, &ada).await;
+    f.stand
+        .lock()
+        .unwrap()
+        .files
+        .insert("/data/old.sh".into(), b"old".to_vec());
+    for (path, overwrite, there) in [
+        ("/data/job.sh", false, "#!/bin/bash\n"),
+        ("/data/old.sh", false, "old"),
+        ("/data/old.sh", true, "#!/bin/bash\n"),
+    ] {
+        sqlx::query("DELETE FROM tool_approvals")
+            .execute(&pool)
+            .await
+            .unwrap();
+        *f.script.lock().unwrap() = tool_script(&[(
+            "call_write",
+            "globus__write",
+            json!({"collection_id":SOURCE,"path":path,"content":"#!/bin/bash\n","overwrite":overwrite}),
+        )]);
+        let before = requests(&f, "PUT", path).len();
+        let (chat, stream) = send(&f, &ada, "Write the job").await;
+        assert_eq!(pending(&pool).await, "call_write");
+        assert_eq!(
+            requests(&f, "PUT", path).len(),
+            before,
+            "nothing before Allow"
+        );
+        let steps = activity(&pool, &chat).await;
+        let shown = &steps[0]["change"]["items"][0];
+        assert_eq!(
+            (&shown["verb"], &shown["what"]),
+            (&json!("Write"), &json!(path))
+        );
+        assert_eq!(shown["facts"][0], json!(["On", LONG_NAME]));
+        let (status, _) = call(
+            &f.app,
+            "POST",
+            &format!("/api/conversations/{chat}/approvals"),
+            json!({"callId":"call_write","generationId":approval_generation(&pool, "call_write").await,"decision":"allow"}),
+            &ada,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let text = tokio::time::timeout(Duration::from_secs(60), stream)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            f.stand.lock().unwrap().files[path],
+            there.as_bytes(),
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("nothing was written"),
+            there == "old",
+            "{text}"
+        );
+    }
 }

@@ -19,7 +19,7 @@ import { api } from "@/lib/api";
 import { type GlobusView, globusKey, useGlobus } from "@/lib/globus";
 import { useSession } from "@/lib/session";
 
-const ABOUT = "Move data between storage systems with Globus. In a chat, the model can find collections, look in folders and start transfers as your Globus account; starting or cancelling a transfer asks you first, unless the chat is in Auto mode or you allowed it for that chat. Globus moves the data: Chat holds none of it.";
+const ABOUT = "Move data between storage systems with Globus. In a chat, the model can find collections, look in folders, read and write text files, and start transfers as your Globus account; writing a file and starting or cancelling a transfer ask you first, unless the chat is in Auto mode or you allowed it for that chat. A folder it lists is a card you can browse and send files from yourself. Globus moves the data: only a text file the model reads or writes passes through Chat.";
 
 /** The person's own Globus account: connect, connect again, disconnect, on or off. */
 function Account({ view, confirm }: { view: GlobusView; confirm: ReturnType<typeof useConfirm> }) {

@@ -37,7 +37,7 @@ test("an administrator is pointed to the admin page until Globus is set up, and 
 test("the section says a transfer asks first unless the chat is in Auto mode or allowed for that chat", async () => {
   mockApi(() => set(), { connections: true });
   renderPage(<GlobusSection />, { user: { role: "user" } });
-  expect(await screen.findByText(/starting or cancelling a transfer asks you first, unless the chat is in Auto mode or you allowed it for that chat/)).toBeInTheDocument();
+  expect(await screen.findByText(/writing a file and starting or cancelling a transfer ask you first, unless the chat is in Auto mode or you allowed it for that chat/)).toBeInTheDocument();
 });
 
 test("a person connects through Globus, and sees whom they are connected as", async () => {

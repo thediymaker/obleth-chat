@@ -180,20 +180,25 @@ export function globusNeeds(activity: ActivityEntry[] | undefined): GlobusNeed[]
 }
 
 /** What the button says and what the card asks, in words. */
-export function needWords(need: GlobusNeed): { title: string; text: string; button: string } {
+export function needWords(need: GlobusNeed, then = "Then ask again in this chat."): { title: string; text: string; button: string } {
   const names = need.collections.map((c) => c.name || c.id);
   const what = names.length ? names.join(" and ") : "this collection";
   if (need.reason === "reconnect")
-    return { title: "Connect Globus again", text: "Your Globus sign-in has ended. It was revoked, or not used for six months. Connect again, then ask again in this chat.", button: "Connect again" };
-  if (need.reason === "authorization") {
+    return { title: "Connect Globus again", text: `Your Globus sign-in has ended. It was revoked, or not used for six months. ${then}`, button: "Connect again" };
+  // Globus often asks for consent as a sign-in: only a sign-in it names a condition for
+  // is about how the person signed in.
+  const session = Object.keys(need.parameters).some((k) => k.startsWith("session_required_"));
+  if (need.reason === "authorization" && (session || !need.scopes.length)) {
     const identity = "session_required_identities" in need.parameters || "session_required_single_domain" in need.parameters;
     return {
       title: "Sign in to Globus again",
-      text: `Globus asks for a fresh sign-in${identity ? " with a particular identity" : ""} before Chat can use ${what}. Then ask again in this chat.`,
+      text: `Globus asks for a fresh sign-in${identity ? " with a particular identity" : ""} before Chat can use ${what}. ${then}`,
       button: "Continue to Globus",
     };
   }
-  return { title: `Allow Chat to reach ${what}`, text: "Globus asks for your consent before Chat can use this collection for you. Then ask again in this chat.", button: "Continue to Globus" };
+  if (need.scopes.some((s) => s.endsWith("/https")))
+    return { title: `Allow Chat to open files on ${what}`, text: `Chat can list and transfer files there already. Reading and writing a file takes your consent for this collection. ${then}`, button: "Continue to Globus" };
+  return { title: `Allow Chat to reach ${what}`, text: `Globus asks for your consent before Chat can use this collection for you. ${then}`, button: "Continue to Globus" };
 }
 
 /** Why a transfer's card stops asking Chat, from an error answer: Globus taken off

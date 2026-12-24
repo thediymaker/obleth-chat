@@ -114,6 +114,12 @@ pub fn shareable_activity(activity: &Value) -> Value {
             })
             .cloned()
             .map(|mut entry| {
+                // A folder on Globus is for its owner to browse, as their own account.
+                if entry["card"]["kind"] == "globus-folder" {
+                    if let Some(entry) = entry.as_object_mut() {
+                        entry.remove("card");
+                    }
+                }
                 if entry["service"] == "folder" {
                     if let Some(entry) = entry.as_object_mut() {
                         entry.remove("change");

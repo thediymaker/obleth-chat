@@ -92,7 +92,7 @@ function Side({ label, name, path }: { label: string; name: string; path?: strin
   );
 }
 
-function TransferCard({ item }: { item: TransferRef }) {
+export function TransferCard({ item }: { item: TransferRef }) {
   const { transfer, problem } = useTransfer(item.transfer);
   const view = transferView(transfer);
   const first = transfer.items?.[0];
@@ -161,8 +161,8 @@ export async function continueToGlobus(need: Pick<GlobusNeed, "scopes" | "parame
   }
 }
 
-function NeedCard({ need }: { need: GlobusNeed }) {
-  const words = needWords(need);
+export function NeedCard({ need, then }: { need: GlobusNeed; then?: string }) {
+  const words = needWords(need, then);
   const [going, setGoing] = useState(false);
   return (
     <article className="grid min-w-0 gap-2 rounded-lg border border-amber/40 bg-amber/[0.06] p-3.5" aria-label={words.title}>

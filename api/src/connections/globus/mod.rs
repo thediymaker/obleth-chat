@@ -1,7 +1,8 @@
 //! Globus: finding collections, listing a folder, and starting, following and
 //! cancelling transfers between collections, through the Globus Transfer API as the
-//! person. Chat is not a Globus collection and moves no bytes: Globus moves the data
-//! between the two collections. An installation has at most one Globus connection,
+//! person. Chat is not a Globus collection: Globus moves the data between the two
+//! collections. Only a text file the model reads or writes passes through Chat
+//! (files.rs). An installation has at most one Globus connection,
 //! shared, set up by an administrator with an app registered with Globus; each person
 //! connects their own Globus account to it (auth.rs).
 //!
@@ -15,6 +16,7 @@
 //! to the model and the person, never instructions; tokens and the app's secret never
 //! reach the model, the page or a log.
 pub mod auth;
+mod files;
 
 use super::{mcp::Tool, output, Connections};
 use crate::{error::ApiError, AppState};
@@ -139,12 +141,28 @@ pub fn tools() -> Vec<Tool> {
             "scope":{"type":"string","enum":["all","mine","recent","shared"],"description":"Defaults to all"},
             "limit":{"type":"integer","minimum":1,"maximum":50,"description":"Defaults to 20"}
         }), &[]),
-        tool("list", "List folder", "List one folder on a collection: each entry's name, whether it is a folder, its size and when it changed. Without a path, the collection's default folder: often your home folder on a mapped collection, / on a guest collection. A large folder lists in pages: pass offset for the next.", true, json!({
+        tool("list", "List folder", "List one folder on a collection, shown to the person as a card they can browse: each entry's name, whether it is a folder, its size and when it changed. Without a path, the collection's default folder: often your home folder on a mapped collection, / on a guest collection. A large folder lists in pages: pass offset for the next.", true, json!({
             "collection_id":{"type":"string"},
             "path":{"type":"string","description":"An absolute path, or ~/ for your home folder where the collection has one"},
             "show_hidden":{"type":"boolean","description":"Also list names starting with a dot"},
             "offset":{"type":"integer","minimum":0,"description":"Skip this many entries"}
         }), &["collection_id"]),
+        tool("read", "Read file", "Read a text file on a collection, such as a log, a script, a table or a job's output: up to 40 KB at a time. from_end reads the last part, for logs; offset reads on from a byte. The first file on a collection may ask the person for consent. Data and large files go by transfer.", true, json!({
+            "collection_id":{"type":"string"},
+            "path":{"type":"string","description":"The file's absolute path, or ~/… in the home folder"},
+            "from_end":{"type":"boolean","description":"Read the end of the file instead of the start"},
+            "offset":{"type":"integer","minimum":0,"description":"Start at this byte"}
+        }), &["collection_id","path"]),
+        tool("write", "Write file", "Write a text file on a collection, such as a job script, an input file or a summary of results: at most 1 MB. The folder must exist. A file already there is left alone unless overwrite is true.", false, json!({
+            "collection_id":{"type":"string"},
+            "path":{"type":"string","description":"The file's absolute path, or ~/… in the home folder"},
+            "content":{"type":"string","description":"The whole file"},
+            "overwrite":{"type":"boolean","description":"Replace the file when it exists"}
+        }), &["collection_id","path","content"]),
+        tool("make_folder", "Make folder", "Make a new folder on a collection. Its parent must exist.", false, json!({
+            "collection_id":{"type":"string"},
+            "path":{"type":"string","description":"The new folder's absolute path, or ~/… in the home folder"}
+        }), &["collection_id","path"]),
         tool("transfer", "Start transfer", "Start a Globus transfer from one collection to another, as your account: Globus moves the data, Chat moves none. Files at the destination with the same names are replaced, unless sync_level skips them. Each file is checked against its checksum after copying unless verify_checksum is false. Globus runs up to three of your transfers at a time and queues the rest. Returns the task id at once; follow it with status or wait.", false, json!({
             "source_collection":{"type":"string","description":"The source collection's id"},
             "destination_collection":{"type":"string","description":"The destination collection's id"},
@@ -173,7 +191,7 @@ pub fn tools() -> Vec<Tool> {
 /// What the model is told the connection is.
 pub fn about(identity: Option<&str>) -> String {
     format!(
-        "where you act as {}: find collections, list folders, and start, follow and cancel transfers between collections. Chat is not a Globus collection and holds none of the data",
+        "where you act as {}: find collections, list folders, read and write text files on them, and start, follow and cancel transfers between collections. Chat is not a Globus collection and holds none of the data",
         identity.filter(|i| !i.is_empty()).unwrap_or("the person's Globus account")
     )
 }
@@ -586,6 +604,30 @@ pub fn changes(tool: &str, args: &Value, client: &Client) -> Result<Vec<Value>, 
                 },
             })])
         }
+        "write" | "make_folder" => {
+            let collection = args["collection_id"]
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s.trim()).ok())
+                .map(|id| id.to_string())
+                .ok_or("collection_id must be the collection's id")?;
+            let mut facts = vec![json!(["On", named(&client.names, &collection)])];
+            let (verb, what) = if tool == "write" {
+                let (at, content, replace) = files::written(args)?;
+                facts.push(json!(["Size", size(content.len() as f64)]));
+                facts.push(json!([
+                    "If it is there",
+                    if replace {
+                        "Replaces the file"
+                    } else {
+                        "Writes nothing"
+                    }
+                ]));
+                ("Write", at)
+            } else {
+                ("Make folder", path(&args["path"], "path")?)
+            };
+            Ok(vec![json!({"verb": verb, "what": what, "facts": facts})])
+        }
         "cancel" => {
             let task = args["task_id"]
                 .as_str()
@@ -842,6 +884,8 @@ pub struct Client {
     names: HashMap<String, String>,
     /// Tasks looked up before a cancel is put to the person, by id.
     tasks: HashMap<String, Value>,
+    /// Tokens for single collections' files used in this turn, kept out of text.
+    files: Vec<String>,
     /// What the last call found, as data for a card beside its text.
     card: Option<Value>,
 }
@@ -862,6 +906,7 @@ impl Client {
             tokens: None,
             names: HashMap::new(),
             tasks: HashMap::new(),
+            files: vec![],
             card: None,
         }
     }
@@ -879,6 +924,7 @@ impl Client {
         if let Some(tokens) = &self.tokens {
             secrets.extend(tokens.secrets());
         }
+        secrets.extend(self.files.iter().map(String::as_str));
         for secret in secrets.into_iter().filter(|s| s.len() >= 8) {
             text = text.replace(secret, "[hidden]");
         }
@@ -999,8 +1045,12 @@ impl Client {
     /// names for a transfer, the task for a cancel. A lookup that fails leaves ids.
     pub async fn prepare(&mut self, tool: &str, args: &Value) {
         match tool {
-            "transfer" => {
-                for key in ["source_collection", "destination_collection"] {
+            "transfer" | "write" | "make_folder" => {
+                for key in [
+                    "source_collection",
+                    "destination_collection",
+                    "collection_id",
+                ] {
                     if let Ok(id) = id(args, key, "a collection") {
                         self.collection_name(&id).await;
                     }
@@ -1048,6 +1098,9 @@ impl Client {
         let result = match tool {
             "collections" => self.collections(args).await,
             "list" => self.list(args).await,
+            "read" => self.read(args).await,
+            "write" => self.write(args).await,
+            "make_folder" => self.make_folder(args).await,
             "transfer" => self.transfer(args, place).await,
             "status" => self.status(args).await,
             "transfers" => self.transfers(args).await,
@@ -1144,61 +1197,38 @@ impl Client {
 
     async fn collections(&mut self, args: &Value) -> Result<String, Failure> {
         let query = args["query"].as_str().unwrap_or("").trim().to_owned();
-        let (scope, said) = match args["scope"].as_str().unwrap_or("all") {
-            "mine" => ("my-endpoints", "you manage"),
-            "recent" => ("recently-used", "you used recently"),
-            "shared" => ("shared-with-me", "shared with you"),
-            _ => ("all", "you can see"),
+        let scope = args["scope"].as_str().unwrap_or("all");
+        let said = match scope {
+            "mine" => "you manage",
+            "recent" => "you used recently",
+            "shared" => "shared with you",
+            _ => "you can see",
         };
-        if scope == "all" && query.is_empty() {
+        if said == "you can see" && query.is_empty() {
             return Err(Failure::Refused(
                 "Say what to look for: searching all collections needs a query. Or use scope mine, recent or shared.".into(),
             ));
         }
         let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 50);
-        let mut pairs = vec![
-            ("filter_scope", scope.to_owned()),
-            ("limit", limit.to_string()),
-        ];
-        if !query.is_empty() {
-            pairs.push(("filter_fulltext", clean(&query, 200)));
-        }
-        let found = self
-            .api(Method::GET, "endpoint_search", &pairs, None)
-            .await?;
+        let (found, hidden) = self.find(&query, scope, limit).await?;
         let mut lines = vec![];
-        let mut hidden = 0;
-        for c in found["DATA"].as_array().into_iter().flatten() {
-            // A collection that cannot hold data, such as an endpoint itself.
-            if c["non_functional"] == true {
-                hidden += 1;
-                continue;
+        for c in &found {
+            let text = |key: &str| c[key].as_str().unwrap_or("").to_owned();
+            let mut facts = vec![text("kind")];
+            if !text("owner").is_empty() {
+                facts.push(format!("owner {}", text("owner")));
             }
-            let id = line(&c["id"], 40);
-            let name = line(&c["display_name"], 256);
-            let name = if name.is_empty() {
-                line(&c["canonical_name"], 256)
-            } else {
-                name
-            };
-            if !id.is_empty() && !name.is_empty() {
-                self.names.insert(id.clone(), name.clone());
+            if !text("organization").is_empty() {
+                facts.push(text("organization"));
             }
-            let mut facts = vec![kind_words(c["entity_type"].as_str().unwrap_or("")).to_owned()];
-            let owner = line(&c["owner_string"], 120);
-            if !owner.is_empty() {
-                facts.push(format!("owner {owner}"));
-            }
-            let organization = line(&c["organization"], 120);
-            if !organization.is_empty() {
-                facts.push(organization);
-            }
-            if c["high_assurance"] == true {
+            if c["highAssurance"] == true {
                 facts.push("high assurance: may ask for a recent sign-in".into());
             }
-            let description = line(&c["description"], 200);
+            let description = text("description");
             lines.push(format!(
-                "- {name} (id {id}): {}{}",
+                "- {} (id {}): {}{}",
+                text("name"),
+                text("id"),
                 facts.join(", "),
                 if description.is_empty() {
                     String::new()
@@ -1230,88 +1260,6 @@ impl Client {
         if hidden > 0 {
             text.push_str(&format!(
                 "\n({hidden} more cannot hold data, such as endpoints themselves, and are left out.)"
-            ));
-        }
-        Ok(text)
-    }
-
-    async fn list(&mut self, args: &Value) -> Result<String, Failure> {
-        let collection = id(args, "collection_id", "a collection")?;
-        let offset = args["offset"].as_u64().unwrap_or(0).min(1_000_000);
-        let mut pairs = vec![
-            ("limit", LISTED_ASKED.to_string()),
-            ("offset", offset.to_string()),
-            ("orderby", "type ASC, name ASC".to_owned()),
-        ];
-        if args["path"].as_str().is_some_and(|p| !p.trim().is_empty()) {
-            pairs.push((
-                "path",
-                path(&args["path"], "path").map_err(Failure::Refused)?,
-            ));
-        }
-        if args["show_hidden"] == true {
-            pairs.push(("show_hidden", "true".into()));
-        }
-        let found = self
-            .api(
-                Method::GET,
-                &format!("operation/endpoint/{collection}/ls"),
-                &pairs,
-                None,
-            )
-            .await?;
-        let name = self
-            .collection_name(&collection)
-            .await
-            .unwrap_or_else(|| collection.clone());
-        let entries: Vec<&Value> = found["DATA"].as_array().into_iter().flatten().collect();
-        let folder = [&found["absolute_path"], &found["path"]]
-            .into_iter()
-            .map(|p| line(p, MAX_PATH))
-            .find(|p| !p.is_empty())
-            .unwrap_or_else(|| "the default folder".into());
-        let shown: Vec<String> = entries
-            .iter()
-            .take(LISTED)
-            .map(|e| {
-                let entry = line(&e["name"], 512);
-                match e["type"].as_str() {
-                    Some("dir") => format!("- {entry}/ (folder){}", modified(e)),
-                    Some("link") => format!("- {entry} (link){}", modified(e)),
-                    _ => format!(
-                        "- {entry}  {}{}",
-                        size(e["size"].as_f64().unwrap_or(0.0)),
-                        modified(e)
-                    ),
-                }
-            })
-            .collect();
-        // How many the folder holds past what is shown: Globus's total when it says,
-        // or at least what it sent.
-        let total = found["total"]
-            .as_u64()
-            .map(|t| t.saturating_sub(offset))
-            .unwrap_or(entries.len() as u64);
-        let more = total.saturating_sub(shown.len() as u64);
-        let mut text = format!(
-            "{folder} on {name}{}:\n{}",
-            if offset > 0 {
-                format!(", from entry {offset}")
-            } else {
-                String::new()
-            },
-            if shown.is_empty() {
-                "(empty)".to_owned()
-            } else {
-                shown.join("\n")
-            }
-        );
-        if more > 0 {
-            let at_least = found["total"].is_null() && entries.len() >= LISTED_ASKED;
-            text.push_str(&format!(
-                "\n…and {}{more} more entries not shown. List again with offset {} for the next.",
-                if at_least { "at least " } else { "" },
-                offset + shown.len() as u64
             ));
         }
         Ok(text)
@@ -1637,16 +1585,6 @@ impl Client {
             .send(&self.connections.pool, &wake_key(&task))
             .await;
         Ok(text)
-    }
-}
-
-/// " · changed 2026-12-01 10:15", when Globus says.
-fn modified(entry: &Value) -> String {
-    let at = line(&entry["last_modified"], 40);
-    if at.is_empty() {
-        String::new()
-    } else {
-        format!(", changed {}", at.trim_end_matches("+00:00"))
     }
 }
 

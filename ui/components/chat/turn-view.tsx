@@ -23,6 +23,7 @@ import { NamedIcon } from "./icon";
 import { Markdown } from "./markdown-view";
 import { duration, count, compact } from "@/lib/format";
 import { JobCards } from "./job-card";
+import { FolderCards } from "./globus-folder";
 import { TransferCards } from "./transfer-card";
 import { FolderChange, folderChangeOf, folderForChat, OWNER_ANSWERS, visibleText } from "./folder-change";
 import { UNSUPPORTED } from "@/lib/folders/support";
@@ -1233,6 +1234,7 @@ export function TurnBefore({ m }: { m: Message }) {
       {isLive(m) ? <RunCard m={m} work={work} /> : <ResultCard m={m} s={statsOf(work)} />}
       <JobCards m={m} />
       <TransferCards m={m} />
+      <FolderCards m={m} />
     </div>
   );
 }

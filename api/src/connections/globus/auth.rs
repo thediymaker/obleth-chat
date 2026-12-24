@@ -27,6 +27,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -88,7 +89,29 @@ pub struct Tokens {
     auth_access: Option<String>,
     #[serde(default)]
     auth_refresh: Option<String>,
+    /// Tokens for single collections' files over HTTPS (files.rs), by collection id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    files: BTreeMap<String, FileToken>,
 }
+
+/// A token that reads and writes files on one collection, and nothing else.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+struct FileToken {
+    access: String,
+    expires_at: i64,
+    refresh: Option<String>,
+}
+impl FileToken {
+    fn new(granted: Granted, refresh: Option<String>) -> Self {
+        Self {
+            access: granted.access,
+            expires_at: chrono::Utc::now().timestamp() + granted.expires_in,
+            refresh: granted.refresh.or(refresh),
+        }
+    }
+}
+
 impl Tokens {
     /// Usable for a while yet.
     pub(super) fn fresh(&self) -> bool {
@@ -104,6 +127,12 @@ impl Tokens {
         ]
         .into_iter()
         .flatten()
+        .chain(
+            self.files
+                .values()
+                .flat_map(|f| [Some(f.access.as_str()), f.refresh.as_deref()])
+                .flatten(),
+        )
         .filter(|t| !t.is_empty())
         .collect()
     }
@@ -244,6 +273,7 @@ impl Connections {
                     },
                     auth_access: tokens.auth_access,
                     auth_refresh: tokens.auth_refresh,
+                    files: tokens.files,
                 };
                 let saved = serde_json::to_string(&tokens).unwrap_or_default();
                 sqlx::query("UPDATE connection_credentials SET token=$3, updated_at=NOW() WHERE connection_id=$1 AND user_id=$2")
@@ -277,6 +307,92 @@ impl Connections {
                 "Globus could not be reached. Try again shortly.".into(),
             )),
         }
+    }
+
+    /// The person's token for one collection's files, renewed when it has expired or is
+    /// the one the collection just refused. None when they have not consented to it, or
+    /// no longer: then they are asked. The row stays locked, as for the Transfer token.
+    pub(super) async fn globus_file_token(
+        &self,
+        app: &App,
+        user: Uuid,
+        collection: &str,
+        refused: Option<&str>,
+    ) -> Result<Option<String>, Failure> {
+        let unavailable = || {
+            Failure::Unavailable(
+                "Chat could not read this person's Globus sign-in. Try again shortly.".into(),
+            )
+        };
+        let mut tx = self.pool.begin().await.map_err(|_| unavailable())?;
+        let sealed: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT token FROM connection_credentials WHERE connection_id=$1 AND user_id=$2 FOR UPDATE",
+        )
+        .bind(app.connection)
+        .bind(user)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| unavailable())?;
+        let Some(sealed) = sealed else {
+            return Err(Failure::NotConnected);
+        };
+        let aad = credential_aad(app.connection, user);
+        let Some(mut tokens) = self
+            .unseal(&aad, &sealed)
+            .and_then(|t| serde_json::from_str::<Tokens>(&t).ok())
+        else {
+            return Err(Failure::Reconnect);
+        };
+        let Some(held) = tokens.files.get(collection).cloned() else {
+            return Ok(None);
+        };
+        if held.expires_at - EARLY > chrono::Utc::now().timestamp()
+            && refused != Some(held.access.as_str())
+        {
+            return Ok(Some(held.access));
+        }
+        let answer = match &held.refresh {
+            Some(refresh) => {
+                self.globus_token_request(
+                    app,
+                    &[("grant_type", "refresh_token"), ("refresh_token", refresh)],
+                )
+                .await
+            }
+            None => Ok((400, json!({"error": "invalid_grant"}))),
+        };
+        let renewed = match answer {
+            Ok((200, answer)) => Some(
+                granted(&answer, collection)
+                    .map(|new| FileToken::new(new, held.refresh))
+                    .ok_or_else(|| {
+                        Failure::Unavailable(
+                            "Globus did not renew access to this collection. Try again shortly."
+                                .into(),
+                        )
+                    })?,
+            ),
+            Ok((_, answer)) if answer["error"] == "invalid_grant" => None,
+            _ => {
+                return Err(Failure::Unavailable(
+                    "Globus could not renew access to this collection. Try again shortly.".into(),
+                ))
+            }
+        };
+        let access = renewed.as_ref().map(|t| t.access.clone());
+        match renewed {
+            Some(token) => tokens.files.insert(collection.to_owned(), token),
+            None => tokens.files.remove(collection),
+        };
+        sqlx::query("UPDATE connection_credentials SET token=$3, updated_at=NOW() WHERE connection_id=$1 AND user_id=$2")
+            .bind(app.connection)
+            .bind(user)
+            .bind(self.seal(&aad, &serde_json::to_string(&tokens).unwrap_or_default()))
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| unavailable())?;
+        tx.commit().await.map_err(|_| unavailable())?;
+        Ok(access)
     }
 
     /// Marks a person's Globus sign-in as ended: their tokens are dropped and they are
@@ -380,6 +496,11 @@ impl Connections {
             Some(tokens.access.as_str()),
             tokens.auth_access.as_deref(),
         ];
+        let mut order = order.to_vec();
+        for file in tokens.files.values() {
+            order.push(file.refresh.as_deref());
+            order.push(Some(file.access.as_str()));
+        }
         for token in order.into_iter().flatten().filter(|t| !t.is_empty()) {
             let response = self
                 .clients
@@ -488,7 +609,16 @@ pub fn routes() -> Router<AppState> {
         .route("/api/globus/connect", post(connect))
         .route("/api/globus/callback", get(callback))
         .route("/api/globus/account", delete(disconnect))
+        .route(
+            "/api/globus/transfers",
+            get(super::files::started).post(super::files::start),
+        )
         .route("/api/globus/transfers/{id}", get(super::transfer_card))
+        .route("/api/globus/collections", get(super::files::collections))
+        .route(
+            "/api/globus/collections/{id}/folder",
+            get(super::files::open).post(super::files::create),
+        )
 }
 
 /// Globus as the person sees it: whether it is set up, whether they are connected
@@ -799,8 +929,20 @@ fn transfer_scope(scope: &str) -> bool {
         })
 }
 
+/// A scope for one collection's own files, as Chat asks consent for them (files.rs):
+/// `https://auth.globus.org/scopes/<collection>/https`, and beside it the same
+/// collection's `data_access`.
+fn file_scope(scope: &str) -> Option<String> {
+    let (collection, right) = scope
+        .strip_prefix("https://auth.globus.org/scopes/")?
+        .split_once('/')?;
+    let collection = Uuid::parse_str(collection).ok()?.to_string();
+    matches!(right, "https" | "data_access").then_some(collection)
+}
+
 /// The scopes a trip to Globus asks for: who the person is, a refresh token, and the
-/// Transfer scope, with any collection's data access Globus asked consent for.
+/// Transfer scope, with any collection's data access Globus asked consent for, and
+/// the files of any collection Chat asks consent for.
 fn scopes_for(
     asked: &[String],
     parameters: &serde_json::Map<String, Value>,
@@ -819,12 +961,16 @@ fn scopes_for(
         )
         .collect();
     transfer.dedup();
-    if transfer.len() > 10 || !transfer.iter().all(|s| transfer_scope(s)) {
+    let files: Vec<String> = transfer
+        .extract_if(.., |s| file_scope(s).is_some())
+        .collect();
+    if transfer.len() + files.len() > 10 || !transfer.iter().all(|s| transfer_scope(s)) {
         return Err(ApiError::bad("Those are not scopes Chat asks Globus for"));
     }
     if transfer.is_empty() {
         transfer.push(TRANSFER_SCOPE.into());
     }
+    transfer.extend(files);
     Ok(format!("{IDENTITY_SCOPES} {}", transfer.join(" ")))
 }
 
@@ -1102,6 +1248,35 @@ async fn trade(
                 .collect::<String>()
         })
     };
+    // Access to single collections' files that Globus granted with this trip. Its answer
+    // names each by the collection's id.
+    let mut files: BTreeMap<String, FileToken> = answer["other_tokens"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| Uuid::parse_str(t["resource_server"].as_str()?).ok())
+        .map(|id| id.to_string())
+        .filter_map(|id| Some((id.clone(), FileToken::new(granted(&answer, &id)?, None))))
+        .collect();
+    // What the same person granted before still holds; a trip asks only for what is new.
+    let before = connections.globus_saved(app.connection, user.id).await;
+    if let (Some(before), Some(sub)) = (&before, text("sub")) {
+        let was: Option<String> = sqlx::query_scalar("SELECT options->>'sub' FROM connection_credentials WHERE connection_id=$1 AND user_id=$2")
+            .bind(app.connection)
+            .bind(user.id)
+            .fetch_optional(&connections.pool)
+            .await
+            .ok()
+            .flatten()
+            .flatten();
+        if was.as_deref() == Some(sub.as_str()) {
+            for (collection, token) in &before.files {
+                files
+                    .entry(collection.clone())
+                    .or_insert_with(|| token.clone());
+            }
+        }
+    }
     let tokens = Tokens {
         access: transfer.access,
         expires_at: chrono::Utc::now().timestamp() + transfer.expires_in,
@@ -1109,8 +1284,8 @@ async fn trade(
         scope: transfer.scope,
         auth_access: auth.as_ref().map(|a| a.access.clone()),
         auth_refresh: auth.and_then(|a| a.refresh),
+        files,
     };
-    let before = connections.globus_saved(app.connection, user.id).await;
     let saved = serde_json::to_string(&tokens).unwrap_or_default();
     let sealed = connections.seal(&credential_aad(app.connection, user.id), &saved);
     let options = json!({
@@ -1148,6 +1323,20 @@ async fn trade(
             refresh: before.refresh.filter(|t| !kept.contains(t)),
             auth_access: before.auth_access.filter(|t| !kept.contains(t)),
             auth_refresh: before.auth_refresh.filter(|t| !kept.contains(t)),
+            files: before
+                .files
+                .into_iter()
+                .map(|(collection, f)| {
+                    let left = FileToken {
+                        access: Some(f.access)
+                            .filter(|t| !kept.contains(t))
+                            .unwrap_or_default(),
+                        refresh: f.refresh.filter(|t| !kept.contains(t)),
+                        ..FileToken::default()
+                    };
+                    (collection, left)
+                })
+                .collect(),
             ..Tokens::default()
         };
         if !old.secrets().is_empty() {

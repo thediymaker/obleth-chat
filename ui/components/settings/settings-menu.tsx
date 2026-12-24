@@ -94,7 +94,8 @@ export function SettingsMenu({ onNavigate, footer }: { onNavigate?: () => void; 
           }}
         />
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto pb-3">
+      {/* As wide as the sidebar: the line over Administration reaches both edges without a scroll bar. */}
+      <div className="-mx-2 min-h-0 flex-1 overflow-y-auto px-2 pb-3">
         {query.trim() ? (
           <div className="pt-3">
             <p role="status" className={results.length ? "sr-only" : "px-3 py-1.5 text-sm text-muted-foreground"}>

@@ -372,7 +372,7 @@ async fn delete_group(
         .await?;
     }
     sqlx::query(
-        "UPDATE conversations SET share_scope='none', share_group_id=NULL WHERE share_group_id=$1",
+        "UPDATE conversations SET share_scope='none', share_group_id=NULL, share_preview=FALSE WHERE share_group_id=$1",
     )
     .bind(id)
     .execute(&mut *tx)

@@ -2,6 +2,15 @@
 
 Each release's section is also its GitHub Release notes.
 
+## Unreleased
+
+**Security**
+
+- **A shared chat's app opens for its readers only when its owner turns that on.** v1.14.0 opened the app of every shared chat, including chats shared before the upgrade, while the Share dialog still said readers can't use the workspace. The dialog now has its own switch, **Let them open the app in its preview**, which says what readers can do and read. It is off for every existing share, and turns off when the chat is shared with someone else instead. Owners who want readers to open their app turn it on once. Until then the shared chat shows no Open preview button and the preview's address answers as one that is not shared. Migration `131_share_preview`; `PUT /api/conversations/{id}/share` takes `preview`, its answer carries `previewShared`, and `GET` adds `app` when there is an app to share.
+- **Readers of a shared app no longer get the project's private files.** Chat's own server for plain HTML projects served the whole folder: `.env`, `.git` and `uploads/`, which holds attachments the shared chat hides, such as those of a message edited away. That server no longer serves hidden files, and lists only a folder's HTML pages. For anyone but the owner, whatever server the app uses, Chat refuses hidden files and everything in `uploads/` except attachments the shared chat shows. An app that serves its own pages under `/uploads` needs another path for its readers.
+- **Jupyter and other tools that run code open for the workspace's owner only.** Chat starts Jupyter without a password, so a reader of a shared chat could run code in the owner's workspace, which holds all their projects. Chat now recognises Jupyter, code-server, ttyd and the like by their command, and an open Jupyter server also by its answers, and never opens them to readers, even with the app shared.
+- **A shared app no longer receives its readers' other cookies.** A browser sends a preview's address the cookies other sites set for a domain they share, such as an organisation's sign-in, and Chat passed them to the app's server. For anyone but the owner, the app's server now receives only the cookies it set itself; a cookie set by the page's own script stays in the page. Headers a sign-in proxy adds about the person (`Cf-Access-*`, `X-Auth-Request-*`, `X-Forwarded-User` and the like) reach no app. Scripts on the page can still read cookies that are not HttpOnly, so a preview domain that shares no parent with other services is the safest choice.
+
 ## v1.14.0
 
 **Changes**

@@ -1839,9 +1839,9 @@ const ANSWERS: &str = r##"/api/groups
 /api/conversations/#42/project
 {"project":null}
 /api/conversations/#41/share
-{"groups":[{"id":"#12","name":"Alpha"},{"id":"#11","name":"Lab"}],"share":{"groupId":"#11","groupName":"Lab","ownerName":"test-admin","scope":"group"}}
+{"app":null,"groups":[{"id":"#12","name":"Alpha"},{"id":"#11","name":"Lab"}],"share":{"groupId":"#11","groupName":"Lab","ownerName":"test-admin","previewShared":false,"scope":"group"}}
 /api/conversations/#42/share
-{"groups":[{"id":"#12","name":"Alpha"},{"id":"#11","name":"Lab"}],"share":{"groupId":null,"groupName":null,"ownerName":"test-admin","scope":"none"}}
+{"app":null,"groups":[{"id":"#12","name":"Alpha"},{"id":"#11","name":"Lab"}],"share":{"groupId":null,"groupName":null,"ownerName":"test-admin","previewShared":false,"scope":"none"}}
 shared
-{"groupId":"#11","groupName":"Lab","ownerName":"Bea","preview":null,"scope":"group"}
+{"groupId":"#11","groupName":"Lab","ownerName":"Bea","preview":null,"previewShared":false,"scope":"group"}
 "##;

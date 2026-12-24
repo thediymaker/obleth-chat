@@ -25,6 +25,7 @@ futures-util = "0.3"
 jsonwebtoken = "9"
 openidconnect = { version = "4", default-features = false, features = ["reqwest", "rustls-tls"] }
 prometheus = { version = "0.14", default-features = false }
+percent-encoding = "2"
 rand = "0.8"
 rquickjs = "0.14"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }

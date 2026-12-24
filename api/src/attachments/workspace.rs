@@ -144,6 +144,39 @@ impl Uploads {
     }
 }
 
+/// Whether uploads/`name` in the chat's workspace is an attachment its readers are shown
+/// in the chat: one on a message of the selected path. Anything else in the folder is
+/// the owner's.
+pub async fn shown(
+    pool: &PgPool,
+    owner: Uuid,
+    conversation: Uuid,
+    name: &str,
+) -> Result<bool, sqlx::Error> {
+    if name.is_empty() {
+        return Ok(false);
+    }
+    let path = format!("{FOLDER}/{name}");
+    let ids: Vec<Uuid> = Uploads::of(pool, owner, conversation)
+        .await?
+        .paths
+        .into_iter()
+        .filter(|(_, at)| *at == path)
+        .map(|(id, _)| id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=ANY($1) AND ma.message_id IN {})",
+        crate::shares::path_ids("$2")
+    ))
+    .bind(&ids)
+    .bind(conversation)
+    .fetch_one(pool)
+    .await
+}
+
 /// A name that is one plain file name: no path separators, control characters, or
 /// `.`/`..`, and short enough for any file system.
 fn safe_name(name: &str) -> String {

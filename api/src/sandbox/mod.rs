@@ -178,6 +178,9 @@ pub struct Sandbox {
     #[serde(skip)]
     pub port: i32,
     pub preview_port: Option<i32>,
+    /// The preview's server runs code for whoever opens it, so it is never shared.
+    #[serde(skip)]
+    pub owner_only: bool,
     pub error_message: Option<String>,
     /// Size of the owner's whole workspace volume when last measured.
     pub disk_bytes: Option<i64>,
@@ -223,7 +226,7 @@ fn new_slug() -> String {
         .collect()
 }
 
-const SELECT: &str = "SELECT s.id,s.conversation_id,s.owner_id,s.slug,s.pod_id,p.slug AS pod_slug,p.status,p.pod_ip,s.port,s.preview_port,p.error_message,p.disk_bytes,s.created_at,s.last_used_at FROM sandboxes s JOIN sandbox_pods p ON p.id=s.pod_id";
+const SELECT: &str = "SELECT s.id,s.conversation_id,s.owner_id,s.slug,s.pod_id,p.slug AS pod_slug,p.status,p.pod_ip,s.port,s.preview_port,s.owner_only,p.error_message,p.disk_bytes,s.created_at,s.last_used_at FROM sandboxes s JOIN sandbox_pods p ON p.id=s.pod_id";
 /// How often a running workspace's disk use is measured.
 const DISK_CHECK: Duration = Duration::from_secs(5 * 60);
 /// A start still recorded as starting this long after it began lost its replica
@@ -650,12 +653,13 @@ impl Sandboxes {
     }
     /// The workspace at a preview address when `viewer` may see its preview: its owner
     /// may still use workspaces (as `allowed` decides), and the viewer is the owner or
-    /// can read the workspace's chat, since sharing a chat shares its preview. Asked on
-    /// every request, so unsharing the chat or disabling the owner ends access at once.
+    /// can read the workspace's chat, its owner shared the app with it, and its server
+    /// does not run code for whoever opens it. Asked on every request, so unsharing the
+    /// chat or its app or disabling the owner ends access at once.
     pub async fn viewable(&self, slug: &str, viewer: Uuid) -> Result<Option<Sandbox>, ApiError> {
         Ok(sqlx::query_as::<_, Sandbox>(&format!(
             "{SELECT} JOIN conversations c ON c.id=s.conversation_id JOIN users o ON o.id=s.owner_id \
-             WHERE s.slug=$2 AND o.enabled AND ($3 OR o.role='admin') AND (s.owner_id=$1 OR {sees})",
+             WHERE s.slug=$2 AND o.enabled AND ($3 OR o.role='admin') AND (s.owner_id=$1 OR (c.share_preview AND NOT s.owner_only AND {sees}))",
             sees = crate::shares::SEES
         ))
         .bind(viewer)
@@ -1025,10 +1029,17 @@ impl Sandboxes {
             .await;
     }
 
-    pub async fn set_preview(&self, sandbox: &Sandbox, port: Option<u16>) -> Result<(), ApiError> {
-        sqlx::query("UPDATE sandboxes SET preview_port=$2 WHERE id=$1")
+    /// Records the port the preview shows, and whether only the owner may open it.
+    pub async fn set_preview(
+        &self,
+        sandbox: &Sandbox,
+        port: Option<u16>,
+        owner_only: bool,
+    ) -> Result<(), ApiError> {
+        sqlx::query("UPDATE sandboxes SET preview_port=$2,owner_only=$3 WHERE id=$1")
             .bind(sandbox.id)
             .bind(port.map(i32::from))
+            .bind(owner_only)
             .execute(&self.inner.pool)
             .await?;
         Ok(())
@@ -1730,7 +1741,7 @@ async fn preview_link(
     ))
 }
 
-/// A preview by its address, for its owner or anyone its chat is shared with: what a
+/// A preview by its address, for its owner or anyone its app is shared with: what a
 /// preview's link and a shared chat's Open preview go through. Readers need no
 /// workspace of their own. An asleep workspace is woken, since it was shared to be seen.
 async fn address_link(
@@ -1782,6 +1793,21 @@ async fn preview_ticket(
             Ok(server) => serving |= server.is_some(),
             Err(error) => tracing::warn!("could not restart the workspace server: {error}"),
         }
+    }
+    // What answers now may be a server that runs code, which only its owner may open.
+    if user.id != sandbox.owner_id {
+        let not_viewable = || ApiError::new(StatusCode::NOT_FOUND, preview::NOT_VIEWABLE);
+        let current = sandboxes
+            .viewable(&sandbox.slug, user.id)
+            .await?
+            .ok_or_else(not_viewable)?;
+        tools::check_shared(sandboxes, &current)
+            .await
+            .map_err(ApiError::upstream)?;
+        sandboxes
+            .viewable(&sandbox.slug, user.id)
+            .await?
+            .ok_or_else(not_viewable)?;
     }
     // The ticket, and the preview access it opens, last only as long as this sign-in.
     let session = s

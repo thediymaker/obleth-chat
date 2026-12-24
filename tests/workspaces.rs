@@ -812,15 +812,69 @@ async fn reader(app: &Router, admin: &(String, String)) -> (String, String) {
 }
 
 async fn share(app: &Router, admin: &(String, String), conversation: Uuid, scope: &str) {
+    let shared = share_with(app, admin, conversation, json!({"scope":scope})).await;
+    assert_eq!(shared["scope"], scope);
+}
+
+/// Shares the chat with everyone signed in, and its app too.
+async fn share_app(app: &Router, admin: &(String, String), conversation: Uuid) {
+    let body = json!({"scope":"signed_in","preview":true});
+    let shared = share_with(app, admin, conversation, body).await;
+    assert_eq!(shared["previewShared"], true);
+}
+
+async fn share_with(
+    app: &Router,
+    admin: &(String, String),
+    conversation: Uuid,
+    body: Value,
+) -> Value {
     let mut request = req(
         &format!("/api/conversations/{conversation}/share"),
         "localhost:8085",
         admin,
-        Some(json!({"scope":scope})),
+        Some(body),
     );
     *request.method_mut() = axum::http::Method::PUT;
     let response = app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    let answer: Value = serde_json::from_str(&text(response).await).unwrap();
+    answer["share"].clone()
+}
+
+/// What a reader's shared chat offers as its preview.
+async fn offered(app: &Router, session: &(String, String), conversation: Uuid) -> Value {
+    let path = format!("/api/shared/{conversation}");
+    let response = app
+        .clone()
+        .oneshot(req(&path, "localhost:8085", session, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let shared: Value = serde_json::from_str(&text(response).await).unwrap();
+    shared["share"]["preview"].clone()
+}
+
+/// Opens a shared app as Chat's /preview page does; returns the reader's cookie.
+async fn enter_shared(app: &Router, session: &(String, String)) -> String {
+    let (status, link) = address_link(app, session, "").await;
+    assert_eq!(status, StatusCode::OK, "{link}");
+    let response = app
+        .clone()
+        .oneshot(enter_request(&link, Some(ORIGIN), "POST"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()["set-cookie"].to_str().unwrap();
+    cookie.split(';').next().unwrap().to_owned()
+}
+
+async fn status_of(app: &Router, uri: &str, cookie: &str) -> StatusCode {
+    app.clone()
+        .oneshot(preview_request(uri, Some(cookie)))
+        .await
+        .unwrap()
+        .status()
 }
 
 /// Asks Chat for a preview by its address, as Chat's /preview page does.
@@ -856,7 +910,7 @@ fn tab_request(uri: &str, cookie: Option<&str>) -> Request<Body> {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn a_shared_chat_shares_its_preview_until_it_is_unshared(pool: PgPool) {
+async fn a_shared_app_opens_for_readers_until_it_is_unshared(pool: PgPool) {
     let kube = Arc::new(FakeKube::default());
     kube.set_pod(Some("127.0.0.1"));
     let (app, _) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
@@ -870,19 +924,17 @@ async fn a_shared_chat_shares_its_preview_until_it_is_unshared(pool: PgPool) {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.to_string().contains("not shared with you"), "{body}");
 
+    // Sharing the chat alone does not share its app.
     share(&app, &admin, conversation, "signed_in").await;
-    let response = app
-        .clone()
-        .oneshot(req(
-            &format!("/api/shared/{conversation}"),
-            "localhost:8085",
-            &reader,
-            None,
-        ))
-        .await
-        .unwrap();
-    let shared: Value = serde_json::from_str(&text(response).await).unwrap();
-    assert_eq!(shared["share"]["preview"], format!("/preview/{SLUG}"));
+    assert_eq!(offered(&app, &reader, conversation).await, Value::Null);
+    let (status, _) = address_link(&app, &reader, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    share_app(&app, &admin, conversation).await;
+    assert_eq!(
+        offered(&app, &reader, conversation).await,
+        format!("/preview/{SLUG}")
+    );
 
     // A reader needs no workspace of their own; the page and query come back.
     let (status, link) = address_link(&app, &reader, "?path=%2Fmissions&query=fly%3Dfree").await;
@@ -949,13 +1001,241 @@ async fn a_shared_chat_shares_its_preview_until_it_is_unshared(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn sharing_the_app_covers_only_the_people_it_was_turned_on_for(pool: PgPool) {
+    let (app, _) = app_with(pool.clone(), Some(DOMAIN), None).await;
+    let admin = login(&app).await;
+    let conversation = workspace(&pool, 3000, "stopped").await;
+    share_app(&app, &admin, conversation).await;
+    // Saved again for the same people, it stays on; stopped and shared again, it is off.
+    let same = share_with(&app, &admin, conversation, json!({"scope":"signed_in"})).await;
+    assert_eq!(same["previewShared"], true);
+    let group = Uuid::new_v4();
+    sqlx::query("INSERT INTO user_groups(id,name) VALUES($1,'Lab')")
+        .bind(group)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO user_group_members(group_id,user_id) SELECT $1,id FROM users")
+        .bind(group)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let body = json!({"scope":"group","groupId":group});
+    let other = share_with(&app, &admin, conversation, body).await;
+    assert_eq!(other["previewShared"], false);
+    let none = json!({"scope":"none","preview":true});
+    let none = share_with(&app, &admin, conversation, none).await;
+    assert_eq!(none["previewShared"], false);
+}
+
+/// An app that answers with the path and cookies it was sent, sets a cookie at /set,
+/// and at /api/kernelspecs answers as an open Jupyter server does when `jupyter`.
+async fn serve_telling_app(jupyter: Arc<std::sync::atomic::AtomicBool>) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let routes = Router::new()
+        .route(
+            "/set",
+            get(|| async { ([("set-cookie", "app=a=1; Path=/; Max-Age=600")], "set") }),
+        )
+        .route(
+            "/api/kernelspecs",
+            get(move || {
+                let open = jupyter.load(std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if open {
+                        Ok(Json(json!({"default":"python3","kernelspecs":{}})))
+                    } else {
+                        Err(StatusCode::NOT_FOUND)
+                    }
+                }
+            }),
+        )
+        .fallback(|request: Request<Body>| async move {
+            let header = |name: &str| {
+                request
+                    .headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("-")
+                    .to_owned()
+            };
+            format!(
+                "{} cookies {} email {}",
+                request.uri().path(),
+                header("cookie"),
+                header("x-forwarded-email")
+            )
+        });
+    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    port
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn readers_of_a_shared_app_get_no_private_files(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    kube.set_pod(Some("127.0.0.1"));
+    let (app, _) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
+    let admin = login(&app).await;
+    let reader = reader(&app, &admin).await;
+    let port = serve_app().await;
+    let conversation = workspace(&pool, port, "running").await;
+    share_app(&app, &admin, conversation).await;
+    // One attachment on the path the chat shows, one on a version edited away.
+    let owner: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE username='test-admin'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for (ordinal, name) in [(0, "shown plot.png"), (1, "hidden.csv")] {
+        let (message, file) = (Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query("INSERT INTO messages(id,conversation_id,role,content,ordinal,status) VALUES($1,$2,'user','x',$3,'completed')")
+            .bind(message).bind(conversation).bind(ordinal).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO attachments(id,owner_id,name,mime_type,kind,size,data) VALUES($1,$2,$3,'text/plain','text',1,'x'::bytea)")
+            .bind(file).bind(owner).bind(name).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO message_attachments(message_id,attachment_id,position) VALUES($1,$2,0)",
+        )
+        .bind(message)
+        .bind(file)
+        .execute(&pool)
+        .await
+        .unwrap();
+        if ordinal == 0 {
+            sqlx::query("UPDATE conversations SET selected_leaf_id=$2 WHERE id=$1")
+                .bind(conversation)
+                .bind(message)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+    let cookie = enter_shared(&app, &reader).await;
+    for open in [
+        "/",
+        "/src/main.js",
+        "/uploads/shown%20plot.png",
+        "/static/uploads/logo.png",
+        "/node_modules/.vite/deps/react.js",
+    ] {
+        assert_eq!(
+            status_of(&app, open, &cookie).await,
+            StatusCode::OK,
+            "{open}"
+        );
+    }
+    let fs = format!("/@fs/workspace/{SLUG}/uploads/hidden.csv");
+    let private = [
+        "/uploads/",
+        "/uploads",
+        "//uploads/hidden.csv",
+        "/./uploads/hidden.csv",
+        "/%75ploads/hidden.csv",
+        "/uploads%2Fhidden.csv",
+        "/src/%2e%2e/uploads/hidden.csv",
+        "/uploads/notes.txt",
+        "/.env",
+        "/%2Eenv.local",
+        "/.git/HEAD",
+        "/sub/.git/config",
+        fs.as_str(),
+    ];
+    for path in private {
+        assert_eq!(
+            status_of(&app, path, &cookie).await,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    // The owner's own preview is served as it was.
+    let cookie = enter_preview(&app, &admin, conversation).await;
+    assert_eq!(
+        status_of(&app, "/uploads/hidden.csv", &cookie).await,
+        StatusCode::OK
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_shared_app_receives_only_the_cookies_it_set(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    kube.set_pod(Some("127.0.0.1"));
+    let (app, _) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
+    let admin = login(&app).await;
+    let reader = reader(&app, &admin).await;
+    let port = serve_telling_app(Default::default()).await;
+    let conversation = workspace(&pool, port, "running").await;
+    share_app(&app, &admin, conversation).await;
+    let view = enter_shared(&app, &reader).await;
+    let response = app
+        .clone()
+        .oneshot(preview_request("/set", Some(&view)))
+        .await
+        .unwrap();
+    let set: Vec<String> = response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(set.len(), 2, "the app's cookie and what vouches for it");
+    assert_eq!(set[0], "app=a=1");
+    let ask = |cookies: String| {
+        let app = app.clone();
+        async move {
+            let mut request = preview_request("/whoami", Some(&cookies));
+            request
+                .headers_mut()
+                .insert("x-forwarded-email", "reader@example.com".parse().unwrap());
+            text(app.oneshot(request).await.unwrap()).await
+        }
+    };
+    // A sign-in for the whole organisation stays out, also under the app's cookie name.
+    let all = format!("{view}; sso=secret; app=other-sites; {}", set.join("; "));
+    assert_eq!(ask(all).await, "/whoami cookies app=a=1 email -");
+    assert_eq!(
+        ask(format!("{view}; sso=secret")).await,
+        "/whoami cookies - email -"
+    );
+    // The owner's own app gets every cookie, as before, without Chat's.
+    let view = enter_preview(&app, &admin, conversation).await;
+    assert_eq!(
+        ask(format!("{view}; theme=dark")).await,
+        "/whoami cookies theme=dark email -"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_server_that_runs_code_opens_for_its_owner_only(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    kube.set_pod(Some("127.0.0.1"));
+    let (app, _) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
+    let admin = login(&app).await;
+    let reader = reader(&app, &admin).await;
+    let jupyter = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let port = serve_telling_app(jupyter.clone()).await;
+    let conversation = workspace(&pool, port, "running").await;
+    share_app(&app, &admin, conversation).await;
+    let cookie = enter_shared(&app, &reader).await;
+    assert_eq!(status_of(&app, "/", &cookie).await, StatusCode::OK);
+
+    // The next reader finds a notebook server there: nobody but the owner opens it,
+    // the earlier reader's cookie included.
+    jupyter.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, _) = address_link(&app, &reader, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status_of(&app, "/", &cookie).await, StatusCode::NOT_FOUND);
+    assert_eq!(offered(&app, &reader, conversation).await, Value::Null);
+    let cookie = enter_preview(&app, &admin, conversation).await;
+    assert_eq!(status_of(&app, "/", &cookie).await, StatusCode::OK);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn a_shared_preview_wakes_its_asleep_workspace(pool: PgPool) {
     let kube = Arc::new(FakeKube::default());
     let (app, _) = app_with(pool.clone(), Some(DOMAIN), Some(kube.clone())).await;
     let admin = login(&app).await;
     let reader = reader(&app, &admin).await;
     let conversation = workspace(&pool, 3000, "stopped").await;
-    share(&app, &admin, conversation, "signed_in").await;
+    share_app(&app, &admin, conversation).await;
     let (status, link) = address_link(&app, &reader, "").await;
     assert_eq!(status, StatusCode::OK, "{link}");
     assert_eq!(link["running"], false);

@@ -15,13 +15,88 @@ const SERVER_PID: &str = "/tmp/obleth-$OBLETH_SLUG.pid";
 const SERVER_PORT: &str = "/tmp/obleth-$OBLETH_SLUG.port";
 const SERVER_KIND: &str = "/tmp/obleth-$OBLETH_SLUG.kind";
 
-/// Serves the project folder without caching, so a reload always shows the latest files.
-const STATIC_SERVER: &str = "python3 -c 'import http.server as h, sys
-class H(h.SimpleHTTPRequestHandler):
-    def end_headers(self):
-        self.send_header(\"Cache-Control\", \"no-store\")
-        super().end_headers()
-h.ThreadingHTTPServer((\"0.0.0.0\", int(sys.argv[1])), H).serve_forever()'";
+/// Serves the project folder without caching, so a reload always shows the latest
+/// files. Hidden files (.env, .git) are not served, and a folder without an index.html
+/// lists its pages only. Passed to python3 in single quotes, so it holds none.
+const STATIC_SERVER: &str = include_str!("static_server.py");
+
+/// Programs whose web page runs code or commands for whoever opens it.
+const RUNS_CODE: [&str; 9] = [
+    "jupyter",
+    "jupyterlab",
+    "jupyterhub",
+    "code-server",
+    "openvscode-server",
+    "ttyd",
+    "gotty",
+    "wetty",
+    "filebrowser",
+];
+
+/// Whether a server's command starts a program that runs code for whoever opens it, so
+/// its preview is never shared. `runs_code` asks the running server as well.
+fn command_runs_code(command: &str) -> bool {
+    let command = command.to_ascii_lowercase();
+    let words: Vec<&str> = command
+        .split(|c: char| c.is_whitespace() || "/;&|()'\"`=$<>".contains(c))
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(i, word)| {
+        RUNS_CODE.contains(word)
+            || word.starts_with("jupyter-")
+            || (*word == "notebook" && i > 0 && words[i - 1] == "-m")
+            || (*word == "marimo" && words.get(i + 1) == Some(&"edit"))
+    })
+}
+
+/// Whether the server at `ip` and `port` is a Jupyter server open to anyone who
+/// reaches it, however it was started: only such a server lists its kernels unasked.
+async fn runs_code(sb: &Sandboxes, ip: &str, port: u16) -> bool {
+    let answer = sb
+        .http()
+        .get(format!("{}/api/kernelspecs", base_url(ip, port)))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await;
+    let Ok(mut answer) = answer else { return false };
+    if !answer.status().is_success() {
+        return false;
+    }
+    // The start is enough to tell; an app's own answer here may be of any size.
+    let mut start = Vec::new();
+    while start.len() < 4096 {
+        match answer.chunk().await {
+            Ok(Some(chunk)) => start.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&start).contains("\"kernelspecs\"")
+}
+
+/// Before someone other than the owner opens the preview: marks its server the
+/// owner's alone when it turns out to run code, as one started before Chat kept that
+/// or from inside a script may.
+pub async fn check_shared(sb: &Sandboxes, sandbox: &Sandbox) -> Result<(), String> {
+    let (Some(ip), Some(port)) = (sandbox.pod_ip.as_deref(), sandbox.preview_port) else {
+        return Ok(());
+    };
+    let port = u16::try_from(port).unwrap_or_default();
+    if !sandbox.owner_only && runs_code(sb, ip, port).await {
+        sb.set_preview(sandbox, Some(port), true)
+            .await
+            .map_err(|e| e.1)?;
+    }
+    Ok(())
+}
+
+/// A pod's server as a URL; an IPv6 address goes in brackets.
+fn base_url(ip: &str, port: u16) -> String {
+    if ip.contains(':') {
+        format!("http://[{ip}]:{port}")
+    } else {
+        format!("http://{ip}:{port}")
+    }
+}
 
 pub struct Outcome {
     pub ok: bool,
@@ -128,7 +203,8 @@ pub fn system_prompt(sandbox: &Sandbox, instructions: Option<&str>, context: &st
 - Never start, stop or kill the dev server yourself (no `npm run dev`, kill or pkill). Call start_server only for other kinds of servers (on port {port}) or to restart after changing package.json or the framework config.
 - After every file change the tool result says whether the preview still compiles, or for a plain HTML site whether the script parses. If it reports an error, fix it before replying.
 - Compiling is not the same as working: what happens in the page shows only in a browser. After starting or changing a web app, and before saying it works, call check_preview: it opens the app in a headless browser and returns its console messages, uncaught errors with file and line, files that failed to load, a screenshot when you can see images, and what the person's own open preview logged. Read the errors there and fix their cause instead of guessing, then check again. Do not ask the person to open the browser's developer tools for you.
-- The preview pane shows any web server, in any language: Flask, FastAPI (uvicorn), Streamlit or Gradio in Python, axum or actix in Rust, net/http in Go, and so on. It must listen on 0.0.0.0 port {port}; start it with start_server. For a Jupyter notebook, start `jupyter lab --ip 0.0.0.0 --port {port} --no-browser --IdentityProvider.token= --ServerApp.tornado_settings='{{\"headers\":{{\"Content-Security-Policy\":\"frame-ancestors *\"}}}}'` with start_server.
+- The preview pane shows any web server, in any language: Flask, FastAPI (uvicorn), Streamlit or Gradio in Python, axum or actix in Rust, net/http in Go, and so on. It must listen on 0.0.0.0 port {port}; start it with start_server. For a Jupyter notebook, start `jupyter lab --ip 0.0.0.0 --port {port} --no-browser --IdentityProvider.token= --ServerApp.tornado_settings='{{\"headers\":{{\"Content-Security-Policy\":\"frame-ancestors *\"}}}}'` with start_server; only the person can open it, even when the chat is shared.
+- People the chat is shared with can open the app when the person allows it, but not uploads/ or hidden files such as .env: copy an image or data file the app shows out of uploads/ into the project, and never put a password or key where the app's server hands it out.
 - Terminal apps (TUIs with ratatui, crossterm, curses, Textual or bubbletea, terminal games, REPLs, anything that reads the keyboard) run in the person's Terminal tab: build and test them with run_command, then call run_in_terminal with the command so they can use the app there. Never run them with run_command, which has no keyboard and would wait until it times out, and never rebuild a terminal app as a web page unless asked.
 - Desktop GUI windows (Tkinter, Qt, pygame) cannot be shown yet: say so, and offer a terminal or web version.
 - For scripts, data work and class assignments no web app is needed: Python 3 with numpy, pandas, matplotlib, scipy, scikit-learn, pytest, Jupyter, Flask, FastAPI and uvicorn is installed, as are uv, Rust (cargo, with rustfmt and clippy), Go, gcc, g++ and make. The system Python is read-only, so a plain `pip install` fails with Permission denied and `--user` is refused: for any other package, first create a project environment with `python3 -m venv --system-site-packages .venv`, then use `.venv/bin/pip install …` and `.venv/bin/python`. It lives in the project, so it survives the workspace sleeping. Very large packages such as PyTorch can run out of the workspace's memory while installing; say so and choose smaller ones where you can. Save plots and results as files (PNG, SVG or CSV) in the project and tell the person their names: they open them in the Files tab of the workspace pane.
@@ -1085,6 +1161,11 @@ async fn start_server(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolRe
     if script.trim().is_empty() || script.len() > 4096 {
         return Err("The command must be between 1 and 4096 characters".into());
     }
+    // Closed until the new server has answered and is known to be one others may open:
+    // the port may be the one the last server had.
+    sb.set_preview(sandbox, None, sandbox.owner_only)
+        .await
+        .map_err(|e| e.1)?;
     // A new process group per server so a restart stops the whole tree.
     let launcher = format!(
         "if [ -s {SERVER_PID} ]; then kill -TERM -\"$(cat {SERVER_PID})\" 2>/dev/null; sleep 1; fi; \
@@ -1114,7 +1195,7 @@ async fn start_server(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolRe
     if !matches!(sb.confirm_pod(sandbox).await, Ok(true)) {
         return Err("The workspace stopped. Try again to start it.".into());
     }
-    let url = format!("http://{ip}:{port}/");
+    let url = format!("{}/", base_url(ip, port));
     let started = Instant::now();
     let mut ready = false;
     let mut polls = 0;
@@ -1157,9 +1238,19 @@ async fn start_server(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolRe
             shorten(&log, 4096)
         ));
     }
-    sb.set_preview(sandbox, Some(port)).await.map_err(|e| e.1)?;
+    // Chat's own commands start a dev server or its file server, never one that runs code.
+    let owner_only = command_runs_code(script)
+        || (arg(args, "kind").is_empty() && runs_code(sb, ip, port).await);
+    sb.set_preview(sandbox, Some(port), owner_only)
+        .await
+        .map_err(|e| e.1)?;
+    let private = if owner_only {
+        " It runs code for whoever opens it, so only they can open it, even when the chat is shared."
+    } else {
+        ""
+    };
     Ok((
-        format!("The server is running on port {port} and the user can see it in the preview pane. Recent output:\n{}", shorten(&log, 3000)),
+        format!("The server is running on port {port} and the user can see it in the preview pane.{private} Recent output:\n{}", shorten(&log, 3000)),
         format!("Port {port} · ready in {:.0}s", started.elapsed().as_secs_f32()),
         Some(port),
     ))
@@ -1252,7 +1343,7 @@ pub async fn ensure_dev_server(
         }
         "next" => format!("npm run dev -- -H 0.0.0.0 -p {port}"),
         "vite" => format!("npm run dev -- --host 0.0.0.0 --port {port} --strictPort"),
-        "static" => format!("{STATIC_SERVER} {port}"),
+        "static" => format!("python3 -c '{STATIC_SERVER}' {port}"),
         _ => return Ok(None),
     };
     start_server(
@@ -1405,7 +1496,7 @@ async fn compile_check(
     }
     let response = sb
         .http()
-        .get(format!("http://{ip}:{port}{route}"))
+        .get(format!("{}{route}", base_url(ip, port)))
         .timeout(Duration::from_secs(60))
         .send()
         .await;
@@ -2037,6 +2128,89 @@ mod tests {
     }
 
     #[test]
+    fn servers_that_run_code_are_told_apart_by_command() {
+        for command in [
+            "jupyter lab --ip 0.0.0.0 --port 3000 --no-browser --IdentityProvider.token=",
+            ".venv/bin/jupyter-lab --port 3000",
+            "cd nb && python3 -m jupyterlab",
+            "python -m notebook --port 3000",
+            "PORT=3000 exec code-server --auth none",
+            "ttyd -p 3000 bash",
+            "marimo edit nb.py --host 0.0.0.0",
+        ] {
+            assert!(command_runs_code(command), "{command}");
+        }
+        for command in [
+            "python3 app.py",
+            "marimo run nb.py",
+            "streamlit run notebook.py",
+            "python3 -m http.server 3000 --bind 0.0.0.0",
+            "uvicorn jupyter_viewer:app --port 3000",
+        ] {
+            assert!(!command_runs_code(command), "{command}");
+        }
+    }
+
+    /// Chat's file server, run as a workspace runs it.
+    #[test]
+    fn the_file_server_keeps_hidden_files_and_listings_back() {
+        use std::io::{Read, Write};
+        assert!(
+            !STATIC_SERVER.contains('\''),
+            "it is passed in single quotes"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in [
+            ("game.html", "a game"),
+            (".env", "KEY=1"),
+            (".git/HEAD", "ref"),
+            ("uploads/a.csv", "1"),
+            ("sub/index.html", "sub"),
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut server = std::process::Command::new("sh")
+            .args(["-c", &format!("exec python3 -c '{STATIC_SERVER}' {port}")])
+            .current_dir(dir.path())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let get = |path: &str| {
+            for _ in 0..100 {
+                if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    write!(stream, "GET {path} HTTP/1.0\r\n\r\n").unwrap();
+                    let mut answer = String::new();
+                    stream.read_to_string(&mut answer).unwrap();
+                    return answer;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("the file server did not start");
+        };
+        let ok = |answer: &str| answer.contains(" 200 ");
+        let home = get("/");
+        assert!(ok(&home) && home.contains("game.html"), "{home}");
+        assert!(
+            !home.contains("uploads") && !home.contains(".env"),
+            "{home}"
+        );
+        assert!(ok(&get("/game.html?x=1")) && get("/sub/").ends_with("sub"));
+        assert!(ok(&get("/uploads/a.csv")));
+        for path in ["/.env", "/%2eenv", "/.git/HEAD", "/.git/", "/uploads/"] {
+            assert!(get(path).contains(" 404 "), "{path}");
+        }
+        server.kill().unwrap();
+        server.wait().unwrap();
+    }
+
+    #[test]
     fn system_prompt_names_the_project_folder_and_port() {
         let now = chrono::Utc::now();
         let sandbox = Sandbox {
@@ -2050,6 +2224,7 @@ mod tests {
             pod_ip: None,
             port: 3004,
             preview_port: None,
+            owner_only: false,
             error_message: None,
             disk_bytes: None,
             created_at: now,

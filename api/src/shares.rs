@@ -1,7 +1,8 @@
 //! Shared chats: an owner shares a chat, read-only and live, with one group or with
 //! every signed-in account that has its link. Viewers read it as it grows, open its
-//! attachments, images and its workspace's preview, and can fork it into a chat of
-//! their own. Everything that changes the chat stays the owner's.
+//! attachments and images, and can fork it into a chat of their own. They can open the
+//! app its workspace runs only when the owner shares that too. Everything that changes
+//! the chat stays the owner's.
 
 use crate::{
     auth::Identity,
@@ -75,11 +76,13 @@ struct Share {
     group_id: Option<Uuid>,
     group_name: Option<String>,
     owner_name: String,
+    /// Whether the people it is shared with may open its workspace's app.
+    preview_shared: bool,
 }
 
 async fn share(pool: &PgPool, id: Uuid) -> Result<Share, ApiError> {
     Ok(sqlx::query_as(
-        "SELECT c.share_scope AS scope, c.share_group_id AS group_id, g.name AS group_name, u.display_name AS owner_name
+        "SELECT c.share_scope AS scope, c.share_group_id AS group_id, g.name AS group_name, u.display_name AS owner_name, c.share_preview AS preview_shared
          FROM conversations c JOIN users u ON u.id = c.owner_id LEFT JOIN user_groups g ON g.id = c.share_group_id WHERE c.id = $1",
     )
     .bind(id)
@@ -106,8 +109,13 @@ async fn sharing(
     let user = s.auth.require(&headers, false).await?;
     let pool = &s.store.pool;
     owned(pool, &user, id).await?;
+    // Whether there is an app to share, and whether what runs now stays the owner's.
+    let app = match app(&s, user.id, id).await? {
+        Some(sandbox) => json!({"ownerOnly": sandbox.owner_only}),
+        None => Value::Null,
+    };
     Ok(Json(
-        json!({"share":share(pool, id).await?,"groups":shareable(pool, &user).await?}),
+        json!({"share":share(pool, id).await?,"groups":shareable(pool, &user).await?,"app":app}),
     ))
 }
 
@@ -117,6 +125,9 @@ async fn sharing(
 struct ShareInput {
     scope: String,
     group_id: Option<Uuid>,
+    /// Whether they may also open the app the chat's workspace runs. Left out, it stays
+    /// as it was for the same people and is off for others.
+    preview: Option<bool>,
 }
 
 async fn set_sharing(
@@ -146,11 +157,16 @@ async fn set_sharing(
             ))
         }
     };
-    sqlx::query("UPDATE conversations SET share_scope = $3, share_group_id = $4 WHERE id = $1 AND owner_id = $2")
+    sqlx::query(
+        "UPDATE conversations SET share_scope = $3, share_group_id = $4,
+             share_preview = $3 <> 'none' AND COALESCE($5, share_preview AND share_scope = $3 AND share_group_id IS NOT DISTINCT FROM $4)
+         WHERE id = $1 AND owner_id = $2",
+    )
         .bind(id)
         .bind(user.id)
         .bind(&body.scope)
         .bind(group)
+        .bind(body.preview)
         .execute(pool)
         .await?;
     Ok(Json(json!({"share":share(pool, id).await?})))
@@ -207,8 +223,8 @@ pub(crate) fn tagged(mut response: Response, tag: &str) -> Result<Response, ApiE
 async fn version(pool: &PgPool, id: Uuid) -> Result<String, ApiError> {
     let digest: String = sqlx::query_scalar(
         "SELECT md5(concat_ws('|', c.updated_at, c.title, c.active_generation, c.generation_cancel_requested,
-                c.share_scope, c.share_group_id, c.selected_leaf_id, g.name, u.display_name,
-                (SELECT s.slug FROM sandboxes s WHERE s.conversation_id = c.id),
+                c.share_scope, c.share_group_id, c.share_preview, c.selected_leaf_id, g.name, u.display_name,
+                (SELECT concat_ws(':', s.slug, s.owner_only) FROM sandboxes s WHERE s.conversation_id = c.id),
                 (SELECT string_agg(concat_ws(':', m.id, m.status, octet_length(m.content),
                         octet_length(m.reasoning_content), pg_column_size(m.activity)), ',' ORDER BY m.ordinal)
                  FROM messages m WHERE m.conversation_id = c.id)))
@@ -258,6 +274,17 @@ async fn shared(s: &AppState, user: &Identity, owner: Uuid, id: Uuid) -> Result<
 /// Where a viewer opens the chat's preview, when the chat has a workspace and they may
 /// see its preview: Chat's page for it, which wakes the workspace if it sleeps.
 async fn preview(s: &AppState, viewer: Uuid, id: Uuid) -> Result<Option<String>, ApiError> {
+    Ok(app(s, viewer, id)
+        .await?
+        .map(|sandbox| format!("/preview/{}", sandbox.slug)))
+}
+
+/// The chat's workspace, when previews are set up here and `viewer` may open its own.
+async fn app(
+    s: &AppState,
+    viewer: Uuid,
+    id: Uuid,
+) -> Result<Option<crate::sandbox::Sandbox>, ApiError> {
     let Some(sandboxes) = s
         .sandboxes
         .as_ref()
@@ -270,13 +297,10 @@ async fn preview(s: &AppState, viewer: Uuid, id: Uuid) -> Result<Option<String>,
             .bind(id)
             .fetch_optional(&s.store.pool)
             .await?;
-    let Some(slug) = slug else {
-        return Ok(None);
-    };
-    Ok(sandboxes
-        .viewable(&slug, viewer)
-        .await?
-        .map(|_| format!("/preview/{slug}")))
+    match slug {
+        Some(slug) => sandboxes.viewable(&slug, viewer).await,
+        None => Ok(None),
+    }
 }
 
 async fn fork(

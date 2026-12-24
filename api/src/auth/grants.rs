@@ -434,14 +434,14 @@ impl Grants {
                 if grant.fresh {
                     // Not due for a refresh, so it can't be claimed, and unreadable.
                     tracing::warn!("a stored sign-in could not be decrypted; ending it");
-                    if self.end(&grant, "unreadable").await? {
+                    if self.end(&grant, "unreadable", false).await? {
                         return Ok(None);
                     }
                     continue;
                 }
             }
             if doomed {
-                if self.end(&grant, "unconfirmed").await? {
+                if self.end(&grant, "unconfirmed", false).await? {
                     return Ok(None);
                 }
                 continue;
@@ -490,7 +490,7 @@ impl Grants {
         let Some(refresh) = self.open("refresh", grant.id, grant.user_id, &grant.refresh_token)
         else {
             tracing::warn!("a stored sign-in could not be decrypted; ending it");
-            if self.end(&grant, "unreadable").await? {
+            if self.end(&grant, "unreadable", false).await? {
                 return Ok(None);
             }
             return self.stored(grant.id).await;
@@ -525,7 +525,7 @@ impl Grants {
                     .map_or(refresh, |token| token.secret().clone());
                 let oidc = self.oidc.clone();
                 self.tasks.spawn(async move { oidc.revoke(&live).await });
-                if self.end(&grant, reason).await? {
+                if self.end(&grant, reason, true).await? {
                     return Ok(None);
                 }
                 self.stored(grant.id).await
@@ -549,7 +549,7 @@ impl Grants {
                 }
             }
             (Err(RefreshFailure::Rejected), _) => {
-                if self.end(&grant, "refused").await? {
+                if self.end(&grant, "refused", false).await? {
                     return Ok(None);
                 }
                 // Another refresh replaced the token meanwhile, and its result stands.
@@ -671,7 +671,9 @@ impl Grants {
     /// unless another refresh replaced the grant's token meanwhile: then it returns
     /// false and ends nothing. The provider already refused the token, so it is not
     /// queued for revocation.
-    async fn end(&self, grant: &GrantRow, reason: &str) -> Result<bool, ApiError> {
+    /// `shut_out` says the person's groups no longer let them in at all, which ends the
+    /// tokens of their other single sign-ons too.
+    async fn end(&self, grant: &GrantRow, reason: &str, shut_out: bool) -> Result<bool, ApiError> {
         let mut tx = self.pool.begin().await?;
         let ended = sqlx::query("DELETE FROM oidc_grants WHERE id = $1 AND refresh_token = $2")
             .bind(grant.id)
@@ -687,6 +689,9 @@ impl Grants {
             .execute(&mut *tx)
             .await?;
         end_session(&mut tx, grant.user_id, grant.session_id).await?;
+        if shut_out {
+            super::tokens::revoke_single_sign_on(&mut tx, grant.user_id).await?;
+        }
         audit::record(
             &mut *tx,
             None,

@@ -98,6 +98,8 @@ pub enum TurnEnd {
     Revoked,
     /// The model sent nothing for STALL_SECS. A tool turn pauses instead.
     Stalled,
+    /// A tool turn used up its working time. It pauses, as a stalled one does.
+    OutOfTime,
     Failed(String),
 }
 
@@ -114,6 +116,7 @@ impl TurnEnd {
                 crate::STALL_SECS / 60
             )
             .into(),
+            TurnEnd::OutOfTime => "The reply used up its working time".into(),
             TurnEnd::Failed(message) => message.as_str().into(),
         }
     }
@@ -127,7 +130,7 @@ impl TurnEnd {
             | TurnEnd::ShuttingDown
             | TurnEnd::SessionEnded
             | TurnEnd::Revoked => "interrupted",
-            TurnEnd::Stalled | TurnEnd::Failed(_) => "error",
+            TurnEnd::Stalled | TurnEnd::OutOfTime | TurnEnd::Failed(_) => "error",
         }
     }
 }

@@ -616,6 +616,7 @@ async fn settle(
         usage,
         if kept { "completed" } else { "error" },
         written,
+        operations::Silent::Requests(0),
     )
     .await?;
     tx.commit().await?;

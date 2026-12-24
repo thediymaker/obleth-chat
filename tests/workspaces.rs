@@ -52,6 +52,9 @@ struct FakeKube {
     on_list: Mutex<Option<(PgPool, String)>>,
     /// Answers 500 to everything, as an API server that is down.
     down: std::sync::atomic::AtomicBool,
+    /// Where commands run in the pod, on this machine: its /workspace and /tmp are
+    /// folders in here. Without one, the pod takes no commands.
+    home: Mutex<Option<PathBuf>>,
 }
 
 impl FakeKube {
@@ -161,6 +164,7 @@ async fn serve_kube(kube: Arc<FakeKube>) -> (String, PathBuf) {
                 },
             ),
         )
+        .route("/api/v1/namespaces/nowhere/pods/{name}/exec", get(fake_exec))
         .route(
             "/api/v1/namespaces/nowhere/pods",
             get(|State(kube): State<Arc<FakeKube>>| async move {
@@ -199,7 +203,10 @@ async fn serve_kube(kube: Arc<FakeKube>) -> (String, PathBuf) {
         )
         .route(
             "/api/v1/namespaces/nowhere/persistentvolumeclaims/{name}",
-            axum::routing::delete(
+            get(|Path(name): Path<String>| async move {
+                Json(json!({"metadata": {"name": name}}))
+            })
+            .delete(
                 |State(kube): State<Arc<FakeKube>>, Path(name): Path<String>| async move {
                     kube.volumes
                         .lock()
@@ -248,6 +255,53 @@ async fn serve_kube(kube: Arc<FakeKube>) -> (String, PathBuf) {
     };
     tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     (format!("https://{address}"), ca_file)
+}
+
+/// The pod's exec: runs the command here, with the pod's folders under `home`, over
+/// the cluster's channel protocol.
+async fn fake_exec(
+    State(kube): State<Arc<FakeKube>>,
+    uri: Uri,
+    upgrade: axum::extract::ws::WebSocketUpgrade,
+) -> axum::response::Response {
+    use axum::{extract::ws::Message, response::IntoResponse};
+    let Some(home) = kube.home.lock().unwrap().clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let at = home.display().to_string();
+    let argv: Vec<String> = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+        .filter(|(name, _)| name == "command")
+        .map(|(_, arg)| {
+            // In this order: `at` is under /tmp itself.
+            arg.replace("cd /tmp", &format!("cd {at}/tmp"))
+                .replace("/tmp/obleth-", &format!("{at}/tmp/obleth-"))
+                .replace("/workspace", &format!("{at}/workspace"))
+        })
+        .collect();
+    upgrade
+        .protocols(["v5.channel.k8s.io"])
+        .on_upgrade(move |mut socket| async move {
+            let output = tokio::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await
+                .unwrap();
+            let status = match output.status.code() {
+                Some(0) => json!({"status":"Success"}),
+                code => json!({"status":"Failure","reason":"NonZeroExitCode","details":{"causes":[
+                    {"reason":"ExitCode","message":code.unwrap_or(1).to_string()}]}}),
+            };
+            for (channel, data) in [
+                (1u8, output.stdout),
+                (2, output.stderr),
+                (3, status.to_string().into_bytes()),
+            ] {
+                let frame = [&[channel][..], &data].concat();
+                let _ = socket.send(Message::Binary(frame.into())).await;
+            }
+            let _ = socket.send(Message::Close(None)).await;
+        })
 }
 
 async fn app(pool: PgPool, preview_domain: Option<&str>) -> Router {
@@ -812,15 +866,69 @@ async fn reader(app: &Router, admin: &(String, String)) -> (String, String) {
 }
 
 async fn share(app: &Router, admin: &(String, String), conversation: Uuid, scope: &str) {
+    let shared = share_with(app, admin, conversation, json!({"scope":scope})).await;
+    assert_eq!(shared["scope"], scope);
+}
+
+/// Shares the chat with everyone signed in, and its app too.
+async fn share_app(app: &Router, admin: &(String, String), conversation: Uuid) {
+    let body = json!({"scope":"signed_in","preview":true});
+    let shared = share_with(app, admin, conversation, body).await;
+    assert_eq!(shared["previewShared"], true);
+}
+
+async fn share_with(
+    app: &Router,
+    admin: &(String, String),
+    conversation: Uuid,
+    body: Value,
+) -> Value {
     let mut request = req(
         &format!("/api/conversations/{conversation}/share"),
         "localhost:8085",
         admin,
-        Some(json!({"scope":scope})),
+        Some(body),
     );
     *request.method_mut() = axum::http::Method::PUT;
     let response = app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    let answer: Value = serde_json::from_str(&text(response).await).unwrap();
+    answer["share"].clone()
+}
+
+/// What a reader's shared chat offers as its preview.
+async fn offered(app: &Router, session: &(String, String), conversation: Uuid) -> Value {
+    let path = format!("/api/shared/{conversation}");
+    let response = app
+        .clone()
+        .oneshot(req(&path, "localhost:8085", session, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let shared: Value = serde_json::from_str(&text(response).await).unwrap();
+    shared["share"]["preview"].clone()
+}
+
+/// Opens a shared app as Chat's /preview page does; returns the reader's cookie.
+async fn enter_shared(app: &Router, session: &(String, String)) -> String {
+    let (status, link) = address_link(app, session, "").await;
+    assert_eq!(status, StatusCode::OK, "{link}");
+    let response = app
+        .clone()
+        .oneshot(enter_request(&link, Some(ORIGIN), "POST"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()["set-cookie"].to_str().unwrap();
+    cookie.split(';').next().unwrap().to_owned()
+}
+
+async fn status_of(app: &Router, uri: &str, cookie: &str) -> StatusCode {
+    app.clone()
+        .oneshot(preview_request(uri, Some(cookie)))
+        .await
+        .unwrap()
+        .status()
 }
 
 /// Asks Chat for a preview by its address, as Chat's /preview page does.
@@ -856,7 +964,7 @@ fn tab_request(uri: &str, cookie: Option<&str>) -> Request<Body> {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn a_shared_chat_shares_its_preview_until_it_is_unshared(pool: PgPool) {
+async fn a_shared_app_opens_for_readers_until_it_is_unshared(pool: PgPool) {
     let kube = Arc::new(FakeKube::default());
     kube.set_pod(Some("127.0.0.1"));
     let (app, _) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
@@ -870,19 +978,17 @@ async fn a_shared_chat_shares_its_preview_until_it_is_unshared(pool: PgPool) {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.to_string().contains("not shared with you"), "{body}");
 
+    // Sharing the chat alone does not share its app.
     share(&app, &admin, conversation, "signed_in").await;
-    let response = app
-        .clone()
-        .oneshot(req(
-            &format!("/api/shared/{conversation}"),
-            "localhost:8085",
-            &reader,
-            None,
-        ))
-        .await
-        .unwrap();
-    let shared: Value = serde_json::from_str(&text(response).await).unwrap();
-    assert_eq!(shared["share"]["preview"], format!("/preview/{SLUG}"));
+    assert_eq!(offered(&app, &reader, conversation).await, Value::Null);
+    let (status, _) = address_link(&app, &reader, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    share_app(&app, &admin, conversation).await;
+    assert_eq!(
+        offered(&app, &reader, conversation).await,
+        format!("/preview/{SLUG}")
+    );
 
     // A reader needs no workspace of their own; the page and query come back.
     let (status, link) = address_link(&app, &reader, "?path=%2Fmissions&query=fly%3Dfree").await;
@@ -949,13 +1055,241 @@ async fn a_shared_chat_shares_its_preview_until_it_is_unshared(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn sharing_the_app_covers_only_the_people_it_was_turned_on_for(pool: PgPool) {
+    let (app, _) = app_with(pool.clone(), Some(DOMAIN), None).await;
+    let admin = login(&app).await;
+    let conversation = workspace(&pool, 3000, "stopped").await;
+    share_app(&app, &admin, conversation).await;
+    // Saved again for the same people, it stays on; stopped and shared again, it is off.
+    let same = share_with(&app, &admin, conversation, json!({"scope":"signed_in"})).await;
+    assert_eq!(same["previewShared"], true);
+    let group = Uuid::new_v4();
+    sqlx::query("INSERT INTO user_groups(id,name) VALUES($1,'Lab')")
+        .bind(group)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO user_group_members(group_id,user_id) SELECT $1,id FROM users")
+        .bind(group)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let body = json!({"scope":"group","groupId":group});
+    let other = share_with(&app, &admin, conversation, body).await;
+    assert_eq!(other["previewShared"], false);
+    let none = json!({"scope":"none","preview":true});
+    let none = share_with(&app, &admin, conversation, none).await;
+    assert_eq!(none["previewShared"], false);
+}
+
+/// An app that answers with the path and cookies it was sent, sets a cookie at /set,
+/// and at /api/kernelspecs answers as an open Jupyter server does when `jupyter`.
+async fn serve_telling_app(jupyter: Arc<std::sync::atomic::AtomicBool>) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let routes = Router::new()
+        .route(
+            "/set",
+            get(|| async { ([("set-cookie", "app=a=1; Path=/; Max-Age=600")], "set") }),
+        )
+        .route(
+            "/api/kernelspecs",
+            get(move || {
+                let open = jupyter.load(std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if open {
+                        Ok(Json(json!({"default":"python3","kernelspecs":{}})))
+                    } else {
+                        Err(StatusCode::NOT_FOUND)
+                    }
+                }
+            }),
+        )
+        .fallback(|request: Request<Body>| async move {
+            let header = |name: &str| {
+                request
+                    .headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("-")
+                    .to_owned()
+            };
+            format!(
+                "{} cookies {} email {}",
+                request.uri().path(),
+                header("cookie"),
+                header("x-forwarded-email")
+            )
+        });
+    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    port
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn readers_of_a_shared_app_get_no_private_files(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    kube.set_pod(Some("127.0.0.1"));
+    let (app, _) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
+    let admin = login(&app).await;
+    let reader = reader(&app, &admin).await;
+    let port = serve_app().await;
+    let conversation = workspace(&pool, port, "running").await;
+    share_app(&app, &admin, conversation).await;
+    // One attachment on the path the chat shows, one on a version edited away.
+    let owner: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE username='test-admin'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for (ordinal, name) in [(0, "shown plot.png"), (1, "hidden.csv")] {
+        let (message, file) = (Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query("INSERT INTO messages(id,conversation_id,role,content,ordinal,status) VALUES($1,$2,'user','x',$3,'completed')")
+            .bind(message).bind(conversation).bind(ordinal).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO attachments(id,owner_id,name,mime_type,kind,size,data) VALUES($1,$2,$3,'text/plain','text',1,'x'::bytea)")
+            .bind(file).bind(owner).bind(name).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO message_attachments(message_id,attachment_id,position) VALUES($1,$2,0)",
+        )
+        .bind(message)
+        .bind(file)
+        .execute(&pool)
+        .await
+        .unwrap();
+        if ordinal == 0 {
+            sqlx::query("UPDATE conversations SET selected_leaf_id=$2 WHERE id=$1")
+                .bind(conversation)
+                .bind(message)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+    let cookie = enter_shared(&app, &reader).await;
+    for open in [
+        "/",
+        "/src/main.js",
+        "/uploads/shown%20plot.png",
+        "/static/uploads/logo.png",
+        "/node_modules/.vite/deps/react.js",
+    ] {
+        assert_eq!(
+            status_of(&app, open, &cookie).await,
+            StatusCode::OK,
+            "{open}"
+        );
+    }
+    let fs = format!("/@fs/workspace/{SLUG}/uploads/hidden.csv");
+    let private = [
+        "/uploads/",
+        "/uploads",
+        "//uploads/hidden.csv",
+        "/./uploads/hidden.csv",
+        "/%75ploads/hidden.csv",
+        "/uploads%2Fhidden.csv",
+        "/src/%2e%2e/uploads/hidden.csv",
+        "/uploads/notes.txt",
+        "/.env",
+        "/%2Eenv.local",
+        "/.git/HEAD",
+        "/sub/.git/config",
+        fs.as_str(),
+    ];
+    for path in private {
+        assert_eq!(
+            status_of(&app, path, &cookie).await,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    // The owner's own preview is served as it was.
+    let cookie = enter_preview(&app, &admin, conversation).await;
+    assert_eq!(
+        status_of(&app, "/uploads/hidden.csv", &cookie).await,
+        StatusCode::OK
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_shared_app_receives_only_the_cookies_it_set(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    kube.set_pod(Some("127.0.0.1"));
+    let (app, _) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
+    let admin = login(&app).await;
+    let reader = reader(&app, &admin).await;
+    let port = serve_telling_app(Default::default()).await;
+    let conversation = workspace(&pool, port, "running").await;
+    share_app(&app, &admin, conversation).await;
+    let view = enter_shared(&app, &reader).await;
+    let response = app
+        .clone()
+        .oneshot(preview_request("/set", Some(&view)))
+        .await
+        .unwrap();
+    let set: Vec<String> = response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(set.len(), 2, "the app's cookie and what vouches for it");
+    assert_eq!(set[0], "app=a=1");
+    let ask = |cookies: String| {
+        let app = app.clone();
+        async move {
+            let mut request = preview_request("/whoami", Some(&cookies));
+            request
+                .headers_mut()
+                .insert("x-forwarded-email", "reader@example.com".parse().unwrap());
+            text(app.oneshot(request).await.unwrap()).await
+        }
+    };
+    // A sign-in for the whole organisation stays out, also under the app's cookie name.
+    let all = format!("{view}; sso=secret; app=other-sites; {}", set.join("; "));
+    assert_eq!(ask(all).await, "/whoami cookies app=a=1 email -");
+    assert_eq!(
+        ask(format!("{view}; sso=secret")).await,
+        "/whoami cookies - email -"
+    );
+    // The owner's own app gets every cookie, as before, without Chat's.
+    let view = enter_preview(&app, &admin, conversation).await;
+    assert_eq!(
+        ask(format!("{view}; theme=dark")).await,
+        "/whoami cookies theme=dark email -"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_server_that_runs_code_opens_for_its_owner_only(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    kube.set_pod(Some("127.0.0.1"));
+    let (app, _) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
+    let admin = login(&app).await;
+    let reader = reader(&app, &admin).await;
+    let jupyter = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let port = serve_telling_app(jupyter.clone()).await;
+    let conversation = workspace(&pool, port, "running").await;
+    share_app(&app, &admin, conversation).await;
+    let cookie = enter_shared(&app, &reader).await;
+    assert_eq!(status_of(&app, "/", &cookie).await, StatusCode::OK);
+
+    // The next reader finds a notebook server there: nobody but the owner opens it,
+    // the earlier reader's cookie included.
+    jupyter.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, _) = address_link(&app, &reader, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status_of(&app, "/", &cookie).await, StatusCode::NOT_FOUND);
+    assert_eq!(offered(&app, &reader, conversation).await, Value::Null);
+    let cookie = enter_preview(&app, &admin, conversation).await;
+    assert_eq!(status_of(&app, "/", &cookie).await, StatusCode::OK);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn a_shared_preview_wakes_its_asleep_workspace(pool: PgPool) {
     let kube = Arc::new(FakeKube::default());
     let (app, _) = app_with(pool.clone(), Some(DOMAIN), Some(kube.clone())).await;
     let admin = login(&app).await;
     let reader = reader(&app, &admin).await;
     let conversation = workspace(&pool, 3000, "stopped").await;
-    share(&app, &admin, conversation, "signed_in").await;
+    share_app(&app, &admin, conversation).await;
     let (status, link) = address_link(&app, &reader, "").await;
     assert_eq!(status, StatusCode::OK, "{link}");
     assert_eq!(link["running"], false);
@@ -2728,4 +3062,247 @@ async fn the_preview_console_is_kept_for_the_owner_only(pool: PgPool) {
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert!(kept_console(&pool).await.is_empty());
+}
+
+/// A pod that runs commands in a folder of its own on this machine.
+fn running_pod(kube: &FakeKube) -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("workspace")).unwrap();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    *kube.home.lock().unwrap() = Some(home.path().into());
+    kube.set_pod(Some("127.0.0.1"));
+    home
+}
+
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+async fn project(sandboxes: &Sandboxes, pool: &PgPool) -> obleth_chat::sandbox::Sandbox {
+    let owner: Uuid = sqlx::query_scalar("SELECT owner_id FROM sandboxes WHERE slug=$1")
+        .bind(SLUG)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    sandboxes.viewable(SLUG, owner).await.unwrap().unwrap()
+}
+
+/// As the reconciler leaves an unused project: its server stopped, nothing shown.
+async fn sleep(sandboxes: &Sandboxes, pool: &PgPool) {
+    let sandbox = project(sandboxes, pool).await;
+    obleth_chat::sandbox::tools::stop_server(sandboxes, &sandbox).await;
+    sqlx::query("UPDATE sandboxes SET preview_port=NULL")
+        .execute(pool)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_server_the_model_started_comes_back_for_readers(pool: PgPool) {
+    use obleth_chat::sandbox::tools;
+    let kube = Arc::new(FakeKube::default());
+    let home = running_pod(&kube);
+    let (app, sandboxes) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
+    let admin = login(&app).await;
+    let reader = reader(&app, &admin).await;
+    let conversation = workspace(&pool, 3000, "running").await;
+    sleep(&sandboxes, &pool).await;
+    share_app(&app, &admin, conversation).await;
+
+    // Awake with nothing to run: the reader hears so at once.
+    let (status, link) = address_link(&app, &reader, "").await;
+    assert_eq!(status, StatusCode::OK, "{link}");
+    assert_eq!(
+        (&link["running"], &link["idle"]),
+        (&json!(false), &json!(true))
+    );
+
+    let port = free_port();
+    let run = |command: String| {
+        let (sandboxes, pool) = (sandboxes.clone(), pool.clone());
+        async move {
+            let sandbox = project(&sandboxes, &pool).await;
+            let args = json!({"command":command,"port":port}).to_string();
+            tools::run(&sandboxes, &sandbox, "start_server", &args).await
+        }
+    };
+    let started = run(format!("python3 -m http.server {port} --bind 127.0.0.1")).await;
+    assert!(started.ok, "{}", started.output);
+    let cookie = enter_shared(&app, &reader).await;
+    assert_eq!(status_of(&app, "/", &cookie).await, StatusCode::OK);
+
+    // After a sleep the reader's visit starts it again.
+    sleep(&sandboxes, &pool).await;
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    let (_, link) = address_link(&app, &reader, "").await;
+    assert_eq!(
+        (&link["running"], &link["idle"]),
+        (&json!(true), &json!(false))
+    );
+    assert_eq!(status_of(&app, "/", &cookie).await, StatusCode::OK);
+
+    // One that answered only after Chat had given up on it, or whose replica stopped,
+    // is found by the next visit instead of sending the reader round in circles.
+    sqlx::query("UPDATE sandboxes SET preview_port=NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, link) = address_link(&app, &reader, "").await;
+    assert_eq!(link["running"], true);
+    let shown: Option<i32> = sqlx::query_scalar("SELECT preview_port FROM sandboxes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(shown, Some(i32::from(port)));
+
+    // A notebook server, here a stand-in of that name, is the owner's alone.
+    let tool = home.path().join("workspace").join(SLUG).join("jupyter-lab");
+    std::fs::write(&tool, "import http.server, sys\nhttp.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), http.server.SimpleHTTPRequestHandler).serve_forever()\n").unwrap();
+    let started = run(format!("python3 ./jupyter-lab {port}")).await;
+    assert!(started.ok, "{}", started.output);
+    assert!(started.output.contains("only they can open it"));
+    assert_eq!(status_of(&app, "/", &cookie).await, StatusCode::NOT_FOUND);
+    let (status, _) = address_link(&app, &reader, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A command that ends at once is not kept.
+    let failed = run("echo no; exit 3".into()).await;
+    assert!(!failed.ok);
+    let kept: Option<String> = sqlx::query_scalar("SELECT server_command FROM sandboxes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, None);
+    sleep(&sandboxes, &pool).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_persons_console_reaches_the_model_and_not_the_steps_detail(pool: PgPool) {
+    use obleth_chat::sandbox::check;
+    let kube = Arc::new(FakeKube::default());
+    let _home = running_pod(&kube);
+    let (app, sandboxes) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
+    login(&app).await;
+    workspace(&pool, 3000, "running").await;
+    let sandbox = project(&sandboxes, &pool).await;
+    sqlx::query("INSERT INTO sandbox_consoles(sandbox_id,page,entries) VALUES($1,'p',$2)")
+        .bind(sandbox.id)
+        .bind(json!([{"page":"p","level":"log","text":"token=private-1","at":chrono::Utc::now()}]))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ctx = check::Ctx {
+        sb: &sandboxes,
+        sandbox: &sandbox,
+        browsers: None,
+        owner: sandbox.owner_id,
+        vision: false,
+    };
+    // With nothing running, and with an app but no browser.
+    for ok in [false, true] {
+        let checked = check::run(&ctx, "{}").await.outcome;
+        assert_eq!(checked.ok, ok, "{}", checked.output);
+        assert!(checked.output.contains("private-1"), "{}", checked.output);
+        assert!(!checked.detail.contains("private-1"), "{}", checked.detail);
+        let port = free_port();
+        let args = json!({"command":format!("python3 -m http.server {port}"),"port":port});
+        let started = obleth_chat::sandbox::tools::run(
+            &sandboxes,
+            &sandbox,
+            "start_server",
+            &args.to_string(),
+        )
+        .await;
+        assert!(started.ok, "{}", started.output);
+    }
+    sleep(&sandboxes, &pool).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn chats_waiting_for_a_pod_hear_of_its_failure_together(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    kube.set_pod(Some("127.0.0.1"));
+    kube.pods.lock().unwrap()[0]["status"] = json!({"phase": "Pending"});
+    let (app, sandboxes) = app_with(pool.clone(), Some(DOMAIN), Some(kube.clone())).await;
+    login(&app).await;
+    workspace(&pool, 3000, "stopped").await;
+    let sandbox = project(&sandboxes, &pool).await;
+    let fail = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        kube.pods.lock().unwrap()[0]["status"] = json!({"phase": "Failed"});
+    };
+    let started = std::time::Instant::now();
+    let (a, b, c, ()) = tokio::join!(
+        sandboxes.ensure_running(&sandbox),
+        sandboxes.ensure_running(&sandbox),
+        sandboxes.ensure_running(&sandbox),
+        fail,
+    );
+    for result in [a, b, c] {
+        assert!(result.unwrap_err().contains("exited"));
+    }
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn readers_visits_leave_slots_for_owners(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    let (app, _) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
+    let admin = login(&app).await;
+    let reader = reader(&app, &admin).await;
+    let slug = |n: usize| format!("sharedapp000000{n}");
+    for n in 0..5 {
+        let (owner, conversation, pod) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query("INSERT INTO users(id,username,display_name,role) VALUES($1,$2,'O','admin')")
+            .bind(owner)
+            .bind(format!("owner{n}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO conversations(id,owner_id,title,model,share_scope,share_preview) VALUES($1,$2,'S','m','signed_in',TRUE)")
+            .bind(conversation).bind(owner).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sandbox_pods(id,owner_id,slug,status) VALUES($1,$2,$3,'stopped')")
+            .bind(pod)
+            .bind(owner)
+            .bind(format!("sharedpod000000{n}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO sandboxes(id,conversation_id,owner_id,slug,pod_id,port) VALUES($1,$2,$3,$4,$5,3000)")
+            .bind(Uuid::new_v4()).bind(conversation).bind(owner).bind(slug(n)).bind(pod)
+            .execute(&pool).await.unwrap();
+    }
+    let open = |n: usize| {
+        let (app, path) = (app.clone(), format!("/api/previews/{}", slug(n)));
+        let request = req(&path, "localhost:8085", &reader, Some(json!({})));
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            (response.status(), text(response).await)
+        }
+    };
+    // Half of the eight slots, and the same app again as often as they like.
+    for n in [0, 1, 2, 3, 0] {
+        let (status, body) = open(n).await;
+        assert!(
+            status == StatusCode::OK || body.contains("could not start"),
+            "{status} {body}"
+        );
+    }
+    let (status, body) = open(4).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+
+    // A start that found every slot taken is tried again later, not given up on.
+    let full = "UPDATE sandbox_pods SET status='error',starting_since=NOW()-make_interval(secs=>$1), \
+        error_message='All workspace slots are in use right now. Try again in a few minutes.' WHERE slug='sharedpod0000000'";
+    // The earlier visits' starts have to have ended, or they write over this.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    sqlx::query(full).bind(1.0).execute(&pool).await.unwrap();
+    let (status, body) = open(0).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("slots are in use"), "{body}");
+    sqlx::query(full).bind(60.0).execute(&pool).await.unwrap();
+    let (status, body) = open(0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

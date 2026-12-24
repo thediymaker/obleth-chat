@@ -181,7 +181,7 @@ async fn load(
     target: &str,
     url: &str,
     limits: Limits,
-    mut events: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    mut events: super::cdp::Events,
 ) -> Result<Option<Read>, String> {
     let failed = |e: anyhow::Error| format!("The browser failed: {e:#}");
     let navigate = cdp.call("Page.navigate", json!({"url":url}), Some(session));

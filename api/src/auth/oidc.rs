@@ -795,17 +795,15 @@ async fn note_refusal(auth: &Auth, issuer: &str, refusal: &Refusal) -> Result<()
     .bind(&refusal.subject)
     .fetch_optional(&mut *tx)
     .await?;
-    let mut ended = 0;
+    let (mut ended, mut tokens_ended) = (0, 0);
     // Only the rule's refusals name the claim it read.
     if let (Some(user), true) = (user, refusal.claim.is_some()) {
-        let sessions: Vec<Uuid> = sqlx::query_scalar(
-            "DELETE FROM auth_sessions WHERE user_id = $1 AND single_sign_on RETURNING id",
-        )
-        .bind(user)
-        .fetch_all(&mut *tx)
-        .await?;
-        tokens::revoke_made_in(&mut tx, user, &sessions).await?;
-        ended = sessions.len();
+        ended = sqlx::query("DELETE FROM auth_sessions WHERE user_id = $1 AND single_sign_on")
+            .bind(user)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tokens_ended = tokens::revoke_single_sign_on(&mut tx, user).await?;
     }
     let (recent, hour): (bool, i64) = sqlx::query_as(
         "SELECT COALESCE(BOOL_OR(metadata->>'issuer' = $2 AND metadata->>'subject' = $3 \
@@ -820,7 +818,7 @@ async fn note_refusal(auth: &Auth, issuer: &str, refusal: &Refusal) -> Result<()
     .fetch_one(&mut *tx)
     .await?;
     // Sign-ins that ended are always written: only real accounts have them.
-    if ended > 0 || (!recent && hour < REFUSALS_PER_HOUR) {
+    if ended + tokens_ended > 0 || (!recent && hour < REFUSALS_PER_HOUR) {
         let mut details = json!({
             "reason": refusal.reason,
             "issuer": issuer,
@@ -837,6 +835,9 @@ async fn note_refusal(auth: &Auth, issuer: &str, refusal: &Refusal) -> Result<()
         }
         if ended > 0 {
             details["sessionsEnded"] = json!(ended);
+        }
+        if tokens_ended > 0 {
+            details["tokensEnded"] = json!(tokens_ended);
         }
         audit::record(
             &mut *tx,

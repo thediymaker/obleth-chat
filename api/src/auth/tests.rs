@@ -4904,6 +4904,19 @@ async fn required_groups_refuse_sign_ins_end_linked_sessions_and_are_recorded() 
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{made}");
+    // One from a sign-in that ended weeks ago, and one from a password sign-in.
+    for (name, single_sign_on) in [("old", true), ("password", false)] {
+        sqlx::query(
+            "INSERT INTO api_tokens SELECT (t2).* FROM (SELECT jsonb_populate_record(t, jsonb_build_object( \
+             'id', gen_random_uuid(), 'name', $1::text, 'session_id', gen_random_uuid(), 'single_sign_on', $2, \
+             'token_hash', '\\x' || encode(sha256($1::text::bytea), 'hex'))) AS t2 FROM api_tokens t WHERE name='laptop') s",
+        )
+        .bind(name)
+        .bind(single_sign_on)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
     assert_eq!(
         oidc_lands(&app, &issuer, "outsider", "m1").await,
         "/?signin_error=not_allowed"
@@ -4912,12 +4925,16 @@ async fn required_groups_refuse_sign_ins_end_linked_sessions_and_are_recorded() 
         authenticated(&app, &member).await,
         (StatusCode::OK, json!(false))
     );
-    let live_tokens: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE revoked_at IS NULL")
-            .fetch_one(&db.pool)
+    let live_tokens: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM api_tokens WHERE revoked_at IS NULL")
+            .fetch_all(&db.pool)
             .await
             .unwrap();
-    assert_eq!(live_tokens, 0);
+    assert_eq!(live_tokens, ["password"]);
+    sqlx::query("DELETE FROM api_tokens WHERE name='password'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
     let rows = refusals(&db.pool).await;
     let last = rows.last().unwrap();
     assert_eq!(

@@ -13,16 +13,16 @@ polyfillLayout();
 
 const names: Record<string, string> = { alpha: "Alpha", beta: "Beta" };
 
-function serve(start: ShareInfo) {
+function serve(start: ShareInfo, app: { ownerOnly: boolean } | null = null) {
   const writes: unknown[] = [];
   apiRequest.mockReset();
-  apiRequest.mockImplementation(async (_path: string, init?: { method?: string; body?: { scope: string; groupId?: string } }) => {
+  apiRequest.mockImplementation(async (_path: string, init?: { method?: string; body?: { scope: string; groupId?: string; preview?: boolean } }) => {
     if (init?.method === "PUT") {
       writes.push(init.body);
       const g = init.body!.groupId;
-      return { share: { scope: init.body!.scope, groupId: g ?? null, groupName: g ? names[g] : null, ownerName: "me" } };
+      return { share: { scope: init.body!.scope, groupId: g ?? null, groupName: g ? names[g] : null, ownerName: "me", previewShared: !!init.body!.preview } };
     }
-    return { share: start, groups: [{ id: "alpha", name: "Alpha" }, { id: "beta", name: "Beta" }] };
+    return { share: start, app, groups: [{ id: "alpha", name: "Alpha" }, { id: "beta", name: "Beta" }] };
   });
   const store = new ChatStore({ api: { request: vi.fn().mockRejectedValue(new Error("offline")), send: vi.fn() } as never, toast: vi.fn(), go: vi.fn(), chats: { upsert: vi.fn(), remove: vi.fn(), refresh: vi.fn(), find: vi.fn() } });
   vi.spyOn(store, "shareChanged").mockImplementation(() => undefined as never);
@@ -65,4 +65,26 @@ test("a chat shared with a group shows that group and opening the dialog writes 
   expect(await screen.findByLabelText("Group")).toHaveTextContent("Beta");
   expect(screen.getByRole("radio", { name: /A group/ })).toBeChecked();
   expect(writes).toHaveLength(0);
+});
+
+test("the app is shared only by its own switch, and changing who sees the chat turns that off", async () => {
+  const { writes } = serve({ scope: "group", groupId: "beta", groupName: "Beta", ownerName: "me", previewShared: false }, { ownerOnly: false });
+  const app = await screen.findByRole("switch", { name: /open the app/ });
+  expect(app).not.toBeChecked();
+  expect(screen.getByText(/They can’t use your workspace/)).toBeTruthy();
+  await userEvent.click(app);
+  await waitFor(() => expect(app).toBeChecked());
+  expect(writes[0]).toEqual({ scope: "group", groupId: "beta", preview: true });
+  expect(screen.getByText(/Apart from the app, they can’t use your workspace/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("radio", { name: /Anyone signed in/ }));
+  await waitFor(() => expect(app).not.toBeChecked());
+  expect(writes[1]).toEqual({ scope: "signed_in" });
+});
+
+test("a chat without an app to share offers no switch, and a notebook server says it stays private", async () => {
+  serve({ scope: "signed_in", ownerName: "me" });
+  await screen.findByLabelText("Link to this chat");
+  expect(screen.queryByRole("switch")).toBeNull();
+  serve({ scope: "signed_in", ownerName: "me", previewShared: true }, { ownerOnly: true });
+  expect(await screen.findByText(/Only you can open that/)).toBeTruthy();
 });

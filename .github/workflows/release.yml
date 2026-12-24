@@ -74,8 +74,20 @@ jobs:
             | if length == 0 then "passed"
               elif any(.[]; startswith("failed")) then map(select(startswith("failed"))) | join(", ")
               else "waiting" end'
+          # One failed call is tried again like a check still running; ten in a row
+          # (five minutes) are a problem of their own.
+          missed=0
           for attempt in $(seq 1 90); do
-            result=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?filter=all&per_page=100" --jq "$verdict")
+            if result=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?filter=all&per_page=100" --jq "$verdict"); then
+              missed=0
+            else
+              missed=$((missed + 1))
+              if [ "$missed" -ge 10 ]; then
+                echo "error: GitHub did not answer ten times in a row: $result" >&2
+                exit 1
+              fi
+              result=waiting
+            fi
             case "$result" in
               passed) echo "ci passed on $GITHUB_SHA"; exit 0 ;;
               failed*) echo "error: ci did not pass on $GITHUB_SHA: $result" >&2; exit 1 ;;

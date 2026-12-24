@@ -15,13 +15,91 @@ const SERVER_PID: &str = "/tmp/obleth-$OBLETH_SLUG.pid";
 const SERVER_PORT: &str = "/tmp/obleth-$OBLETH_SLUG.port";
 const SERVER_KIND: &str = "/tmp/obleth-$OBLETH_SLUG.kind";
 
-/// Serves the project folder without caching, so a reload always shows the latest files.
-const STATIC_SERVER: &str = "python3 -c 'import http.server as h, sys
-class H(h.SimpleHTTPRequestHandler):
-    def end_headers(self):
-        self.send_header(\"Cache-Control\", \"no-store\")
-        super().end_headers()
-h.ThreadingHTTPServer((\"0.0.0.0\", int(sys.argv[1])), H).serve_forever()'";
+/// Serves the project folder without caching, so a reload always shows the latest
+/// files. Hidden files (.env, .git) are not served, and a folder without an index.html
+/// lists its pages only. Passed to python3 in single quotes, so it holds none.
+const STATIC_SERVER: &str = include_str!("static_server.py");
+
+/// The kind of a server started with a command that `command_runs_code` names.
+const PRIVATE: &str = "private";
+
+/// Programs whose web page runs code or commands for whoever opens it.
+const RUNS_CODE: [&str; 9] = [
+    "jupyter",
+    "jupyterlab",
+    "jupyterhub",
+    "code-server",
+    "openvscode-server",
+    "ttyd",
+    "gotty",
+    "wetty",
+    "filebrowser",
+];
+
+/// Whether a server's command starts a program that runs code for whoever opens it, so
+/// its preview is never shared. `runs_code` asks the running server as well.
+fn command_runs_code(command: &str) -> bool {
+    let command = command.to_ascii_lowercase();
+    let words: Vec<&str> = command
+        .split(|c: char| c.is_whitespace() || "/;&|()'\"`=$<>".contains(c))
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(i, word)| {
+        RUNS_CODE.contains(word)
+            || word.starts_with("jupyter-")
+            || (*word == "notebook" && i > 0 && words[i - 1] == "-m")
+            || (*word == "marimo" && words.get(i + 1) == Some(&"edit"))
+    })
+}
+
+/// Whether the server at `ip` and `port` is a Jupyter server open to anyone who
+/// reaches it, however it was started: only such a server lists its kernels unasked.
+async fn runs_code(sb: &Sandboxes, ip: &str, port: u16) -> bool {
+    let answer = sb
+        .http()
+        .get(format!("{}/api/kernelspecs", base_url(ip, port)))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await;
+    let Ok(mut answer) = answer else { return false };
+    if !answer.status().is_success() {
+        return false;
+    }
+    // The start is enough to tell; an app's own answer here may be of any size.
+    let mut start = Vec::new();
+    while start.len() < 4096 {
+        match answer.chunk().await {
+            Ok(Some(chunk)) => start.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&start).contains("\"kernelspecs\"")
+}
+
+/// Before someone other than the owner opens the preview: marks its server the
+/// owner's alone when it turns out to run code, as one started before Chat kept that
+/// or from inside a script may.
+pub async fn check_shared(sb: &Sandboxes, sandbox: &Sandbox) -> Result<(), String> {
+    let (Some(ip), Some(port)) = (sandbox.pod_ip.as_deref(), sandbox.preview_port) else {
+        return Ok(());
+    };
+    let port = u16::try_from(port).unwrap_or_default();
+    if !sandbox.owner_only && runs_code(sb, ip, port).await {
+        sb.set_preview(sandbox, Some(port), true)
+            .await
+            .map_err(|e| e.1)?;
+    }
+    Ok(())
+}
+
+/// A pod's server as a URL; an IPv6 address goes in brackets.
+fn base_url(ip: &str, port: u16) -> String {
+    if ip.contains(':') {
+        format!("http://[{ip}]:{port}")
+    } else {
+        format!("http://{ip}:{port}")
+    }
+}
 
 pub struct Outcome {
     pub ok: bool,
@@ -128,7 +206,8 @@ pub fn system_prompt(sandbox: &Sandbox, instructions: Option<&str>, context: &st
 - Never start, stop or kill the dev server yourself (no `npm run dev`, kill or pkill). Call start_server only for other kinds of servers (on port {port}) or to restart after changing package.json or the framework config.
 - After every file change the tool result says whether the preview still compiles, or for a plain HTML site whether the script parses. If it reports an error, fix it before replying.
 - Compiling is not the same as working: what happens in the page shows only in a browser. After starting or changing a web app, and before saying it works, call check_preview: it opens the app in a headless browser and returns its console messages, uncaught errors with file and line, files that failed to load, a screenshot when you can see images, and what the person's own open preview logged. Read the errors there and fix their cause instead of guessing, then check again. Do not ask the person to open the browser's developer tools for you.
-- The preview pane shows any web server, in any language: Flask, FastAPI (uvicorn), Streamlit or Gradio in Python, axum or actix in Rust, net/http in Go, and so on. It must listen on 0.0.0.0 port {port}; start it with start_server. For a Jupyter notebook, start `jupyter lab --ip 0.0.0.0 --port {port} --no-browser --IdentityProvider.token= --ServerApp.tornado_settings='{{\"headers\":{{\"Content-Security-Policy\":\"frame-ancestors *\"}}}}'` with start_server.
+- The preview pane shows any web server, in any language: Flask, FastAPI (uvicorn), Streamlit or Gradio in Python, axum or actix in Rust, net/http in Go, and so on. It must listen on 0.0.0.0 port {port}; start it with start_server. For a Jupyter notebook, start `jupyter lab --ip 0.0.0.0 --port {port} --no-browser --IdentityProvider.token= --ServerApp.tornado_settings='{{\"headers\":{{\"Content-Security-Policy\":\"frame-ancestors *\"}}}}'` with start_server; only the person can open it, even when the chat is shared.
+- People the chat is shared with can open the app when the person allows it, but not uploads/ or hidden files such as .env: copy an image or data file the app shows out of uploads/ into the project, and never put a password or key where the app's server hands it out.
 - Terminal apps (TUIs with ratatui, crossterm, curses, Textual or bubbletea, terminal games, REPLs, anything that reads the keyboard) run in the person's Terminal tab: build and test them with run_command, then call run_in_terminal with the command so they can use the app there. Never run them with run_command, which has no keyboard and would wait until it times out, and never rebuild a terminal app as a web page unless asked.
 - Desktop GUI windows (Tkinter, Qt, pygame) cannot be shown yet: say so, and offer a terminal or web version.
 - For scripts, data work and class assignments no web app is needed: Python 3 with numpy, pandas, matplotlib, scipy, scikit-learn, pytest, Jupyter, Flask, FastAPI and uvicorn is installed, as are uv, Rust (cargo, with rustfmt and clippy), Go, gcc, g++ and make. The system Python is read-only, so a plain `pip install` fails with Permission denied and `--user` is refused: for any other package, first create a project environment with `python3 -m venv --system-site-packages .venv`, then use `.venv/bin/pip install …` and `.venv/bin/python`. It lives in the project, so it survives the workspace sleeping. Very large packages such as PyTorch can run out of the workspace's memory while installing; say so and choose smaller ones where you can. Save plots and results as files (PNG, SVG or CSV) in the project and tell the person their names: they open them in the Files tab of the workspace pane.
@@ -163,12 +242,14 @@ pub async fn project_context(sb: &Sandboxes, sandbox: &Sandbox) -> String {
     }
     let script = "find . -mindepth 1 -maxdepth 4 \\( -name node_modules -o -name .next -o -name .git -o -name dist -o -name build -o -name .venv -o -name __pycache__ \\) -prune -o \\( -type d -printf '%P/\\n' \\) -o \\( -type f -printf '%P\\n' \\) 2>/dev/null | sort | head -n 201; \
         echo '@@obleth-agents@@'; [ -f AGENTS.md ] && head -c 8192 AGENTS.md; \
-        echo '@@obleth-paused@@'; [ -f PAUSED.md ] && head -c 8192 PAUSED.md";
+        echo '@@obleth-paused@@'; [ -f PAUSED.md ] && head -c 8192 PAUSED.md; \
+        echo '@@obleth-venv@@'; [ -f .venv/pyvenv.cfg ] && sed -n 's/^version[_info]* *= *\\([0-9]*\\.[0-9]*\\).*/\\1/p' .venv/pyvenv.cfg | head -n 1 && python3 -c 'import sys; print(\"%d.%d\" % sys.version_info[:2])'";
     let Ok((out, _, _)) = sh(sb, sandbox, script, &[], None, Duration::from_secs(10)).await else {
         return context;
     };
     let (files, rest) = out.split_once("@@obleth-agents@@").unwrap_or((&out, ""));
-    let (agents, paused) = rest.split_once("@@obleth-paused@@").unwrap_or((rest, ""));
+    let (agents, rest) = rest.split_once("@@obleth-paused@@").unwrap_or((rest, ""));
+    let (paused, venv) = rest.split_once("@@obleth-venv@@").unwrap_or((rest, ""));
     let files: Vec<&str> = files.lines().filter(|l| !l.trim().is_empty()).collect();
     if files.is_empty() {
         context.push_str("The project folder is empty.");
@@ -190,7 +271,19 @@ pub async fn project_context(sb: &Sandboxes, sandbox: &Sandbox) -> String {
     if !paused.is_empty() {
         context.push_str(&crate::pause::context(paused));
     }
+    context.push_str(&stale_venv(venv).unwrap_or_default());
     context.trim_end().to_owned()
+}
+
+/// What the model is told when the project's .venv was made for another Python than the
+/// workspace now has, as after the workspace image moved on: the packages in it are not
+/// found, and nothing else says why. `versions` holds the two, one per line.
+fn stale_venv(versions: &str) -> Option<String> {
+    let mut lines = versions.split_whitespace();
+    let (made, now) = (lines.next()?, lines.next()?);
+    (made != now).then(|| {
+        format!("\nThe project's .venv was made with Python {made}, and the workspace now has Python {now}, so the packages in it are not found. When the project's Python code is needed, tell the person, move the old one aside (`mv .venv .venv-{made}`), make a new one with `python3 -m venv --system-site-packages .venv` and install the project's packages in it again. Do not delete the old one unless they say so.")
+    })
 }
 
 fn arg<'a>(args: &'a Value, key: &str) -> &'a str {
@@ -1085,10 +1178,44 @@ async fn start_server(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolRe
     if script.trim().is_empty() || script.len() > 4096 {
         return Err("The command must be between 1 and 4096 characters".into());
     }
+    let turn = sb.inner.servers.take(&sandbox.slug).await;
+    launch(sb, sandbox, script, port, Start::Asked, turn).await
+}
+
+/// Why a server is started.
+#[derive(Clone, Copy, PartialEq)]
+enum Start<'a> {
+    /// The model asked for it. Chat keeps the command, to start it again after a sleep.
+    Asked,
+    /// Chat starts that command again.
+    Again,
+    /// A server Chat knows how to start: "next", "vite" or "static".
+    Known(&'a str),
+}
+
+/// Starts a server and waits until it answers. `turn` holds other starts of this
+/// project's server back until this one's process exists.
+async fn launch(
+    sb: &Sandboxes,
+    sandbox: &Sandbox,
+    script: &str,
+    port: u16,
+    start: Start<'_>,
+    turn: super::Turn<'_>,
+) -> ToolResult {
+    let private = command_runs_code(script);
+    let kind = match start {
+        Start::Known(kind) => kind,
+        _ if private => PRIVATE,
+        _ => "custom",
+    };
+    // Closed until the new server has answered and is known to be one others may open:
+    // the port may be the one the last server had.
+    sb.close_preview(sandbox).await.map_err(|e| e.1)?;
     // A new process group per server so a restart stops the whole tree.
     let launcher = format!(
         "if [ -s {SERVER_PID} ]; then kill -TERM -\"$(cat {SERVER_PID})\" 2>/dev/null; sleep 1; fi; \
-         echo \"$2\" > {SERVER_PORT}; echo \"${{3:-custom}}\" > {SERVER_KIND}; \
+         echo \"$2\" > {SERVER_PORT}; echo \"$3\" > {SERVER_KIND}; \
          setsid nohup sh -c \"$1\" > {SERVER_LOG} 2>&1 < /dev/null & echo $! > {SERVER_PID}"
     );
     let port_arg = port.to_string();
@@ -1096,7 +1223,7 @@ async fn start_server(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolRe
         sb,
         sandbox,
         &launcher,
-        &[script, &port_arg, arg(args, "kind")],
+        &[script, &port_arg, kind],
         None,
         Duration::from_secs(30),
     )
@@ -1107,6 +1234,11 @@ async fn start_server(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolRe
             one_line(&err, 300)
         ));
     }
+    let asked = (start == Start::Asked).then_some((script, port));
+    if start != Start::Again {
+        sb.keep_command(sandbox, asked).await.map_err(|e| e.1)?;
+    }
+    drop(turn);
     let Some(ip) = sandbox.pod_ip.as_deref() else {
         return Err("The workspace has no network address yet".into());
     };
@@ -1114,19 +1246,12 @@ async fn start_server(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolRe
     if !matches!(sb.confirm_pod(sandbox).await, Ok(true)) {
         return Err("The workspace stopped. Try again to start it.".into());
     }
-    let url = format!("http://{ip}:{port}/");
     let started = Instant::now();
     let mut ready = false;
+    let mut exited = false;
     let mut polls = 0;
     while started.elapsed() < Duration::from_secs(90) {
-        if sb
-            .http()
-            .get(&url)
-            .timeout(Duration::from_secs(60))
-            .send()
-            .await
-            .is_ok()
-        {
+        if answers(sb, ip, port, Duration::from_secs(60)).await {
             ready = true;
             break;
         }
@@ -1136,6 +1261,7 @@ async fn start_server(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolRe
             let check = format!("kill -0 \"$(cat {SERVER_PID})\" 2>/dev/null");
             let alive = sh(sb, sandbox, &check, &[], None, Duration::from_secs(10)).await;
             if matches!(alive, Ok((_, _, Some(code))) if code != 0) {
+                exited = true;
                 break;
             }
         }
@@ -1152,17 +1278,56 @@ async fn start_server(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolRe
     .await
     .unwrap_or_default();
     if !ready {
+        // A command that ended before it served anything is not worth starting again.
+        if exited && start == Start::Asked {
+            sb.keep_command(sandbox, None).await.map_err(|e| e.1)?;
+        }
         return Err(format!(
             "Nothing answered on port {port}. Server output:\n{}",
             shorten(&log, 4096)
         ));
     }
-    sb.set_preview(sandbox, Some(port)).await.map_err(|e| e.1)?;
+    let owner_only = open_preview(sb, sandbox, ip, port, kind).await?;
+    let private = if owner_only {
+        " It runs code for whoever opens it, so only they can open it, even when the chat is shared."
+    } else {
+        ""
+    };
     Ok((
-        format!("The server is running on port {port} and the user can see it in the preview pane. Recent output:\n{}", shorten(&log, 3000)),
+        format!("The server is running on port {port} and the user can see it in the preview pane.{private} Recent output:\n{}", shorten(&log, 3000)),
         format!("Port {port} · ready in {:.0}s", started.elapsed().as_secs_f32()),
         Some(port),
     ))
+}
+
+/// Whether a server answers at `port`, with whatever status.
+async fn answers(sb: &Sandboxes, ip: &str, port: u16, wait: Duration) -> bool {
+    sb.http()
+        .get(format!("{}/", base_url(ip, port)))
+        .timeout(wait)
+        .send()
+        .await
+        .is_ok()
+}
+
+/// Records the port of a server that answers, so the preview shows it, and whether
+/// only the owner may open it, which it returns. `kind` is what started it.
+async fn open_preview(
+    sb: &Sandboxes,
+    sandbox: &Sandbox,
+    ip: &str,
+    port: u16,
+    kind: &str,
+) -> Result<bool, String> {
+    let owner_only = match kind {
+        "next" | "vite" | "static" => false,
+        PRIVATE => true,
+        _ => runs_code(sb, ip, port).await,
+    };
+    sb.set_preview(sandbox, Some(port), owner_only)
+        .await
+        .map_err(|e| e.1)?;
+    Ok(owner_only)
 }
 
 /// After a change: start the dev server if the workspace now holds a runnable app,
@@ -1179,7 +1344,7 @@ async fn follow_up(
     let server = match ensure_dev_server(sb, sandbox).await {
         Ok(Some(server)) => {
             if server.started {
-                output.push_str(&format!("\nChat started the {} on port {}; the user now sees the app in the preview pane.", if server.kind == "static" { "web server" } else { "dev server" }, server.port));
+                output.push_str(&format!("\nChat started the {} on port {}; the user now sees the app in the preview pane.", match server.kind.as_str() { "static" => "web server", "custom" => "server again", _ => "dev server" }, server.port));
                 *preview = Some(server.port);
             }
             server
@@ -1214,13 +1379,18 @@ pub struct DevServer {
     pub port: u16,
     /// True when this call started it.
     pub started: bool,
-    /// "next", "vite", "static" (Chat serving plain files) or "custom" (start_server).
+    /// Whether it has answered, so the preview shows it. A server just started, by this
+    /// call or another, may still be compiling.
+    pub answering: bool,
+    /// "next", "vite", "static" (Chat serving plain files), or "custom" or "private"
+    /// (start_server; private runs code for whoever opens it).
     pub kind: String,
 }
 
-/// Returns the running server, starting one when none is running: the Next.js or Vite
-/// dev server when the workspace has one installed, or a plain web server for a
-/// project with an index.html and no build step.
+/// Returns the running server, starting one when none is running: the one the model
+/// last started itself, or else the Next.js or Vite dev server when the workspace has
+/// one installed, or a plain web server for a project with an index.html and no build
+/// step.
 pub async fn ensure_dev_server(
     sb: &Sandboxes,
     sandbox: &Sandbox,
@@ -1232,40 +1402,73 @@ pub async fn ensure_dev_server(
            if [ -x node_modules/.bin/next ]; then echo next; elif [ -x node_modules/.bin/vite ]; then echo vite; else echo none; fi; \
          elif ls ./*.html >/dev/null 2>&1; then echo static; else echo none; fi"
     );
+    // One look and start at a time, so two callers never start the server twice.
+    let turn = sb.inner.servers.take(&sandbox.slug).await;
     let (out, _, _) = sh(sb, sandbox, &probe, &[], None, Duration::from_secs(15)).await?;
     let port = sandbox.port as u16;
     let mut words = out.split_whitespace();
     let kind = words.next().unwrap_or("none");
-    let command = match kind {
-        "running" => {
-            let port = words
-                .next()
-                .and_then(|p| p.parse().ok())
-                .or(sandbox.preview_port.and_then(|p| u16::try_from(p).ok()))
-                .unwrap_or(port);
-            let kind = words.next().unwrap_or("custom").into();
-            return Ok(Some(DevServer {
-                port,
-                started: false,
-                kind,
-            }));
+    if kind == "running" {
+        drop(turn);
+        let current = sb.preview_port(sandbox).await.map_err(|e| e.1)?;
+        let port = words
+            .next()
+            .and_then(|p| p.parse().ok())
+            .or(current)
+            .unwrap_or(port);
+        let kind: String = words.next().unwrap_or("custom").into();
+        let mut answering = current.is_some();
+        // Nobody recorded it: it answered only after its start was given up on, or the
+        // replica waiting for it stopped.
+        if let (false, Some(ip)) = (answering, sandbox.pod_ip.as_deref()) {
+            if answers(sb, ip, port, Duration::from_secs(3)).await {
+                open_preview(sb, sandbox, ip, port, &kind).await?;
+                answering = true;
+            }
         }
-        "next" => format!("npm run dev -- -H 0.0.0.0 -p {port}"),
-        "vite" => format!("npm run dev -- --host 0.0.0.0 --port {port} --strictPort"),
-        "static" => format!("{STATIC_SERVER} {port}"),
-        _ => return Ok(None),
+        return Ok(Some(DevServer {
+            port,
+            started: false,
+            answering,
+            kind,
+        }));
+    }
+    let command = match kind {
+        "next" => Some(format!("npm run dev -- -H 0.0.0.0 -p {port}")),
+        "vite" => Some(format!(
+            "npm run dev -- --host 0.0.0.0 --port {port} --strictPort"
+        )),
+        "static" => Some(format!("python3 -c '{STATIC_SERVER}' {port}")),
+        _ => None,
     };
-    start_server(
-        sb,
-        sandbox,
-        &json!({"command": command, "port": port, "kind": kind}),
-    )
-    .await?;
-    Ok(Some(DevServer {
-        port,
-        started: true,
-        kind: kind.into(),
-    }))
+    let started = |port: u16, kind: &str| {
+        Ok(Some(DevServer {
+            port,
+            started: true,
+            answering: true,
+            kind: kind.into(),
+        }))
+    };
+    let kept = sb.kept_command(sandbox).await.map_err(|e| e.1)?;
+    let Some((own, own_port)) = kept else {
+        let Some(command) = command else {
+            return Ok(None);
+        };
+        launch(sb, sandbox, &command, port, Start::Known(kind), turn).await?;
+        return started(port, kind);
+    };
+    match launch(sb, sandbox, &own, own_port, Start::Again, turn).await {
+        Ok(_) => started(own_port, "custom"),
+        // The project may have become a Next.js or Vite app since.
+        Err(error) => match command.filter(|_| kind != "static") {
+            Some(command) => {
+                let turn = sb.inner.servers.take(&sandbox.slug).await;
+                launch(sb, sandbox, &command, port, Start::Known(kind), turn).await?;
+                started(port, kind)
+            }
+            None => Err(error),
+        },
+    }
 }
 
 /// Files whose edits can break the running app.
@@ -1405,7 +1608,7 @@ async fn compile_check(
     }
     let response = sb
         .http()
-        .get(format!("http://{ip}:{port}{route}"))
+        .get(format!("{}{route}", base_url(ip, port)))
         .timeout(Duration::from_secs(60))
         .send()
         .await;
@@ -2037,6 +2240,89 @@ mod tests {
     }
 
     #[test]
+    fn servers_that_run_code_are_told_apart_by_command() {
+        for command in [
+            "jupyter lab --ip 0.0.0.0 --port 3000 --no-browser --IdentityProvider.token=",
+            ".venv/bin/jupyter-lab --port 3000",
+            "cd nb && python3 -m jupyterlab",
+            "python -m notebook --port 3000",
+            "PORT=3000 exec code-server --auth none",
+            "ttyd -p 3000 bash",
+            "marimo edit nb.py --host 0.0.0.0",
+        ] {
+            assert!(command_runs_code(command), "{command}");
+        }
+        for command in [
+            "python3 app.py",
+            "marimo run nb.py",
+            "streamlit run notebook.py",
+            "python3 -m http.server 3000 --bind 0.0.0.0",
+            "uvicorn jupyter_viewer:app --port 3000",
+        ] {
+            assert!(!command_runs_code(command), "{command}");
+        }
+    }
+
+    /// Chat's file server, run as a workspace runs it.
+    #[test]
+    fn the_file_server_keeps_hidden_files_and_listings_back() {
+        use std::io::{Read, Write};
+        assert!(
+            !STATIC_SERVER.contains('\''),
+            "it is passed in single quotes"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in [
+            ("game.html", "a game"),
+            (".env", "KEY=1"),
+            (".git/HEAD", "ref"),
+            ("uploads/a.csv", "1"),
+            ("sub/index.html", "sub"),
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut server = std::process::Command::new("sh")
+            .args(["-c", &format!("exec python3 -c '{STATIC_SERVER}' {port}")])
+            .current_dir(dir.path())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let get = |path: &str| {
+            for _ in 0..100 {
+                if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    write!(stream, "GET {path} HTTP/1.0\r\n\r\n").unwrap();
+                    let mut answer = String::new();
+                    stream.read_to_string(&mut answer).unwrap();
+                    return answer;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("the file server did not start");
+        };
+        let ok = |answer: &str| answer.contains(" 200 ");
+        let home = get("/");
+        assert!(ok(&home) && home.contains("game.html"), "{home}");
+        assert!(
+            !home.contains("uploads") && !home.contains(".env"),
+            "{home}"
+        );
+        assert!(ok(&get("/game.html?x=1")) && get("/sub/").ends_with("sub"));
+        assert!(ok(&get("/uploads/a.csv")));
+        for path in ["/.env", "/%2eenv", "/.git/HEAD", "/.git/", "/uploads/"] {
+            assert!(get(path).contains(" 404 "), "{path}");
+        }
+        server.kill().unwrap();
+        server.wait().unwrap();
+    }
+
+    #[test]
     fn system_prompt_names_the_project_folder_and_port() {
         let now = chrono::Utc::now();
         let sandbox = Sandbox {
@@ -2050,6 +2336,7 @@ mod tests {
             pod_ip: None,
             port: 3004,
             preview_port: None,
+            owner_only: false,
             error_message: None,
             disk_bytes: None,
             created_at: now,

@@ -992,7 +992,7 @@ mod live_tests {
                 if event["method"] == "Page.screencastFrame"
                     && event["sessionId"] == viewer.as_str()
                 {
-                    return event;
+                    return Value::clone(&event);
                 }
             }
             Value::Null

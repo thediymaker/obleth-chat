@@ -884,3 +884,36 @@ async fn administrators_see_usage_over_a_period_by_model_group_and_person(pool: 
         StatusCode::NOT_FOUND
     );
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_workers_silent_requests_are_charged_by_their_size(pool: PgPool) {
+    let user = session(&pool, "user").await;
+    let used = json!({"prompt_tokens":90,"completion_tokens":10,"total_tokens":100});
+    // With part of its usage reported, and with none (its whole output is assumed).
+    for (usage, charged) in [(Some(&used), 100 + 1000), (None, 1000 + 256)] {
+        let generation = Uuid::new_v4();
+        let mut tx = pool.begin().await.unwrap();
+        operations::reserve_agent_in(&mut tx, user.id, generation, "test-model", 256, 40, 300)
+            .await
+            .unwrap();
+        operations::finish_with_output_in(
+            &mut tx,
+            generation,
+            usage,
+            "completed",
+            None,
+            operations::Silent::Bytes(4000),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let row: (bool, Option<i64>) = sqlx::query_as(
+            "SELECT usage_complete,charged_tokens FROM generation_usage WHERE generation_id=$1",
+        )
+        .bind(generation)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (false, Some(charged)));
+    }
+}

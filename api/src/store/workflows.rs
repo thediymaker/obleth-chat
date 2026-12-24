@@ -93,7 +93,9 @@ pub const MAX_ARCHIVE_CONVERSATIONS: usize = 50;
 
 /// A search with each quoted phrase replaced by a word of its own, as
 /// `websearch_to_tsquery` reads quotes: an unclosed quote runs to the end, a quote
-/// also separates words, and a phrase with no word in it is left out.
+/// also separates words, and a phrase with no word in it is left out. A word with a
+/// separator inside it (`gpt-oss`, `run_experiment`) counts as a phrase: PostgreSQL
+/// reads it as several words that follow each other.
 #[derive(Debug, PartialEq)]
 struct Phrased {
     query: String,
@@ -116,23 +118,47 @@ impl Phrased {
         };
         for (i, part) in query.split('"').enumerate() {
             if i % 2 == 0 {
-                out.query.push_str(part);
-            } else if part.chars().any(char::is_alphanumeric) {
-                let word = format!("{stem}{}", out.words.len());
-                // `-"a b"` stays a negation.
-                if !out.query.ends_with('-') {
-                    out.query.push(' ');
+                for piece in part.split_inclusive(char::is_whitespace) {
+                    let word = piece.trim_end();
+                    match joined(word) {
+                        Some(core) => {
+                            out.query.push_str(&word[..word.len() - core.len()]);
+                            out.stand_in(&stem, core);
+                        }
+                        None => out.query.push_str(piece),
+                    }
                 }
-                out.query.push_str(&word);
-                out.query.push(' ');
-                out.phrases.push(part.to_owned());
-                out.words.push(word);
+            } else if part.chars().any(char::is_alphanumeric) {
+                out.stand_in(&stem, part);
             } else {
                 out.query.push(' ');
             }
         }
         out
     }
+
+    /// Puts a word of its own in the search for `phrase`.
+    fn stand_in(&mut self, stem: &str, phrase: &str) {
+        let word = format!("{stem}{}", self.words.len());
+        // `-"a b"` stays a negation.
+        if !self.query.ends_with('-') {
+            self.query.push(' ');
+        }
+        self.query.push_str(&word);
+        self.query.push(' ');
+        self.phrases.push(phrase.to_owned());
+        self.words.push(word);
+    }
+}
+
+/// A word from its first letter or digit on, when it has something else between its
+/// letters and digits.
+fn joined(word: &str) -> Option<&str> {
+    let core = &word[word.find(char::is_alphanumeric)?..];
+    let inside = core.trim_end_matches(|c: char| !c.is_alphanumeric());
+    inside
+        .contains(|c: char| !c.is_alphanumeric())
+        .then_some(core)
 }
 
 impl Store {
@@ -822,6 +848,12 @@ mod tests {
             ("x oblethphrase0 ", vec!["solar wind".to_owned()])
         );
         assert!(Phrased::from("\"!!\" plasma").phrases.is_empty());
+        let joined = Phrased::from("\"solar wind\" gpt-oss -foo_bar -red -> end-");
+        assert_eq!(
+            joined.query,
+            " oblethphrase0   oblethphrase1 -oblethphrase2 -red -> end-"
+        );
+        assert_eq!(joined.phrases, ["solar wind", "gpt-oss", "foo_bar"]);
         let taken = Phrased::from("oblethphrase0 \"a b\"");
         assert_eq!(taken.words, ["oblethphrasex0"]);
     }

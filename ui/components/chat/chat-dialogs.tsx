@@ -10,7 +10,7 @@ import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState, ErrorBox, Loading } from "@/components/app-shell/page";
 import { useLibraryDialogs } from "@/components/library/saved-dialogs";
-import { Columns, Confirm, Field, FormActions, FormDialog, FormError, Pill, RadioCards, useSubmit } from "@/components/manage/kit";
+import { Columns, Confirm, Field, FormActions, FormDialog, FormError, Pill, RadioCards, SwitchField, useSubmit } from "@/components/manage/kit";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dropdown } from "@/components/ui/dropdown";
@@ -323,7 +323,7 @@ export const shareLink = (id: string) => `${typeof location === "undefined" ? ""
  */
 export function ShareDialog({ id, close }: { id: string; close: () => void }) {
   const store = useChat();
-  const loaded = useQuery({ queryKey: ["chat", "share", id], queryFn: () => api.request<{ share: ShareInfo; groups?: { id: string; name: string }[] }>(`/api/conversations/${encodeURIComponent(id)}/share`) });
+  const loaded = useQuery({ queryKey: ["chat", "share", id], queryFn: () => api.request<{ share: ShareInfo; groups?: { id: string; name: string }[]; app?: { ownerOnly: boolean } | null }>(`/api/conversations/${encodeURIComponent(id)}/share`) });
   const [share, setShare] = useState<ShareInfo | null>(null);
   // "A group" chosen but no group picked yet: nothing is shared until one is.
   const [picking, setPicking] = useState(false);
@@ -348,13 +348,15 @@ export function ShareDialog({ id, close }: { id: string; close: () => void }) {
     setPicking(false);
     if (next !== shared) void save(next);
   }
-  async function save(next: string, groupId?: string) {
-    const body = { scope: next, ...(next === "group" ? { groupId } : {}) };
+  // Without `preview` the server keeps the app shared only for the same people.
+  async function save(next: string, groupId?: string, preview?: boolean) {
+    const body = { scope: next, ...(next === "group" ? { groupId } : {}), ...(preview === undefined ? {} : { preview }) };
     try {
       const r = await api.request<{ share: ShareInfo }>(`/api/conversations/${encodeURIComponent(id)}/share`, { method: "PUT", body });
       setPicking(false);
       setShare(r.share);
-      toast(r.share.scope === "none" ? "Only you can open it now" : r.share.scope === "group" ? `Shared with ${r.share.groupName}` : "Anyone signed in with the link can open it");
+      if (preview !== undefined) toast(r.share.previewShared ? "They can open the app now" : "Only you can open the app now");
+      else toast(r.share.scope === "none" ? "Only you can open it now" : r.share.scope === "group" ? `Shared with ${r.share.groupName}` : "Anyone signed in with the link can open it");
       store.shareChanged(id, r.share.scope);
     } catch (e) {
       toast((e as Error).message);
@@ -397,9 +399,22 @@ export function ShareDialog({ id, close }: { id: string; close: () => void }) {
           </Button>
         </div>
       )}
+      {shared !== "none" && loaded.data.app && (
+        <SwitchField
+          id="share-preview"
+          label="Let them open the app in its preview"
+          description={
+            loaded.data.app.ownerOnly
+              ? "What runs there now is a tool that runs code, such as a Jupyter notebook. Only you can open that, even with this on."
+              : "They use the running app in full, forms and API calls included, and opening it wakes your workspace. They can also read the files the app’s server hands out: for a plain HTML or Vite app, that is most of the project except hidden files and uploads/."
+          }
+          checked={!!share.previewShared}
+          onCheckedChange={(on) => void save(shared, share.groupId || undefined, on)}
+        />
+      )}
       <p className="flex items-start gap-2 text-sm text-muted-foreground">
         <LockKeyhole className="mt-0.5 size-4 shrink-0" />
-        People see the chat as it grows, read-only, and can fork it into their own copy. They see its messages, attachments and images, and the steps tools took with what they returned, but not your instructions for the chat. They can’t use your workspace, browser or connections.
+        People see the chat as it grows, read-only, and can fork it into their own copy. They see its messages, attachments and images, and the steps tools took with what they returned, but not your instructions for the chat. {share.previewShared ? "Apart from the app, they" : "They"} can’t use your workspace, browser or connections.
       </p>
       <FormActions cancel={false}>
         <Button onClick={close}>Done</Button>

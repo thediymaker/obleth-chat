@@ -2,12 +2,16 @@
 //! workspace gets its own origin, so app code never runs on Chat's origin, never
 //! sees Chat's `__Host-` session cookie, and cannot read another workspace. Access
 //! needs a host-only cookie minted from a one-minute ticket that Chat issues to the
-//! workspace owner, or to anyone the workspace's chat is shared with. Only Chat's
+//! workspace owner, or to anyone the owner shared the chat and its app with. Only Chat's
 //! own page can redeem a ticket (a POST that the browser marks as coming from Chat's
 //! origin), so a ticket sent to someone else opens nothing for them. Ticket and
 //! cookie carry the Chat sign-in they came from, so signing out, revoking that
 //! session, disabling the account or unsharing the chat ends preview access within
 //! seconds, and closes open WebSockets within a minute.
+//!
+//! Someone who opens another person's app gets the app, not the project behind it or
+//! their own sign-ins handed to it: `refused_path` keeps hidden files and attachments
+//! back, and the app's server is sent only the cookies it set itself (`own_cookies`).
 //!
 //! The address itself can be shared: opened in a tab without the cookie, or while
 //! the workspace sleeps, it sends the browser to Chat's `/preview/<slug>` page, which
@@ -354,11 +358,189 @@ fn upstream_cookies(headers: &HeaderMap) -> Option<String> {
         .map(str::trim)
         .filter(|pair| {
             let name = pair.split_once('=').map_or(*pair, |(name, _)| name);
-            !pair.is_empty() && name != COOKIE && name != HOST_COOKIE
+            !pair.is_empty()
+                && name != COOKIE
+                && name != HOST_COOKIE
+                && !name.trim_start_matches("__Host-").starts_with(MARK)
         })
         .collect::<Vec<_>>()
         .join("; ");
     (!rest.is_empty()).then_some(rest)
+}
+
+/// The start of the names of the cookies that vouch for an app's own (see `own_cookies`).
+const MARK: &str = "obleth_app_";
+
+/// What vouches for a cookie the app of workspace `slug` set: only Chat can make it,
+/// and it fits that name with that value only.
+fn mark(key: &[u8], slug: &str, name: &str, value: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+    for part in ["app-cookie", slug, name] {
+        mac.update(part.as_bytes());
+        mac.update(&[0]);
+    }
+    mac.update(value.as_bytes());
+    URL_SAFE_NO_PAD.encode(&mac.finalize().into_bytes()[..16])
+}
+
+/// The cookie that goes with an app's `cookie` (a Set-Cookie value `app_cookie` made)
+/// when someone other than the owner is sent it, lasting as long as that one.
+fn marker(sb: &Sandboxes, key: &[u8], slug: &str, cookie: &str) -> Option<HeaderValue> {
+    let mut parts = cookie.split(';').map(str::trim);
+    let (name, value) = parts.next()?.split_once('=')?;
+    let (name, value) = (name.trim(), value.trim());
+    let (mut path, mut lasts) = ("", String::new());
+    for attribute in parts {
+        let (key, value) = attribute.split_once('=').unwrap_or((attribute, ""));
+        match key.trim().to_ascii_lowercase().as_str() {
+            "path" => path = value.trim(),
+            "max-age" | "expires" => lasts.push_str(&format!("; {attribute}")),
+            _ => {}
+        }
+    }
+    // One marker for each cookie the browser keeps, which it tells apart by name and path.
+    let which = mark(key, slug, name, &format!("path {path}"));
+    let (prefix, secure) = if sb.config().preview_scheme == "https" {
+        ("__Host-", "; Secure")
+    } else {
+        ("", "")
+    };
+    HeaderValue::from_str(&format!(
+        "{prefix}{MARK}{which}={}; Path=/; HttpOnly; SameSite=Lax{lasts}{secure}",
+        mark(key, slug, name, value)
+    ))
+    .ok()
+}
+
+/// Cookie header for the dev server of someone else's app: only the cookies that app
+/// set through this proxy, unchanged. The browser also sends the preview's address what
+/// other sites set for a domain they share with it, such as an organisation's sign-in,
+/// and the app's owner must not receive those. A cookie the page's own script set or
+/// changed stays in the page.
+fn own_cookies(headers: &HeaderMap, key: &[u8], slug: &str) -> Option<String> {
+    let all: Vec<(&str, &str)> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .collect();
+    let is_marker = |name: &str| name.trim_start_matches("__Host-").starts_with(MARK);
+    let marks: std::collections::HashSet<&str> = all
+        .iter()
+        .filter(|(name, _)| is_marker(name))
+        .map(|(_, value)| *value)
+        .collect();
+    let own = all
+        .iter()
+        .filter(|(name, value)| {
+            !is_marker(name) && marks.contains(mark(key, slug, name, value).as_str())
+        })
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    (!own.is_empty()).then_some(own)
+}
+
+/// Headers a sign-in proxy in front of Chat adds to say who the person is. They are for
+/// Chat's side, never for an app in a workspace.
+fn names_the_person(header: &str) -> bool {
+    const STARTS: [&str; 9] = [
+        "cf-access-",
+        "x-auth-request-",
+        "x-forwarded-access-token",
+        "x-forwarded-email",
+        "x-forwarded-groups",
+        "x-forwarded-preferred-username",
+        "x-forwarded-user",
+        "x-goog-iap-",
+        "x-goog-authenticated-user-",
+    ];
+    const MORE: [&str; 6] = [
+        "remote-",
+        "x-amzn-oidc-",
+        "x-authentik-",
+        "x-ms-client-principal",
+        "x-ms-token-",
+        "x-pomerium-",
+    ];
+    STARTS.iter().chain(&MORE).any(|s| header.starts_with(s))
+}
+
+/// Hidden names an app's own pages load while it is being developed.
+const SHOWN_HIDDEN: [&str; 11] = [
+    ".well-known",
+    ".vite",
+    ".pnpm",
+    ".yarn",
+    ".svelte-kit",
+    ".nuxt",
+    ".astro",
+    ".tanstack",
+    ".react-router",
+    ".angular",
+    ".vinxi",
+];
+
+/// Why a path is not served to someone who opens another person's app.
+#[derive(Debug, PartialEq, Eq)]
+enum Refused {
+    /// A hidden file, such as .env or anything in .git.
+    Hidden,
+    /// Under uploads/, where Chat puts the chat's attachments: the file asked for. The
+    /// chat decides which of them its readers see.
+    Upload(String),
+}
+
+/// What a dev or file server would make of a request's path, when it is one that
+/// readers of a shared app do not get. Such servers hand out the project's files.
+fn refused_path(path: &str, slug: &str) -> Option<Refused> {
+    let path = percent_encoding::percent_decode_str(path)
+        .decode_utf8_lossy()
+        .into_owned();
+    let mut parts: Vec<&str> = path
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    if parts
+        .iter()
+        .any(|part| part.starts_with('.') && !SHOWN_HIDDEN.contains(part))
+    {
+        return Some(Refused::Hidden);
+    }
+    // Vite serves files by their full path too, such as /@fs/workspace/<slug>/uploads/x.
+    if let Some(at) = parts.iter().rposition(|part| *part == slug) {
+        parts.drain(..=at);
+    }
+    while matches!(parts.first(), Some(&"@fs" | &"@id")) {
+        parts.remove(0);
+    }
+    (parts.first() == Some(&crate::attachments::workspace::FOLDER))
+        .then(|| Refused::Upload(parts[1..].join("/")))
+}
+
+/// Refuses someone other than the owner the project's private files.
+async fn check_path(sb: &Sandboxes, sandbox: &super::Sandbox, path: &str) -> Result<(), ApiError> {
+    let shown = match refused_path(path, &sandbox.slug) {
+        None => true,
+        Some(Refused::Hidden) => false,
+        Some(Refused::Upload(name)) => {
+            crate::attachments::workspace::shown(
+                &sb.inner.pool,
+                sandbox.owner_id,
+                sandbox.conversation_id,
+                &name,
+            )
+            .await?
+        }
+    };
+    if shown {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::NOT_FOUND,
+        "This file is not shared with the app. Only the app's owner can open hidden files and what is in uploads/.",
+    ))
 }
 
 /// A dev server's Set-Cookie made host-only, so it never reaches other hosts under
@@ -371,7 +553,11 @@ pub(super) fn app_cookie(value: &str) -> Option<String> {
         .map_or(pair, |(name, _)| name)
         .trim()
         .to_ascii_lowercase();
-    if name == COOKIE || name.starts_with("__host-obleth") || name.starts_with("__secure-obleth") {
+    if name == COOKIE
+        || name.starts_with(MARK)
+        || name.starts_with("__host-obleth")
+        || name.starts_with("__secure-obleth")
+    {
         return None;
     }
     let attributes = parts.filter(|attribute| {
@@ -593,7 +779,17 @@ async fn serve(sb: &Sandboxes, slug: &str, request: Request) -> Result<Response,
             "Only the preview itself can send this request.",
         ));
     }
+    // Someone else's app is served without the project's private files.
+    let reader = grant.user != sandbox.owner_id;
+    if reader {
+        check_path(sb, &sandbox, request.uri().path()).await?;
+    }
     sb.touch(&sandbox).await;
+    let visit = Visit {
+        key: &key,
+        slug,
+        reader,
+    };
     // An IPv6 address goes in brackets, as an address with a port needs.
     let target = if ip.contains(':') {
         format!("[{ip}]:{port}")
@@ -606,12 +802,12 @@ async fn serve(sb: &Sandboxes, slug: &str, request: Request) -> Result<Response,
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
     if is_upgrade {
-        return websocket(sb, &sandbox, &target, request, grant, expires).await;
+        return websocket(sb, &sandbox, &target, request, grant, expires, visit).await;
     }
     let renew = renews(request.method(), request.headers(), expires)
         .then(|| view_cookie(sb, &key, slug, grant))
         .flatten();
-    let mut response = proxy(sb, &target, request).await?;
+    let mut response = proxy(sb, &target, request, visit).await?;
     if let Some(cookie) = renew {
         response.headers_mut().append(header::SET_COOKIE, cookie);
     }
@@ -630,7 +826,31 @@ pub(super) const HOP: [&str; 9] = [
     "host",
 ];
 
-async fn proxy(sb: &Sandboxes, target: &str, request: Request) -> Result<Response, ApiError> {
+/// Whose app a request is for, and whether it comes from someone other than its owner.
+#[derive(Clone, Copy)]
+struct Visit<'a> {
+    key: &'a [u8],
+    slug: &'a str,
+    reader: bool,
+}
+
+impl Visit<'_> {
+    /// The Cookie header the app's server is sent.
+    fn cookies(&self, headers: &HeaderMap) -> Option<String> {
+        if self.reader {
+            own_cookies(headers, self.key, self.slug)
+        } else {
+            upstream_cookies(headers)
+        }
+    }
+}
+
+async fn proxy(
+    sb: &Sandboxes,
+    target: &str,
+    request: Request,
+    visit: Visit<'_>,
+) -> Result<Response, ApiError> {
     let (parts, body) = request.into_parts();
     let path = parts
         .uri
@@ -644,13 +864,14 @@ async fn proxy(sb: &Sandboxes, target: &str, request: Request) -> Result<Respons
     for (name, value) in &parts.headers {
         if HOP.contains(&name.as_str())
             || name == header::COOKIE
+            || names_the_person(name.as_str())
             || (page && name == header::ACCEPT_ENCODING)
         {
             continue;
         }
         upstream = upstream.header(name, value);
     }
-    if let Some(cookies) = upstream_cookies(&parts.headers) {
+    if let Some(cookies) = visit.cookies(&parts.headers) {
         upstream = upstream.header(header::COOKIE, cookies);
     }
     if let Some(host) = parts.headers.get(header::HOST) {
@@ -674,13 +895,16 @@ async fn proxy(sb: &Sandboxes, target: &str, request: Request) -> Result<Respons
             continue;
         }
         if name == header::SET_COOKIE {
-            if let Some(value) = value
-                .to_str()
-                .ok()
-                .and_then(app_cookie)
-                .and_then(|v| HeaderValue::from_str(&v).ok())
-            {
+            let Some(cookie) = value.to_str().ok().and_then(app_cookie) else {
+                continue;
+            };
+            if let Ok(value) = HeaderValue::from_str(&cookie) {
                 builder = builder.header(name, value);
+                if visit.reader {
+                    if let Some(marker) = marker(sb, visit.key, visit.slug, &cookie) {
+                        builder = builder.header(name, marker);
+                    }
+                }
             }
             continue;
         }
@@ -835,6 +1059,7 @@ async fn websocket(
     request: Request,
     grant: Grant,
     expires: u64,
+    visit: Visit<'_>,
 ) -> Result<Response, ApiError> {
     // Only the preview page itself may open sockets to its dev server.
     let origin = sb.preview_origin(sandbox).unwrap_or_default();
@@ -877,8 +1102,9 @@ async fn websocket(
             header::ORIGIN,
             HeaderValue::from_str(&origin).map_err(|_| ApiError::internal())?,
         );
-        if let Some(cookies) =
-            upstream_cookies(&parts.headers).and_then(|c| HeaderValue::from_str(&c).ok())
+        if let Some(cookies) = visit
+            .cookies(&parts.headers)
+            .and_then(|c| HeaderValue::from_str(&c).ok())
         {
             headers.insert(header::COOKIE, cookies);
         }
@@ -965,6 +1191,31 @@ async fn websocket(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_apps_cookie_is_vouched_for_by_name_value_and_workspace() {
+        let key = [7u8; 32];
+        let headers = |cookies: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, cookies.parse().unwrap());
+            headers
+        };
+        let good = mark(&key, "abcdefghijklmnop", "sid", "1");
+        let sent = |cookies: &str| own_cookies(&headers(cookies), &key, "abcdefghijklmnop");
+        assert_eq!(
+            sent(&format!(
+                "sid=1; sid=2; other=1; __Host-obleth_app_x={good}"
+            ))
+            .as_deref(),
+            Some("sid=1")
+        );
+        // Neither another workspace's marker nor one the page made up counts.
+        let other = mark(&key, "bbcdefghijklmnop", "sid", "1");
+        assert_eq!(sent(&format!("sid=1; obleth_app_x={other}")), None);
+        assert_eq!(sent("sid=1; obleth_app_x=1"), None);
+        // An app cannot set a marker itself.
+        assert_eq!(app_cookie(&format!("obleth_app_x={good}; Path=/")), None);
+    }
 
     #[test]
     fn landing_pages_stay_inside_the_preview() {

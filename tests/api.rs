@@ -637,6 +637,37 @@ async fn disconnect_keeps_running_explicit_stop_saves_partial_and_broken_stream_
         Some("The connection to the model kept dropping")
     );
     assert_eq!(saved.messages[5].content, "Hello α");
+    // None of its requests reported any usage: each is charged by an estimate, and
+    // the count of them stays out of the stored reply.
+    let asked = fake
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r["body"].to_string().contains("always-broken"))
+        .count() as i64;
+    assert!(asked > 1);
+    let (total, complete, charged, context, output, usage): (
+        Option<i64>,
+        bool,
+        Option<i64>,
+        i64,
+        i64,
+        Option<Value>,
+    ) = sqlx::query_as(
+        "SELECT g.total_tokens, g.usage_complete, g.charged_tokens, g.context_bytes,
+             (OCTET_LENGTH(m.content)+OCTET_LENGTH(m.reasoning_content))::bigint, m.usage
+         FROM generation_usage g JOIN messages m ON m.generation_id = g.generation_id WHERE m.id = $1",
+    )
+    .bind(saved.messages[5].id)
+    .fetch_one(&state.store.pool)
+    .await
+    .unwrap();
+    assert_eq!((total, complete, usage), (None, false, None));
+    assert_eq!(
+        charged,
+        Some(asked * ((context + 3) / 4) + (output + 3) / 4)
+    );
     assert_eq!(state.metrics.streams.get(), 0);
     task.abort();
 }
@@ -1839,9 +1870,9 @@ const ANSWERS: &str = r##"/api/groups
 /api/conversations/#42/project
 {"project":null}
 /api/conversations/#41/share
-{"groups":[{"id":"#12","name":"Alpha"},{"id":"#11","name":"Lab"}],"share":{"groupId":"#11","groupName":"Lab","ownerName":"test-admin","scope":"group"}}
+{"app":null,"groups":[{"id":"#12","name":"Alpha"},{"id":"#11","name":"Lab"}],"share":{"groupId":"#11","groupName":"Lab","ownerName":"test-admin","previewShared":false,"scope":"group"}}
 /api/conversations/#42/share
-{"groups":[{"id":"#12","name":"Alpha"},{"id":"#11","name":"Lab"}],"share":{"groupId":null,"groupName":null,"ownerName":"test-admin","scope":"none"}}
+{"app":null,"groups":[{"id":"#12","name":"Alpha"},{"id":"#11","name":"Lab"}],"share":{"groupId":null,"groupName":null,"ownerName":"test-admin","previewShared":false,"scope":"none"}}
 shared
-{"groupId":"#11","groupName":"Lab","ownerName":"Bea","preview":null,"scope":"group"}
+{"groupId":"#11","groupName":"Lab","ownerName":"Bea","preview":null,"previewShared":false,"scope":"group"}
 "##;

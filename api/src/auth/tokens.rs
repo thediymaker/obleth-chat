@@ -293,6 +293,23 @@ pub(super) async fn revoke_made_in(
     .rows_affected())
 }
 
+/// Ends every token a person made while signed in with single sign-on, also one whose
+/// session has ended since: a token can outlive the session it was made in by weeks.
+/// For a person the provider's groups no longer let in. Tokens made in a password
+/// session belong to another credential and stay.
+pub(super) async fn revoke_single_sign_on(
+    tx: &mut Transaction<'_, Postgres>,
+    user: Uuid,
+) -> Result<u64, ApiError> {
+    Ok(sqlx::query(
+        "UPDATE api_tokens SET revoked_at=NOW() WHERE user_id=$1 AND single_sign_on AND revoked_at IS NULL",
+    )
+    .bind(user)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
 /// Ends a person's tokens. Reset paths call it through `end_sign_ins`, which also
 /// ends their sessions.
 pub(super) async fn revoke_all(

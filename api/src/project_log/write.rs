@@ -1004,6 +1004,7 @@ impl Writer {
                 response.as_ref().ok().and_then(|r| r.get("usage")),
                 if text.is_some() { "completed" } else { "error" },
                 text.as_ref().map(String::len),
+                operations::Silent::Requests(0),
             )
             .await?;
             tx.commit().await?;

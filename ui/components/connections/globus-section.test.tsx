@@ -2,7 +2,8 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { vi } from "vitest";
 import { mockApi, renderPage } from "@/components/manage/test-utils";
-import { GlobusSection, type GlobusView } from "./globus-section";
+import type { GlobusView } from "@/lib/globus";
+import { GlobusSection } from "./globus-section";
 
 vi.mock("@/lib/session", () => import("@/components/manage/test-utils"));
 vi.mock("sonner", () => ({ toast: vi.fn() }));

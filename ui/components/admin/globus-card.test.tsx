@@ -2,9 +2,9 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import { vi } from "vitest";
-import type { GlobusView } from "@/components/connections/globus-section";
 import { mockApi, renderPage } from "@/components/manage/test-utils";
 import { ApiError } from "@/lib/api";
+import type { GlobusView } from "@/lib/globus";
 import { GlobusSetupCard } from "./globus-card";
 
 vi.mock("@/lib/session", () => import("@/components/manage/test-utils"));

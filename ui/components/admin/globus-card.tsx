@@ -9,11 +9,11 @@ import { useQueryClient } from "@tanstack/react-query";
 import { TriangleAlert } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { type GlobusView, globusKey, useGlobus } from "@/components/connections/globus-section";
 import { CopyField, DangerButton, FormActions, FormError, Note, Section, TextField, useConfirm, useSubmit } from "@/components/manage/kit";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 import { count } from "@/lib/format";
+import { type GlobusView, globusKey, useGlobus } from "@/lib/globus";
 import { useAnchor } from "./github-card";
 
 /** The administrator's form: the app's client ID and secret, and the address to register. */

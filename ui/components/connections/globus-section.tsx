@@ -7,7 +7,7 @@
 // components/admin/globus-card.tsx). Until an administrator has, people see nothing
 // about Globus, and an administrator is pointed there.
 
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeftRight, ArrowRight, Check, TriangleAlert } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
@@ -15,41 +15,9 @@ import { toast } from "sonner";
 import { continueToGlobus } from "@/components/chat/transfer-card";
 import { DangerButton, Note, Pill, Section, SwitchField, useConfirm } from "@/components/manage/kit";
 import { Button } from "@/components/ui/button";
-import { api, ApiError } from "@/lib/api";
-import { useCapabilities } from "@/lib/queries";
+import { api } from "@/lib/api";
+import { type GlobusView, globusKey, useGlobus } from "@/lib/globus";
 import { useSession } from "@/lib/session";
-
-/** Globus as GET /api/globus answers for this person. */
-export interface GlobusView {
-  configured: boolean;
-  connectionId?: string;
-  enabled?: boolean;
-  optedOut?: boolean;
-  account?: { state: "none" | "connected" | "reconnect"; identity?: string | null; name?: string | null };
-  /** Only for administrators. */
-  clientId?: string;
-  hasSecret?: boolean;
-  redirectUri?: string;
-  redirectAllowed?: boolean;
-  people?: number;
-  /** After Disconnect: whether Globus took the revocation. */
-  revoked?: boolean;
-  /** After saving the app: whether Globus was reached to check its client ID and secret. */
-  checked?: boolean;
-}
-
-export const globusKey = ["globus"] as const;
-
-export function useGlobus() {
-  const signedIn = useSession().phase === "ready";
-  const on = !!useCapabilities().data?.features?.connections;
-  return useQuery({
-    queryKey: globusKey,
-    queryFn: () => api.request<GlobusView>("/api/globus"),
-    enabled: signedIn && on,
-    retry: (failures, error) => !(error instanceof ApiError && error.code === "feature_off") && failures < 2,
-  });
-}
 
 const ABOUT = "Move data between storage systems with Globus. In a chat, the model can find collections, look in folders and start transfers as your Globus account; starting or cancelling a transfer asks you first, unless the chat is in Auto mode or you allowed it for that chat. Globus moves the data: Chat holds none of it.";
 

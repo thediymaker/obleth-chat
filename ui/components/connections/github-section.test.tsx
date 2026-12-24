@@ -56,7 +56,7 @@ test("until the server is registered, people see nothing and an administrator is
   await waitFor(() => expect(person.container).toBeEmptyDOMElement());
   person.unmount();
   renderPage(<GithubSection />, { user: { role: "admin" } });
-  expect(await screen.findByRole("link", { name: "Set it up once in Administration › System" })).toHaveAttribute("href", "/settings/admin/system#github");
+  expect(await screen.findByRole("link", { name: "Set it up once in Administration › System" })).toHaveAttribute("href", "/settings/admin/system?show=github");
   // The setup itself is not on this page, and nobody is asked for a token.
   expect(screen.queryByRole("button", { name: /Create the GitHub App/ })).toBeNull();
   expect(screen.queryByLabelText("Personal access token")).toBeNull();

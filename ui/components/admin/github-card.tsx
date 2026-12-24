@@ -17,11 +17,11 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { api } from "@/lib/api";
 import { type GithubView, createGithubApp, githubKey, useGithub } from "@/lib/code/github";
 
-/** Brings a card into view when the address names it (#github, #globus). */
+/** Brings a card into view when the address names it (?show=github, ?show=globus). */
 export function useAnchor(id: string, ready: boolean) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (ready && window.location.hash === `#${id}`) ref.current?.scrollIntoView?.({ block: "start" });
+    if (ready && new URLSearchParams(window.location.search).get("show") === id) ref.current?.scrollIntoView?.({ block: "start" });
   }, [id, ready]);
   return ref;
 }
@@ -125,7 +125,7 @@ export function GithubSetupCard() {
       },
     });
   return (
-    <div ref={anchor} id="github" className="scroll-mt-4">
+    <div ref={anchor} data-card="github" className="scroll-mt-4">
       <Section title="GitHub" description={view.app ? "This server is registered with GitHub. People connect their own accounts under Settings › Connections, or with the GitHub button in a chat." : "Lets people connect their own GitHub accounts and link projects to repositories. Set up once for this server."}>
         {confirm.element}
         {view.app ? (

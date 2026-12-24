@@ -24,7 +24,7 @@ test("people see nothing about Globus until an administrator sets it up", async 
 test("an administrator is pointed to the admin page until Globus is set up, and sees only their own account after", async () => {
   mockApi(() => ({ configured: false, ...admin() }), { connections: true });
   const before = renderPage(<GlobusSection />, { user: { role: "admin" } });
-  expect(await screen.findByRole("link", { name: "Set it up in Administration › System" })).toHaveAttribute("href", "/settings/admin/system#globus");
+  expect(await screen.findByRole("link", { name: "Set it up in Administration › System" })).toHaveAttribute("href", "/settings/admin/system?show=globus");
   expect(screen.queryByLabelText("Client secret")).toBeNull();
   before.unmount();
   mockApi(() => ({ ...set({ account: { state: "connected", identity: "ada@uni.example" } }), ...admin({ clientId: "8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70", people: 1 }) }), { connections: true });

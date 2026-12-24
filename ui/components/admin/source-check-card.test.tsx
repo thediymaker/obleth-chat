@@ -30,7 +30,6 @@ test("it is on as installed, offers the models people may use, and saves a chang
   apiRequest.mockResolvedValue({ ...installed, enabled: false });
   const onSaved = vi.fn();
   render(<SourceCheckCard check={installed} onSaved={onSaved} />);
-  expect(screen.getByText("On")).toBeTruthy();
   expect(screen.getByText(/never on the web/)).toBeTruthy();
   expect([...document.querySelectorAll("#check-models option")].map((o) => o.getAttribute("value"))).toEqual(["judge"]);
   fireEvent.click(screen.getByLabelText("Offer Check this"));

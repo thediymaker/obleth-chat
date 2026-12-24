@@ -1,8 +1,7 @@
 "use client";
 
-// Settings › Personal: usage, profile, conversation defaults, the workspace agent,
-// presets, the browser, security, API tokens, appearance, files and
-// favorites.
+// Settings › Personal: profile, conversation defaults, the workspace agent,
+// presets, the browser, security, API tokens, appearance, files and favorites.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { File, Plus } from "lucide-react";
@@ -15,15 +14,15 @@ import { AccentPicker, useAccent } from "@/components/accent";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { Button } from "@/components/ui/button";
 import { CheckField, DetailRow, FormActions, FormDialog, FormError, Note, Pill, Section, SelectField, SwitchField, TextAreaField, TextField, displayName, messageOf, useConfirm, useSubmit, DangerButton } from "@/components/manage/kit";
-import { SectionHeading } from "@/components/settings/settings-frame";
 import { SecurityCard, TokensCard, type ApiToken, type DeviceSession } from "@/components/settings/account-cards";
 import { BrowserCard } from "@/components/settings/browser-card";
 import { FilesDialog } from "@/components/settings/files-dialog";
 import { LogSwitchCard } from "@/components/log/log-switch";
 import { GenerationFields, describeGeneration, generationKeys, generationValues, modelOptions, readGeneration, type Generation, type PolicyModel } from "@/components/settings/generation";
-import { UsageCard } from "@/components/settings/usage-card";
+import { SettingsHeader } from "@/components/settings/settings-header";
+import { useShownSetting } from "@/components/settings/shown-setting";
 import { api } from "@/lib/api";
-import { keys, useFeature, useModels, usePreferences, usePresets, useUsage, type Model } from "@/lib/queries";
+import { keys, useFeature, useModels, usePreferences, usePresets, type Model } from "@/lib/queries";
 import { useSession, useUser } from "@/lib/session";
 
 export interface Preferences extends Generation {
@@ -68,6 +67,14 @@ export function useSavePreferences() {
 
 const accountKey = ["settings", "account"] as const;
 
+const spot = (id: string) => `setting-${id}`;
+/** Marks a card for "Find a setting"; it takes no part in the layout. */
+const Spot = ({ id, children }: { id: string; children: React.ReactNode }) => (
+  <div id={spot(id)} className="contents">
+    {children}
+  </div>
+);
+
 export function PersonalSettings() {
   usePageChrome("Settings");
   const user = useUser();
@@ -89,8 +96,8 @@ export function PersonalSettings() {
       return { sessions: s.sessions ?? [], tokens: t.tokens ?? [] };
     },
   });
-  const { data: usage } = useUsage();
   const refresh = () => queries.invalidateQueries({ queryKey: accountKey });
+  useShownSetting(!!preferenceData && !account.isLoading, (id) => document.getElementById(spot(id))?.querySelector<HTMLElement>("h2"));
   const [files, setFiles] = useState(false);
   const [preset, setPreset] = useState<Preset | "new" | null>(null);
   const confirm = useConfirm();
@@ -113,137 +120,158 @@ export function PersonalSettings() {
 
   return (
     <div>
-      <SectionHeading title="Personal settings" description="Your profile, defaults, and signed-in devices." />
-      {usage && <UsageCard usage={usage} models={models} />}
+      <SettingsHeader title="Personal" description="Your profile, defaults, and signed-in devices." />
       {confirm.element}
       <FilesDialog open={files} onOpenChange={setFiles} />
       <PresetDialog key={preset === "new" ? "new" : preset?.id ?? "none"} preset={preset} onClose={() => setPreset(null)} models={models} values={p} />
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
         <div className="grid min-w-0 content-start gap-6">
-          <Section title="Profile" description="Your name appears on your messages and account.">
-            <form onSubmit={profile.onSubmit} className="grid gap-4">
-              <TextField id="profile-name" label="Display name" maxLength={128} required defaultValue={displayName(user)} />
-              <div>
-                <DetailRow label="Username">{user.username}</DetailRow>
-                <DetailRow label="Role">{user.role}</DetailRow>
-              </div>
-              <FormError message={profile.error} />
-              <FormActions>
-                <Button type="submit" disabled={profile.busy}>
-                  Save changes
-                </Button>
-              </FormActions>
-            </form>
-          </Section>
-          <Section title="Chat defaults" description="Start new chats with these settings. Model policies may lock individual controls.">
-            {preferenceData ? (
-              <form key={JSON.stringify(p)} onSubmit={defaults.onSubmit} className="grid gap-4">
-                <SelectField id="default-model" label="Default model" options={modelOptions(models)} defaultValue={p.defaultModel || "auto"} help="Picking a model in a chat also makes it your default." />
-                <GenerationFields values={p} prefix="default" />
-                <FormError message={defaults.error} />
+          <Spot id="profile">
+            <Section title="Profile" description="Your name appears on your messages and account.">
+              <form onSubmit={profile.onSubmit} className="grid gap-4">
+                <TextField id="profile-name" label="Display name" maxLength={128} required defaultValue={displayName(user)} />
+                <div>
+                  <DetailRow label="Username">{user.username}</DetailRow>
+                  <DetailRow label="Role">{user.role}</DetailRow>
+                </div>
+                <FormError message={profile.error} />
                 <FormActions>
-                  <Button type="submit" disabled={defaults.busy}>
-                    Save defaults
+                  <Button type="submit" disabled={profile.busy}>
+                    Save changes
                   </Button>
                 </FormActions>
               </form>
-            ) : (
-              <Loading compact />
-            )}
-          </Section>
-          {workspaces && preferenceData && <AgentCard data={preferenceData} />}
-          <Section
-            title="Saved presets"
-            description="Keep useful combinations ready to use."
-            actions={
-              <Button size="sm" variant="outline" onClick={() => setPreset("new")}>
-                <Plus /> New preset
-              </Button>
-            }
-          >
-            {presets.length ? (
-              <ul className="grid gap-2">
-                {presets.map((x) => (
-                  <li key={x.id} className="flex flex-wrap items-start gap-3 rounded-md border px-3 py-2.5">
-                    <div className="min-w-0 grow">
-                      <h3 className="text-md font-medium">{x.name}</h3>
-                      <p className="text-sm text-muted-foreground">{models.find((m) => m.id === x.model)?.name || x.model}</p>
-                      <small className="text-xs text-muted-foreground">{describeGeneration(x.parameters || {})}</small>
-                    </div>
-                    <div className="flex gap-1.5">
-                      <Button size="xs" variant="outline" onClick={() => applyPreset(x)}>
-                        Use
-                      </Button>
-                      <Button size="xs" variant="outline" onClick={() => setPreset(x)}>
-                        Edit
-                      </Button>
-                      <DangerButton
-                        size="xs"
-                        onClick={() =>
-                          confirm.ask({
-                            title: "Delete this preset?",
-                            text: "Your chats will remain available.",
-                            label: "Delete preset",
-                            cancel: "Keep preset",
-                            action: async () => {
-                              await api.request(`/api/presets/${encodeURIComponent(x.id)}`, { method: "DELETE" });
-                              await queries.invalidateQueries({ queryKey: keys.presets });
-                              toast("Preset deleted");
-                            },
-                          })
-                        }
-                      >
-                        Delete
-                      </DangerButton>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <EmptyState title="No presets yet" text="Save instructions and generation settings you often use together." />
-            )}
-          </Section>
+            </Section>
+          </Spot>
+          <Spot id="defaults">
+            <Section title="Chat defaults" description="Start new chats with these settings. Model policies may lock individual controls.">
+              {preferenceData ? (
+                <form key={JSON.stringify(p)} onSubmit={defaults.onSubmit} className="grid gap-4">
+                  <SelectField id="default-model" label="Default model" options={modelOptions(models)} defaultValue={p.defaultModel || "auto"} help="Picking a model in a chat also makes it your default." />
+                  <GenerationFields values={p} prefix="default" />
+                  <FormError message={defaults.error} />
+                  <FormActions>
+                    <Button type="submit" disabled={defaults.busy}>
+                      Save defaults
+                    </Button>
+                  </FormActions>
+                </form>
+              ) : (
+                <Loading compact />
+              )}
+            </Section>
+          </Spot>
+          <Spot id="agent">
+            {workspaces && preferenceData && <AgentCard data={preferenceData} />}
+          </Spot>
+          <Spot id="presets">
+            <Section
+              title="Saved presets"
+              description="Keep useful combinations ready to use."
+              actions={
+                <Button size="sm" variant="outline" onClick={() => setPreset("new")}>
+                  <Plus /> New preset
+                </Button>
+              }
+            >
+              {presets.length ? (
+                <ul className="grid gap-2">
+                  {presets.map((x) => (
+                    <li key={x.id} className="flex flex-wrap items-start gap-3 rounded-md border px-3 py-2.5">
+                      <div className="min-w-0 grow">
+                        <h3 className="text-md font-medium">{x.name}</h3>
+                        <p className="text-sm text-muted-foreground">{models.find((m) => m.id === x.model)?.name || x.model}</p>
+                        <small className="text-xs text-muted-foreground">{describeGeneration(x.parameters || {})}</small>
+                      </div>
+                      <div className="flex gap-1.5">
+                        <Button size="xs" variant="outline" onClick={() => applyPreset(x)}>
+                          Use
+                        </Button>
+                        <Button size="xs" variant="outline" onClick={() => setPreset(x)}>
+                          Edit
+                        </Button>
+                        <DangerButton
+                          size="xs"
+                          onClick={() =>
+                            confirm.ask({
+                              title: "Delete this preset?",
+                              text: "Your chats will remain available.",
+                              label: "Delete preset",
+                              cancel: "Keep preset",
+                              action: async () => {
+                                await api.request(`/api/presets/${encodeURIComponent(x.id)}`, { method: "DELETE" });
+                                await queries.invalidateQueries({ queryKey: keys.presets });
+                                toast("Preset deleted");
+                              },
+                            })
+                          }
+                        >
+                          Delete
+                        </DangerButton>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <EmptyState title="No presets yet" text="Save instructions and generation settings you often use together." />
+              )}
+            </Section>
+          </Spot>
         </div>
         <div className="grid min-w-0 content-start gap-6">
-          {browser && <BrowserCard />}
-          <LogSwitchCard />
-          <SecurityCard sessions={account.data?.sessions ?? []} loading={account.isFetching && !account.data} error={account.error} onRefresh={refresh} />
-          <TokensCard tokens={account.data?.tokens ?? []} onChange={refresh} />
-          <AppearanceCard key={`${p.density}-${p.focus}-${p.context}-${p.modelSuggestions}`} values={p} />
-          <Section title="Your files" description="Private text, code, document and image attachments stored in your account.">
-            <FormActions>
-              <Button size="sm" variant="outline" onClick={() => setFiles(true)}>
-                <File /> Manage files
-              </Button>
-            </FormActions>
-          </Section>
-          <Section title="Favorite models" description="Pin your usual models to the top of the chooser.">
-            <form key={(p.favorites || []).join()} onSubmit={favorites.onSubmit} className="grid gap-3">
-              <div className="grid max-h-80 gap-3 overflow-y-auto">
-                {models.filter((m) => m.id !== "auto").length ? (
-                  models
-                    .filter((m) => m.id !== "auto")
-                    .map((m) => (
-                      <CheckField
-                        key={m.id}
-                        id={`favorite-${m.id}`}
-                        label={m.name || m.id}
-                        defaultChecked={(p.favorites || []).includes(m.id)}
-                        description={String(m.description || m.detail || "") || undefined}
-                      />
-                    ))
-                ) : (
-                  <Note>No models available to this account.</Note>
-                )}
-              </div>
-              <FormError message={favorites.error} />
+          <Spot id="browser">
+            {browser && <BrowserCard />}
+          </Spot>
+          <Spot id="log">
+            <LogSwitchCard />
+          </Spot>
+          <Spot id="security">
+            <SecurityCard sessions={account.data?.sessions ?? []} loading={account.isFetching && !account.data} error={account.error} onRefresh={refresh} />
+          </Spot>
+          <Spot id="access">
+            <TokensCard tokens={account.data?.tokens ?? []} onChange={refresh} />
+          </Spot>
+          <Spot id="appearance">
+            <AppearanceCard key={`${p.density}-${p.focus}-${p.context}-${p.modelSuggestions}`} values={p} />
+          </Spot>
+          <Spot id="files">
+            <Section title="Your files" description="Private text, code, document and image attachments stored in your account.">
               <FormActions>
-                <Button type="submit" disabled={favorites.busy}>
-                  Save favorites
+                <Button size="sm" variant="outline" onClick={() => setFiles(true)}>
+                  <File /> Manage files
                 </Button>
               </FormActions>
-            </form>
-          </Section>
+            </Section>
+          </Spot>
+          <Spot id="favorites">
+            <Section title="Favorite models" description="Pin your usual models to the top of the chooser.">
+              <form key={(p.favorites || []).join()} onSubmit={favorites.onSubmit} className="grid gap-3">
+                <div className="grid max-h-80 gap-3 overflow-y-auto">
+                  {models.filter((m) => m.id !== "auto").length ? (
+                    models
+                      .filter((m) => m.id !== "auto")
+                      .map((m) => (
+                        <CheckField
+                          key={m.id}
+                          id={`favorite-${m.id}`}
+                          label={m.name || m.id}
+                          defaultChecked={(p.favorites || []).includes(m.id)}
+                          description={String(m.description || m.detail || "") || undefined}
+                        />
+                      ))
+                  ) : (
+                    <Note>No models available to this account.</Note>
+                  )}
+                </div>
+                <FormError message={favorites.error} />
+                <FormActions>
+                  <Button type="submit" disabled={favorites.busy}>
+                    Save favorites
+                  </Button>
+                </FormActions>
+              </form>
+            </Section>
+          </Spot>
         </div>
       </div>
     </div>

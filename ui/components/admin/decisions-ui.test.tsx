@@ -2,7 +2,7 @@ import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { vi } from "vitest";
 import { choose, mockApi, renderPage } from "@/components/manage/test-utils";
-import { DecisionsCard, checkResult, decisionsBody, type Decisions } from "./system-tab";
+import { DecisionsCard, checkResult, decisionsBody, type Decisions } from "./decisions-card";
 
 vi.mock("@/lib/session", () => import("@/components/manage/test-utils"));
 
@@ -24,9 +24,9 @@ test("the card says where decisions go and whose usage they count toward", () =>
   expect(container.textContent).toContain("count toward that person’s usage");
   expect(screen.getByTestId("decisions-custom")).not.toBeVisible();
   expect(container.querySelector('datalist#decisions-models option[value="judge-31b"]')).not.toBeNull();
-  expect(screen.getByRole("checkbox", { name: "Check where new experiments go" })).toBeChecked();
-  expect(screen.getByRole("checkbox", { name: "Check research reports" })).not.toBeChecked();
-  expect(screen.getByRole("checkbox", { name: "Pick sections of papers" })).toBeChecked();
+  expect(screen.getByRole("switch", { name: "Check where new experiments go" })).toBeChecked();
+  expect(screen.getByRole("switch", { name: "Check research reports" })).not.toBeChecked();
+  expect(screen.getByRole("switch", { name: "Pick sections of papers" })).toBeChecked();
 });
 
 test("saving the gateway sends no URL or key", () => {

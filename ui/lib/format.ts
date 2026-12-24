@@ -21,7 +21,7 @@ export function compact(value: number | null | undefined): string {
   const n = Number(value) || 0;
   if (n < 1000) return String(n);
   if (n < 1e4) return `${(n / 1000).toFixed(1)}K`;
-  if (n < 1e6) return `${Math.round(n / 1000)}K`;
+  if (n < 999_500) return `${Math.round(n / 1000)}K`;
   return `${(n / 1e6).toFixed(1)}M`;
 }
 

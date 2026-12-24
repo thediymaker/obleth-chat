@@ -128,7 +128,6 @@ export function ModelsTab() {
           </Button>
         )}
       </div>
-      <Note>Publish models, choose the default, and control generation settings. Provider endpoints and credentials are managed in Obleth Gateway.</Note>
       <ErrorBox error={models.error || groups.error} onRetry={reload} />
       {shown(all).length > 0 && (
         <Section

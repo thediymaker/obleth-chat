@@ -5,7 +5,7 @@
 // keeps its own keys next to the page; prefix them with the page name.
 
 import { useQuery } from "@tanstack/react-query";
-import { api } from "@/lib/api";
+import { api, ApiError } from "@/lib/api";
 import { useSession } from "@/lib/session";
 
 export const keys = {
@@ -63,7 +63,10 @@ export interface UsageCounts {
   promptTokens?: number;
   completionTokens?: number;
   totalTokens?: number;
+  /** Requests that failed. */
   errors?: number;
+  /** Requests that ended early without failing: stopped, or given up for a newer one. */
+  stopped?: number;
   reservedTokens?: number;
   activeGenerations?: number;
   incompleteUsage?: number;
@@ -77,13 +80,70 @@ export interface OwnUsage {
   daily?: (UsageCounts & { date: string })[];
   byModel?: (UsageCounts & { model: string | null })[];
 }
-/** The status bar and Settings read the same copy; a finished reply refreshes it. */
+/** What the status bar reads; a finished reply refreshes it. */
 export function useUsage() {
   return useQuery({
     queryKey: keys.usage,
     queryFn: () => api.request<OwnUsage>("/api/usage"),
     enabled: useSignedIn(),
     staleTime: 30_000,
+  });
+}
+
+/** One name's use, a number per day or hour from the start of the period. */
+export interface Split {
+  /** Null without `other`: records from before the name was kept. */
+  name: string | null;
+  /** How many names are folded into this one. */
+  other?: number | null;
+  tokens?: number[];
+  requests?: number[];
+  errors?: number[];
+}
+/** The person's own usage over a period, by day (or by hour for one day), as Settings ›
+ *  Usage shows it. Lists can be missing while an older server answers. */
+export interface OwnUsageOverview {
+  days?: number;
+  /** The first day (or hour) of the period. */
+  start?: string;
+  step?: "hour" | "day";
+  totals?: UsageCounts;
+  byModel?: (UsageCounts & { name: string | null; trend?: number[] })[];
+  byPurpose?: (UsageCounts & { name: string })[];
+  splits?: { model?: Split[]; purpose?: Split[] };
+  /** Tokens read and written, by day (or by hour). */
+  perBucket?: { promptTokens?: number[]; completionTokens?: number[] };
+  /** ISO weekday (1 to 7), hour (0 to 23) and requests, in the time zone asked for. */
+  hours?: [number, number, number][];
+  /** The time zone the hours are in: the browser's, or UTC when the server does not know it. */
+  zone?: string;
+  /** Always today, whatever the period. */
+  today?: UsageCounts;
+  limits?: OwnUsage["limits"];
+}
+/** The browser's time zone, or UTC when it does not say. */
+export function timeZone() {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return !zone || zone === "Etc/Unknown" ? "UTC" : zone;
+}
+/** Under the usage key, so a finished reply refreshes it like the status bar. */
+export function useUsageOverview(days: number) {
+  const tz = timeZone();
+  return useQuery({
+    queryKey: [...keys.usage, "overview", days, tz],
+    queryFn: async () => {
+      const read = (zone: string) => api.request<OwnUsageOverview>(`/api/usage/overview?${new URLSearchParams({ days: String(days), tz: zone })}`);
+      try {
+        return { ...(await read(tz)), zone: tz };
+      } catch (e) {
+        // A browser can name a time zone the server's database does not have.
+        if (tz === "UTC" || !(e instanceof ApiError) || e.status !== 400) throw e;
+        return { ...(await read("UTC")), zone: "UTC" };
+      }
+    },
+    enabled: useSignedIn(),
+    staleTime: 30_000,
+    placeholderData: (old) => old,
   });
 }
 

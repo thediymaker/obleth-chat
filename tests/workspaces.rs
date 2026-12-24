@@ -2230,6 +2230,19 @@ async fn administrators_see_open_workspaces_stop_them_and_count_refusals(pool: P
     assert!(open["stopsAt"].is_string());
     assert_eq!(o["history"]["totals"]["people"], 1);
     assert_eq!(o["slots"], 8);
+    let runs = o["history"]["sessions"].as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["kind"], "workspace");
+    assert!(runs[0]["startedAt"].is_string());
+    assert!(runs[0]["stoppedAt"].is_null(), "still open");
+    assert!(
+        !o["history"].to_string().contains(&owner.to_string()),
+        "the history names nobody"
+    );
+    assert!(o["history"]["ready"]["browser"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 
     // An administrator stops it: the pod goes, its run ends and the stop is recorded.
     let stop = |kind: &'static str| {
@@ -2280,6 +2293,15 @@ async fn administrators_see_open_workspaces_stop_them_and_count_refusals(pool: P
     assert_eq!(o["history"]["totals"]["refused"], 1, "{o}");
     assert_eq!(o["history"]["totals"]["starts"], 1);
     assert_eq!(o["now"]["workspaces"]["error"], 1);
+    let runs = o["history"]["sessions"].as_array().unwrap();
+    assert_eq!(runs.len(), 1, "a refused start is no run");
+    assert!(runs[0]["stoppedAt"].is_string());
+    assert_eq!(runs[0]["outcome"], "stopped");
+    // Longer periods show days, not single runs.
+    let month = overview(28).await;
+    assert!(month["history"].get("sessions").is_none());
+    assert_eq!(month["history"]["ready"], o["history"]["ready"]);
+    assert_eq!(month["history"]["totals"]["starts"], 1);
     let audit: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action='workspaces.stop'")
             .fetch_one(&pool)

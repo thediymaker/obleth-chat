@@ -43,7 +43,6 @@
     "radix-ui": "^1.8.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "recharts": "^3.11.0",
     "smiles-drawer": "^2.4.2",
     "sonner": "^2.0.8",
     "tailwind-merge": "^3.7.1"

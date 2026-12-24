@@ -10,7 +10,7 @@ import { usePageChrome } from "@/components/app-shell/chrome";
 import { EmptyState, ErrorBox, FeatureOff, isFeatureOff, Loading } from "@/components/app-shell/page";
 import { Button } from "@/components/ui/button";
 import { Note, Section } from "@/components/manage/kit";
-import { SectionHeading } from "@/components/settings/settings-frame";
+import { SettingsHeader } from "@/components/settings/settings-header";
 import { useCapabilities, useFeature } from "@/lib/queries";
 import { useSession } from "@/lib/session";
 import { ConnectionRow, useConnectionManager } from "./connection-dialogs";
@@ -32,19 +32,20 @@ export function McpServersPage() {
   if ((capabilities.data && !enabled) || isFeatureOff(error))
     return (
       <div>
-        <SectionHeading title="MCP servers" />
+        <SettingsHeader title="Connections" />
         <FeatureOff icon={Link2} what="MCP servers" plural />
       </div>
     );
   return (
     <div>
+      <SettingsHeader title="Connections" description="Accounts and tool servers the model can use in your chats." />
       <GithubSection />
       <GlobusSection />
       {manager.element}
-      <SectionHeading
-        title="MCP servers"
-        description={
-          <>
+      <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1 basis-64">
+          <h2 className="text-lg font-semibold">MCP servers</h2>
+          <p className="mt-1 max-w-3xl text-sm text-muted-foreground">
             Servers that give the model extra tools in your chats. Tools that may change something ask you first.
             {clusters && (
               <>
@@ -56,14 +57,12 @@ export function McpServersPage() {
                 page.
               </>
             )}
-          </>
-        }
-        actions={
-          <Button size="sm" onClick={() => manager.add("mcp")} disabled={!enabled}>
-            <Plus /> Add MCP server
-          </Button>
-        }
-      />
+          </p>
+        </div>
+        <Button size="sm" onClick={() => manager.add("mcp")} disabled={!enabled}>
+          <Plus /> Add MCP server
+        </Button>
+      </div>
       <ErrorBox error={error} onRetry={() => refetch()} />
       {isLoading && <Loading />}
       <div className="grid gap-6">

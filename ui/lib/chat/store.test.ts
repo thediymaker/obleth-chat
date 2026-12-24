@@ -3,6 +3,7 @@
 // error), stopping, reconnecting after a dropped stream, regenerate and edit, and
 // leaving a temporary chat.
 
+import { chatPage } from "@/lib/chat-page";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NOT_MODIFIED, type StreamEvent, type Validator } from "@/lib/api";
 import { ChatStore, routeOf } from "./store";
@@ -552,11 +553,14 @@ describe("an open chat", () => {
 
 describe("temporary chats", () => {
   it("are left when the person goes elsewhere", async () => {
+    sessionStorage.setItem("obleth.chat-page", "/chat/t1");
     const t = setup({ "GET /api/conversations/t1": () => ({ conversation: conversation({ id: "t1", temporary: true }) }) });
     t.store.setRoute(routeOf("/chat/t1"));
     await until(() => t.store.active?.id === "t1");
     t.store.setRoute(routeOf("/history"));
     expect(t.sent).toEqual(["/api/conversations/t1/leave"]);
+    // Back to Chat in Settings does not lead to a chat that is gone.
+    expect(chatPage()).toBe("/");
   });
 
   it("are left on sign-out or closing the tab", async () => {

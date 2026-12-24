@@ -9,22 +9,13 @@
 
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, ChevronRight } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { toast } from "sonner";
-import { CheckField, CopyField, DangerButton, FormActions, FormError, Note, Section, TextField, useConfirm, useSubmit } from "@/components/manage/kit";
+import { CheckField, CopyField, DangerButton, DetailRow, FormActions, FormError, Note, Section, TextField, useConfirm, useSubmit } from "@/components/manage/kit";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { api } from "@/lib/api";
 import { type GithubView, createGithubApp, githubKey, useGithub } from "@/lib/code/github";
-
-/** Brings a card into view when the address names it (?show=github, ?show=globus). */
-export function useAnchor(id: string, ready: boolean) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (ready && new URLSearchParams(window.location.search).get("show") === id) ref.current?.scrollIntoView?.({ block: "start" });
-  }, [id, ready]);
-  return ref;
-}
 
 function More({ label, children }: { label: string; children: React.ReactNode }) {
   return (
@@ -111,7 +102,6 @@ export function GithubSetupCard() {
   const { data: view } = useGithub();
   const queries = useQueryClient();
   const confirm = useConfirm();
-  const anchor = useAnchor("github", !!view?.available);
   if (!view?.available) return null;
   const remove = () =>
     confirm.ask({
@@ -125,17 +115,19 @@ export function GithubSetupCard() {
       },
     });
   return (
-    <div ref={anchor} data-card="github" className="scroll-mt-4">
+    <div data-card="github">
       <Section title="GitHub" description={view.app ? "This server is registered with GitHub. People connect their own accounts under Settings › Connections, or with the GitHub button in a chat." : "Lets people connect their own GitHub accounts and link projects to repositories. Set up once for this server."}>
         {confirm.element}
         {view.app ? (
           <div className="grid gap-3">
-            <Note>
-              <a href={view.app.url} target="_blank" rel="noopener" className="font-medium text-foreground underline underline-offset-2">
-                {view.app.name}
-              </a>{" "}
-              · {view.app.createsRepositories ? "may create repositories" : "may not create repositories"}
-            </Note>
+            <div className="border-t border-line-soft">
+              <DetailRow label="App">
+                <a href={view.app.url} target="_blank" rel="noopener" className="font-medium underline underline-offset-2">
+                  {view.app.name}
+                </a>
+              </DetailRow>
+              <DetailRow label="May create repositories">{view.app.createsRepositories ? "Yes" : "No"}</DetailRow>
+            </div>
             {view.app.createsRepositories && <Note>For that it has GitHub’s Administration permission, which also allows deleting the repositories people chose. To take it back, set Administration to “No access” in the app’s permissions at GitHub.</Note>}
             <Note>The registration gives administrators no access to anyone’s GitHub. Chat acts only as the person who connected, on the repositories they chose.</Note>
             <div>

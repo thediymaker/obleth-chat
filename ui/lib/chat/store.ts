@@ -8,6 +8,7 @@
 
 import type { QueryClient } from "@tanstack/react-query";
 import type { ApiClient, StreamEvent, Validator } from "@/lib/api";
+import { forgetChatPage } from "@/lib/chat-page";
 import { applyChatDraft, chatDraft } from "@/lib/chat/chat-draft";
 import { NOT_MODIFIED, readEvents as readEventsDefault } from "@/lib/api";
 import { createBrowserBridge, type BrowserBridge } from "@/lib/browser/bridge";
@@ -812,6 +813,7 @@ export class ChatStore {
   /** The person left a temporary chat: stop following it and have the server delete it. */
   leaveTemporary(id: string) {
     if (this.temporaryOpen === id) this.temporaryOpen = null;
+    forgetChatPage(id);
     const op = this.operations.get(id);
     if (op) {
       op.controller?.abort();
@@ -1529,6 +1531,7 @@ export class ChatStore {
   async remove(id: string) {
     await this.options.api.request(chatPath(id), { method: "DELETE" });
     this.options.chats.remove(id);
+    forgetChatPage(id);
     this.dialog = null;
     if (this.active?.id === id) {
       this.active = null;

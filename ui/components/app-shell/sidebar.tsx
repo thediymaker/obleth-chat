@@ -5,6 +5,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { Brand } from "@/components/brand";
 import { useRoutineBadge } from "@/components/routines/api";
+import { SettingsMenu } from "@/components/settings/settings-menu";
 import { ChatMenuItems } from "@/components/chat/chat-menu";
 import { NEW_CHAT_EVENT, useChatSelect } from "@/components/chat/chat-provider";
 import { Button } from "@/components/ui/button";
@@ -61,16 +62,95 @@ export function Sidebar({ onNavigate, onSearch, onFeedback }: { onNavigate?: () 
   ].filter((item) => item.on);
   const chatId = path.startsWith("/chat/") ? decodeURIComponent(path.split("/")[2] ?? "") : "";
   const projectId = path.startsWith("/projects/") ? decodeURIComponent(path.split("/")[2] ?? "") : "";
-  const settingsOn = path.startsWith("/settings");
+  // Settings has its own menu in this place, with no Settings link of its own.
+  const inSettings = path === "/settings" || path.startsWith("/settings/");
   // Administration › Feedback sets how the button shows; highlighted suits a site in development.
   const feedback = capabilities?.feedback ?? "off";
   const openFeedback = () => {
     onNavigate?.();
     onFeedback();
   };
+  // 224px (208px up to 1200px wide), 8px gutters, the brand bar as tall as the top bar.
+  const frame = "flex h-full w-56 shrink-0 flex-col border-r leading-[normal] border-sidebar-border bg-sidebar px-2 text-sidebar-foreground max-[1200px]:w-52";
+  const footer = (
+    <div className="grid border-t border-sidebar-border pt-2">
+      {feedback === "highlighted" && (
+        <button
+          type="button"
+          onClick={openFeedback}
+          className="mb-2 flex items-center gap-2.5 rounded-md border border-line-strong bg-secondary px-3 py-2 text-left leading-[normal] text-foreground transition-colors hover:bg-sidebar-accent"
+        >
+          <MessageSquarePlus className="size-4 shrink-0" />
+          <span className="min-w-0">
+            <span className="block text-base font-medium">Send feedback</span>
+            <span className="mt-0.5 block text-xs text-muted-foreground">Report a problem or share an idea</span>
+          </span>
+        </button>
+      )}
+      {feedback === "sidebar" && (
+        <button
+          type="button"
+          onClick={openFeedback}
+          className="flex items-center gap-2.5 rounded-md px-3 py-2 text-left text-base leading-[normal] text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+        >
+          <MessageSquarePlus className="size-4 opacity-80" /> Feedback
+        </button>
+      )}
+      {!inSettings && (
+        <Link
+          href="/settings"
+          onClick={onNavigate}
+          className="mb-1.5 flex items-center gap-2.5 rounded-md px-3 py-2 text-base leading-[normal] text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+        >
+          <Settings className="size-4 opacity-80" /> Settings
+        </Link>
+      )}
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button
+            type="button"
+            className={cn(
+              "group/profile flex w-full min-w-0 items-center gap-2.5 border-t border-sidebar-border px-1.5 pt-3 pb-3.5 text-left",
+              // With nothing above it in Settings, the foot's own rule is enough.
+              inSettings && feedback === "off" && "border-t-0 pt-1",
+            )}
+          >
+            <PersonAvatar name={name} className="size-7" />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-md font-medium group-hover/profile:text-foreground">{name}</span>
+              <span className="mt-0.5 block truncate text-xs text-muted-foreground">{user.role} · Personal</span>
+            </span>
+            <ChevronDown className="size-[15px] text-muted-foreground" />
+          </button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" className="w-52">
+          <DropdownMenuLabel>
+            <span className="block">{name}</span>
+            <span className="block text-xs font-normal text-muted-foreground">
+              {user.username} · {user.role}
+            </span>
+          </DropdownMenuLabel>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem asChild>
+            <Link href="/settings">
+              <Settings /> Settings
+            </Link>
+          </DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => signOut()}>
+            <LogOut /> Sign out
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
+  );
+  if (inSettings)
+    return (
+      <aside aria-label="Main navigation" className={frame}>
+        <SettingsMenu onNavigate={onNavigate} footer={footer} />
+      </aside>
+    );
   return (
-    // 224px (208px up to 1200px wide), 8px gutters, the brand bar as tall as the top bar.
-    <aside aria-label="Main navigation" className="flex h-full w-56 shrink-0 flex-col border-r leading-[normal] border-sidebar-border bg-sidebar px-2 text-sidebar-foreground max-[1200px]:w-52">
+    <aside aria-label="Main navigation" className={frame}>
       <div className="-mx-2 flex h-14 shrink-0 items-center border-b border-sidebar-border px-4">
         <Brand />
       </div>
@@ -173,67 +253,7 @@ export function Sidebar({ onNavigate, onSearch, onFeedback }: { onNavigate?: () 
           )}
         </div>
       </div>
-      <div className="grid border-t border-sidebar-border pt-2">
-        {feedback === "highlighted" && (
-          <button
-            type="button"
-            onClick={openFeedback}
-            className="mb-2 flex items-center gap-2.5 rounded-md border border-line-strong bg-secondary px-3 py-2 text-left leading-[normal] text-foreground transition-colors hover:bg-sidebar-accent"
-          >
-            <MessageSquarePlus className="size-4 shrink-0" />
-            <span className="min-w-0">
-              <span className="block text-base font-medium">Send feedback</span>
-              <span className="mt-0.5 block text-xs text-muted-foreground">Report a problem or share an idea</span>
-            </span>
-          </button>
-        )}
-        {feedback === "sidebar" && (
-          <button
-            type="button"
-            onClick={openFeedback}
-            className="flex items-center gap-2.5 rounded-md px-3 py-2 text-left text-base leading-[normal] text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
-          >
-            <MessageSquarePlus className="size-4 opacity-80" /> Feedback
-          </button>
-        )}
-        <Link
-          href="/settings"
-          onClick={onNavigate}
-          aria-current={settingsOn ? "page" : undefined}
-          className={cn("mb-1.5 flex items-center gap-2.5 rounded-md px-3 py-2 text-base leading-[normal] text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground", settingsOn && "bg-sidebar-accent text-sidebar-accent-foreground")}
-        >
-          <Settings className="size-4 opacity-80" /> Settings
-        </Link>
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <button type="button" className="group/profile flex w-full min-w-0 items-center gap-2.5 border-t border-sidebar-border px-1.5 pt-3 pb-3.5 text-left">
-              <PersonAvatar name={name} className="size-7" />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-md font-medium group-hover/profile:text-foreground">{name}</span>
-                <span className="mt-0.5 block truncate text-xs text-muted-foreground">{user.role} · Personal</span>
-              </span>
-              <ChevronDown className="size-[15px] text-muted-foreground" />
-            </button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="w-52">
-            <DropdownMenuLabel>
-              <span className="block">{name}</span>
-              <span className="block text-xs font-normal text-muted-foreground">
-                {user.username} · {user.role}
-              </span>
-            </DropdownMenuLabel>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem asChild>
-              <Link href="/settings">
-                <Settings /> Settings
-              </Link>
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => signOut()}>
-              <LogOut /> Sign out
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </div>
+      {footer}
     </aside>
   );
 }

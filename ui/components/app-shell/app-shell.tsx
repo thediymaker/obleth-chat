@@ -9,6 +9,8 @@ import { Sidebar } from "@/components/app-shell/sidebar";
 import { ChatDialogs } from "@/components/chat/chat-dialogs";
 import { NEW_CHAT_EVENT, OPEN_SEARCH_EVENT } from "@/components/chat/chat-provider";
 import { SearchDialog } from "@/components/chat/search-dialog";
+import { OPEN_NAVIGATION_EVENT } from "@/components/settings/settings-menu";
+import { rememberChatPage } from "@/lib/chat-page";
 import { StatusBar } from "@/components/chat/status-bar";
 import { FocusToggle } from "@/components/chat/focus-toggle";
 import { ScratchPad } from "@/components/scratch/scratch-pad";
@@ -44,9 +46,15 @@ function Frame({ children }: { children: React.ReactNode }) {
   const focus = !!preferences?.focus;
   const density = preferences?.density === "compact" ? "compact" : "comfortable";
 
+  // In Settings the sidebar is the settings menu, the only way between those pages,
+  // so focus mode does not hide it there.
+  const inSettings = path === "/settings" || path.startsWith("/settings/");
+  const hideSidebar = focus && !inSettings;
+
   // A new page starts at the top, and the mobile drawer closes.
   useEffect(() => {
     setDrawer(false);
+    rememberChatPage(path);
   }, [path]);
 
   useEffect(() => {
@@ -66,11 +74,14 @@ function Frame({ children }: { children: React.ReactNode }) {
     }
     const openSearch = () => setSearch(true);
     const openScratch = () => setScratch(true);
+    const openNavigation = () => setDrawer(true);
     window.addEventListener("keydown", onKey);
+    window.addEventListener(OPEN_NAVIGATION_EVENT, openNavigation);
     window.addEventListener(OPEN_SEARCH_EVENT, openSearch);
     window.addEventListener(OPEN_SCRATCH_EVENT, openScratch);
     return () => {
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener(OPEN_NAVIGATION_EVENT, openNavigation);
       window.removeEventListener(OPEN_SEARCH_EVENT, openSearch);
       window.removeEventListener(OPEN_SCRATCH_EVENT, openScratch);
     };
@@ -81,18 +92,25 @@ function Frame({ children }: { children: React.ReactNode }) {
       <a href="#main" className="fixed -top-16 left-2.5 z-50 rounded-md bg-foreground p-3 text-background focus:top-2.5">
         Skip to content
       </a>
-      <div className={cn("hidden", !focus && "min-[761px]:flex")}>
+      <div className={cn("hidden", !hideSidebar && "min-[761px]:flex")}>
         <Sidebar onSearch={() => setSearch(true)} onFeedback={() => setFeedback(true)} />
       </div>
       <Sheet open={drawer} onOpenChange={setDrawer}>
-        <SheetContent side="left" className="w-56 p-0">
+        <SheetContent
+          side="left"
+          className="w-56 p-0"
+          // Escape in a filled field (Find a setting) clears the field, not the drawer.
+          onEscapeKeyDown={(event) => {
+            if (event.target instanceof HTMLInputElement && event.target.value) event.preventDefault();
+          }}
+        >
           <SheetTitle className="sr-only">Navigation</SheetTitle>
           <Sidebar onNavigate={() => setDrawer(false)} onSearch={() => setSearch(true)} onFeedback={() => setFeedback(true)} />
         </SheetContent>
       </Sheet>
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-14 shrink-0 items-center gap-4 border-b px-6 leading-[normal] max-[760px]:h-[52px] max-[760px]:gap-2 max-[760px]:px-3">
-          <Button variant="ghost" size="icon-sm" className={cn(!focus && "min-[761px]:hidden")} aria-label="Open navigation" onClick={() => setDrawer(true)}>
+          <Button variant="ghost" size="icon-sm" className={cn(!hideSidebar && "min-[761px]:hidden")} aria-label="Open navigation" onClick={() => setDrawer(true)}>
             <PanelLeft />
           </Button>
           <div className="flex min-w-0 items-center gap-2.5 text-base font-medium max-[760px]:gap-1.5">

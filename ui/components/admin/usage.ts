@@ -1,5 +1,11 @@
-// Usage and limits for administrators: requests and tokens over a period, by model and by
-// person, who is near a daily allowance, and, from Insights labels, what the tokens went to.
+// Usage and limits for administrators: requests and tokens over a period, by model, by
+// purpose and by person, what failed, who is near a daily allowance, and, from Insights
+// labels, what the tokens went to.
+
+import type { Split, UsageSeries } from "@/components/manage/usage-colors";
+import { moments } from "@/components/manage/usage-scale";
+import { PERIOD_DAYS, count } from "@/lib/format";
+export { during, periodName } from "@/components/manage/usage-scale";
 
 export const USAGE_PERIODS = [
   [1, "Today"],
@@ -7,29 +13,57 @@ export const USAGE_PERIODS = [
   [PERIOD_DAYS, `${PERIOD_DAYS} days`],
   [90, "90 days"],
 ] as const;
-import { PERIOD_DAYS } from "@/lib/format";
-export const PURPOSES: Record<string, string> = { chat: "Chat replies", follow_up: "Suggested follow-ups", agent: "Agents", compare: "Compared answers", log: "Project log", notebook: "Notebook", check: "Source checks" };
+/** What a request was for: its name on the page, one and many of it, and a line for
+ *  the ones that need explaining. */
+const PURPOSES: Record<string, { name: string; one: string; many: string; about?: string }> = {
+  chat: { name: "Chat replies", one: "chat reply", many: "chat replies" },
+  follow_up: { name: "Suggested follow-ups", one: "follow-up suggestion", many: "follow-up suggestions", about: "Follow-ups are the suggested next questions under a reply." },
+  agent: { name: "Agents", one: "agent task", many: "agent tasks", about: "Agents are tasks a model hands to a worker model." },
+  compare: { name: "Compared answers", one: "compared answer", many: "compared answers" },
+  log: { name: "Project log", one: "project log entry", many: "project log entries" },
+  notebook: { name: "Notebook", one: "notebook request", many: "notebook requests" },
+  check: { name: "Source checks", one: "source check", many: "source checks" },
+  verdict: { name: "Decision checks", one: "decision check", many: "decision checks", about: "Decision checks are short questions Chat asks a model, such as whether a report matches its runs." },
+};
+/** "paper_review" → "Paper review", for a purpose this page does not know yet. */
+const readable = (id: string) => {
+  const words = id.replace(/[_-]+/g, " ").trim();
+  return words ? words[0]!.toUpperCase() + words.slice(1) : "Other requests";
+};
+export const purposeName = (id: string | null | undefined) => PURPOSES[id || ""]?.name ?? readable(id || "");
+/** "3 follow-up suggestions", "1 chat reply". */
+export const purposeCount = (n: number, id: string | null | undefined) => {
+  const known = PURPOSES[id || ""];
+  if (known) return count(n, known.one, known.many);
+  const name = id ? `${readable(id).toLowerCase()} ` : "";
+  return count(n, `${name}request`, `${name}requests`);
+};
+/** The lines that explain the purposes shown. */
+export const purposeNotes = (ids: (string | null)[]) => ids.map((id) => PURPOSES[id || ""]?.about).filter(Boolean) as string[];
+
 export const SORTS = [
   ["totalTokens", "Tokens"],
   ["requests", "Requests"],
-  ["errors", "Errors"],
-  ["lastActive", "Last active"],
+  ["errors", "Failed"],
+  ["lastActive", "Last used"],
 ] as const;
-export const METRICS = [
-  ["tokens", "Tokens"],
-  ["requests", "Requests"],
-  ["people", "People"],
+export const SPLITS = [
+  ["model", "Model"],
+  ["purpose", "Purpose"],
+  ["person", "Person"],
 ] as const;
-export type Metric = (typeof METRICS)[number][0];
+export type SplitBy = (typeof SPLITS)[number][0];
 export type Sort = (typeof SORTS)[number][0];
-export const periodName = (days: number) => (days === 1 ? "today" : `the last ${days} days`);
 
 export interface Counts {
   requests?: number;
   promptTokens?: number;
   completionTokens?: number;
   totalTokens?: number;
+  /** Requests that failed. */
   errors?: number;
+  /** Requests that ended early without failing: stopped, or given up for a newer one. */
+  stopped?: number;
   activeGenerations?: number;
   incompleteUsage?: number;
   reservedTokens?: number;
@@ -50,11 +84,22 @@ export interface UsagePerson extends Counts {
   today?: Counts & { fraction?: number };
   limits?: Limits;
   atLimit?: boolean;
+  /** Tokens per day (or hour) of the period. */
+  trend?: number[];
 }
 export interface KindsRow {
   name: string;
   sessions?: number;
   tokens?: number;
+}
+/** One purpose of one model that had failures. */
+export interface Problem {
+  model: string | null;
+  purpose: string;
+  errors: number;
+  /** Every request of that model in the period, whatever for. */
+  requests: number;
+  lastAt?: string | null;
 }
 export interface UsageOverview {
   days?: number;
@@ -64,7 +109,10 @@ export interface UsageOverview {
   totals?: Counts;
   previous?: Counts;
   series?: (Counts & { at: string })[];
-  byModel?: (Counts & { name: string | null })[];
+  splits?: Partial<Record<SplitBy, Split[]>>;
+  perBucket?: { promptTokens?: number[]; completionTokens?: number[] };
+  problems?: Problem[];
+  byModel?: (Counts & { name: string | null; trend?: number[] })[];
   byPurpose?: (Counts & { name: string })[];
   people?: UsagePerson[];
   limited?: UsagePerson[];
@@ -89,8 +137,6 @@ export interface UsageOverview {
 export interface Bucket {
   key: string;
   label: string;
-  input: number;
-  output: number;
   tokens: number;
   requests: number;
   people: number;
@@ -99,22 +145,28 @@ export interface Bucket {
 /** Every day (or hour, for today) in the period, with zeros where nothing was used. */
 export function buckets(series: UsageOverview["series"], days: number, start: string): Bucket[] {
   const by = new Map((series || []).map((b) => [b.at, b]));
-  const from = new Date(start);
-  const n = days === 1 ? 24 : days;
-  return Array.from({ length: n }, (_, i) => {
-    const at = new Date(from.getTime() + i * (days === 1 ? 3600e3 : 86400e3));
-    const key = days === 1 ? at.toISOString().slice(0, 13) : at.toISOString().slice(0, 10);
+  return moments(days, start).map(({ key, label }) => {
     const b = by.get(key) || ({} as Counts);
-    const label = days === 1 ? `${String(at.getUTCHours()).padStart(2, "0")}:00` : at.toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
-    const input = Number(b.promptTokens) || 0;
-    const output = Number(b.completionTokens) || 0;
-    return { key, label, input, output, tokens: input + output, requests: Number(b.requests) || 0, people: Number(b.people) || 0, errors: Number(b.errors) || 0 };
+    return { key, label, tokens: Number(b.totalTokens) || (Number(b.promptTokens) || 0) + (Number(b.completionTokens) || 0), requests: Number(b.requests) || 0, people: Number(b.people) || 0, errors: Number(b.errors) || 0 };
   });
+}
+/** The whole period as one series, for a server that does not split it yet. */
+export function wholeSeries(points: Bucket[]): UsageSeries[] {
+  const split: Split = { name: "all", tokens: points.map((p) => p.tokens), requests: points.map((p) => p.requests), errors: points.map((p) => p.errors) };
+  return [{ key: "all", id: null, label: "All use", color: "var(--chart-1)", other: false, split }];
 }
 
 /** The people, sorted by the chosen column (most first, or most recent). */
 export function sortPeople(list: UsagePerson[], sort: Sort) {
   return [...list].sort((a, b) => (sort === "lastActive" ? String(b.lastActive).localeCompare(String(a.lastActive)) : (Number(b[sort]) || 0) - (Number(a[sort]) || 0)));
+}
+
+/** The default limits in one line: "unlimited requests and 1,000,000 tokens a day, 12
+ *  replies at once". */
+export function limitsLine(l: Limits | undefined) {
+  const each = (n: number | null | undefined, what: string) => (n == null ? `unlimited ${what}` : count(n, what.slice(0, -1), what));
+  const daily = l?.dailyRequests == null && l?.dailyTokens == null ? "unlimited requests and tokens" : `${each(l.dailyRequests, "requests")} and ${each(l.dailyTokens, "tokens")}`;
+  return `${daily} a day, ${l?.concurrentRequests == null ? "no limit on replies at once" : `${count(l.concurrentRequests, "reply", "replies")} at once`}`;
 }
 
 /** Today against the tightest daily limit: which one, how much is used, and of how much. */

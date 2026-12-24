@@ -4,7 +4,7 @@
 // own work, such as each new source's guide. Endpoint in api/src/notebook/mod.rs.
 
 import { toast } from "sonner";
-import { FormActions, FormError, Note, Pill, Section, TextField, useSubmit } from "@/components/manage/kit";
+import { FormError, Note, SaveRow, Section, TextField, useSubmit } from "@/components/manage/kit";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 import { useModels } from "@/lib/queries";
@@ -24,9 +24,8 @@ export function NotebookCard({ notebook: n, onSaved }: { notebook: NotebookSetti
   });
   return (
     <Section
-      title="Notebook"
+      title="Notebook guides"
       description="A project’s Notebook tab answers from the sources each person ticks. With a Notebook model named here, each new source in a project gets a short guide with suggested questions, and the notebook shows how much of the model’s context the ticked sources take."
-      actions={<Pill tone={n.model ? "accent" : ""}>{n.model ? "On" : "Off"}</Pill>}
     >
       <form onSubmit={onSubmit} className="grid gap-4">
         <TextField
@@ -51,11 +50,11 @@ export function NotebookCard({ notebook: n, onSaved }: { notebook: NotebookSetti
         {!n.gateway && <Note>The notebook asks models through the gateway; connect one first.</Note>}
         {n.gateway && !n.knowledge && <Note>Notebooks need knowledge search, which is not set up on this server.</Note>}
         <FormError message={error} />
-        <FormActions>
+        <SaveRow>
           <Button type="submit" disabled={busy || !n.gateway}>
             Save
           </Button>
-        </FormActions>
+        </SaveRow>
       </form>
     </Section>
   );

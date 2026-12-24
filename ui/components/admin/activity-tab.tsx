@@ -8,7 +8,7 @@ import { ChevronDown, RefreshCw } from "lucide-react";
 import { Fragment, useState } from "react";
 import { EmptyState, ErrorBox, Loading } from "@/components/app-shell/page";
 import { Button } from "@/components/ui/button";
-import { Dropdown, Note, SearchForm } from "@/components/manage/kit";
+import { Dropdown, SearchForm } from "@/components/manage/kit";
 import { api } from "@/lib/api";
 import { when } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -126,7 +126,6 @@ export function ActivityTab() {
           </Button>
         </div>
       </div>
-      <Note>Administrative changes and account security events. Chat content stays private.</Note>
       <ErrorBox error={audit.error} onRetry={() => audit.refetch()} />
       {audit.isLoading ? (
         <Loading label="Loading administration…" />

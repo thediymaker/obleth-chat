@@ -6,6 +6,8 @@ import { SystemTab } from "./system-tab";
 
 vi.mock("@/lib/session", () => import("@/components/manage/test-utils"));
 
+beforeEach(() => window.history.replaceState(null, "", "/settings/admin/system?show=retention"));
+
 function tab() {
   const calls = mockApi((path, options) => (path === "/api/admin/retention" ? (options.method === "PATCH" ? options.body : { conversationDays: null, unusedFileDays: null, auditDays: null }) : {}));
   renderPage(<SystemTab />);
@@ -15,9 +17,9 @@ const patches = (calls: { method: string }[]) => calls.filter((c) => c.method ==
 
 test("automatic deletion cannot be enabled before explicit confirmation", async () => {
   const calls = tab();
-  await userEvent.type(await screen.findByLabelText("Inactive chats · days"), "365");
-  await userEvent.type(screen.getByLabelText("Audit activity · days"), "90");
-  await userEvent.click(screen.getByRole("button", { name: "Save retention" }));
+  await userEvent.type(await screen.findByLabelText("Inactive chats"), "365");
+  await userEvent.type(screen.getByLabelText("Audit activity"), "90");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(await screen.findByText(/permanently deletes/)).toBeInTheDocument();
   expect(patches(calls)).toHaveLength(0);
   await userEvent.click(screen.getByRole("button", { name: "Apply deletion policy" }));
@@ -27,7 +29,7 @@ test("automatic deletion cannot be enabled before explicit confirmation", async 
 
 test("blank retention fields save keep-forever values without deletion confirmation", async () => {
   const calls = tab();
-  await userEvent.click(await screen.findByRole("button", { name: "Save retention" }));
+  await userEvent.click(await screen.findByRole("button", { name: "Save" }));
   await waitFor(() => expect(patches(calls)).toHaveLength(1));
   expect(screen.queryByText(/permanently deletes/)).toBeNull();
   expect(patches(calls)[0]).toMatchObject({ body: { conversationDays: null, unusedFileDays: null, auditDays: null } });
@@ -35,8 +37,8 @@ test("blank retention fields save keep-forever values without deletion confirmat
 
 test("cancelling the confirmation saves nothing", async () => {
   const calls = tab();
-  await userEvent.type(await screen.findByLabelText("Unused files · days"), "30");
-  await userEvent.click(screen.getByRole("button", { name: "Save retention" }));
+  await userEvent.type(await screen.findByLabelText("Unused files"), "30");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
   await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
   await waitFor(() => expect(screen.queryByText(/permanently deletes/)).toBeNull());
   expect(patches(calls)).toHaveLength(0);

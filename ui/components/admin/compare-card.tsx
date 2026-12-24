@@ -5,7 +5,7 @@
 // Endpoint in api/src/compare.rs.
 
 import { toast } from "sonner";
-import { CheckField, FormActions, FormError, Note, Pill, Section, SelectField, TextField, useSubmit } from "@/components/manage/kit";
+import { Dropdown, FieldRow, FormError, Note, NumberRow, SaveRow, Section, SwitchRow, useSubmit } from "@/components/manage/kit";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 
@@ -57,17 +57,31 @@ export function CompareCard({ compare: c, onSaved }: { compare: CompareSettings;
     <Section
       title="Comparing answers"
       description="Now and then, Chat also puts a message Auto answered to the two models Auto ranked next. They answer in the background, and the person can read all three side by side and keep the one the chat goes on from."
-      actions={<Pill tone={compareOn(c) ? "accent" : ""}>{compareOn(c) ? "On" : "Off"}</Pill>}
     >
-      <form onSubmit={onSubmit} className="grid gap-4">
-        <CheckField id="compare-close" label="When Auto’s pick was a close call" defaultChecked={c.closeCall} description="Its second choice scored nearly as well as its first." />
-        <SelectField id="compare-gap" label="How close counts" defaultValue={String(c.closeGap)} options={withSaved(GAPS, c.closeGap, (n) => `Within ${n}`)} />
-        <CheckField id="compare-hard" label="When the request is hard" defaultChecked={c.hard} description="The gateway read the message as hard, which is where models differ most." />
-        <SelectField id="compare-sample" label="By chance" defaultValue={String(c.sampleEvery)} options={withSaved(SHARES, c.sampleEvery, (n) => `1 reply in ${n}`)} />
-        <TextField
+      <form onSubmit={onSubmit} className="grid gap-3">
+        <SwitchRow id="compare-close" label="When Auto’s pick was a close call" defaultChecked={c.closeCall} description="Its second choice scored nearly as well as its first." />
+        <FieldRow id="compare-gap" label="How close counts">
+          <Dropdown id="compare-gap" name="compare-gap" defaultValue={String(c.closeGap)} className="w-40">
+            {withSaved(GAPS, c.closeGap, (n) => `Within ${n}`).map(([value, name]) => (
+              <option key={value} value={value}>
+                {name}
+              </option>
+            ))}
+          </Dropdown>
+        </FieldRow>
+        <SwitchRow id="compare-hard" label="When the request is hard" defaultChecked={c.hard} description="The gateway read the message as hard, which is where models differ most." />
+        <FieldRow id="compare-sample" label="By chance">
+          <Dropdown id="compare-sample" name="compare-sample" defaultValue={String(c.sampleEvery)} className="w-40">
+            {withSaved(SHARES, c.sampleEvery, (n) => `1 reply in ${n}`).map(([value, name]) => (
+              <option key={value} value={value}>
+                {name}
+              </option>
+            ))}
+          </Dropdown>
+        </FieldRow>
+        <NumberRow
           id="compare-daily"
           label="Most in a day, for one person"
-          type="number"
           min={1}
           max={100}
           required
@@ -76,11 +90,11 @@ export function CompareCard({ compare: c, onSaved }: { compare: CompareSettings;
         />
         <Note>Only replies Auto chose that needed no tools are compared, and never in a temporary chat. The gateway has to name the models it ranked next; older gateways do not, and then nothing is compared.</Note>
         <FormError message={error} />
-        <FormActions>
+        <SaveRow>
           <Button type="submit" disabled={busy}>
             Save
           </Button>
-        </FormActions>
+        </SaveRow>
       </form>
     </Section>
   );

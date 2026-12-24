@@ -734,3 +734,70 @@ export function DataTable({ columns, rows, empty = "Nothing here yet.", minWidth
     </TableWrap>
   );
 }
+
+// ---- Settings rows: label and help at the left, the control at the right ----
+
+/** A setting on one row, with a hairline above it. `help` gets the id `<id>-help`. */
+export function FieldRow({ id, label, help, children, className }: { id: string; label: React.ReactNode; help?: React.ReactNode; children: React.ReactNode; className?: string }) {
+  return (
+    // relative keeps a switch's hidden form input with its row.
+    <div className={cn("relative flex min-w-0 items-center justify-between gap-4 border-t border-line-soft pt-3", className)}>
+      <div className="grid min-w-0 gap-0.5">
+        <Label htmlFor={id} className="leading-snug">
+          {label}
+        </Label>
+        {help && (
+          <p id={`${id}-help`} className="text-xs text-muted-foreground">
+            {help}
+          </p>
+        )}
+      </div>
+      <div className="flex shrink-0 items-center gap-2">{children}</div>
+    </div>
+  );
+}
+
+/** An on/off saved with its form: a switch on a row, which sends "on" under `id` as CheckField does. */
+export function SwitchRow({ id, label, description, ...rest }: { id: string; label: React.ReactNode; description?: React.ReactNode; defaultChecked?: boolean; disabled?: boolean }) {
+  return (
+    <FieldRow id={id} label={label} help={description}>
+      <Switch id={id} name={id} aria-describedby={description ? `${id}-help` : undefined} {...rest} />
+    </FieldRow>
+  );
+}
+
+/** A short number on a row, with its unit after it. */
+export function NumberRow({ id, label, help, unit, className, ...input }: InputProps & { id: string; label: React.ReactNode; help?: React.ReactNode; unit?: string }) {
+  const described = [help && `${id}-help`, unit && `${id}-unit`].filter(Boolean).join(" ");
+  return (
+    <FieldRow id={id} label={label} help={help}>
+      <Input id={id} name={id} type="number" aria-describedby={described || undefined} className={cn("w-24 text-right", className)} {...input} />
+      {unit && (
+        <span id={`${id}-unit`} className="text-sm text-muted-foreground">
+          {unit}
+        </span>
+      )}
+    </FieldRow>
+  );
+}
+
+/** Set by whatever holds a form and knows it differs from what is saved. */
+export const UnsavedContext = createContext<{ unsaved: boolean; undo?: () => void }>({ unsaved: false });
+
+/** A form's last row: "Not saved yet" and Undo while it differs from what is saved, then its buttons. */
+export function SaveRow({ children }: { children: React.ReactNode }) {
+  const { unsaved, undo } = useContext(UnsavedContext);
+  return (
+    <div className="flex flex-wrap items-center justify-end gap-2">
+      <span role="status" className="mr-auto text-sm text-amber">
+        {unsaved ? "Not saved yet" : ""}
+      </span>
+      {unsaved && undo && (
+        <Button type="button" variant="outline" onClick={undo}>
+          Undo
+        </Button>
+      )}
+      {children}
+    </div>
+  );
+}

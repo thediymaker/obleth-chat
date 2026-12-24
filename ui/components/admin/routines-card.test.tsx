@@ -32,7 +32,6 @@ test("off as installed, it turns on and saves the numbers", async () => {
   apiRequest.mockResolvedValue({ ...installed, enabled: true });
   const onSaved = vi.fn();
   render(<RoutinesCard routines={installed} onSaved={onSaved} />);
-  expect(screen.getByText("Off")).toBeTruthy();
   expect(screen.getByText(/0 routines for 0 people/)).toBeTruthy();
   fireEvent.click(screen.getByLabelText("Turn on routines"));
   fireEvent.click(screen.getByRole("button", { name: "Save" }));

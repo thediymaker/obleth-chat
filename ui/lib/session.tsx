@@ -7,6 +7,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api, ApiError } from "@/lib/api";
+import { forgetChatPage } from "@/lib/chat-page";
 import { siteAppearance } from "@/lib/site-appearance";
 
 export interface User {
@@ -104,6 +105,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       api.clearSession();
       queries.clear();
       forgetAppChats();
+      forgetChatPage();
       // A request left over from a session that has already ended says nothing new:
       // someone who signed out is not then told their session expired.
       setState((s) => (s.phase === "login" ? s : { ...s, phase: "login", user: null, error: "", notice }));

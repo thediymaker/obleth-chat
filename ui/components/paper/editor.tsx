@@ -115,13 +115,13 @@ function markdown(m: Modules) {
 function theme(m: Modules) {
   const { tags: t } = m.highlight;
   const style = m.language.HighlightStyle.define([
-    { tag: [t.keyword, t.tagName, t.function(t.variableName)], color: "var(--chart-1)" },
+    { tag: [t.keyword, t.tagName, t.function(t.variableName)], color: "var(--syntax-1)" },
     { tag: [t.bracket, t.paren, t.squareBracket], color: "var(--muted-foreground)" },
     { tag: [t.comment, t.lineComment], color: "var(--faint)", fontStyle: "italic" },
-    { tag: [t.atom, t.number, t.string], color: "var(--chart-2)" },
-    { tag: [t.variableName, t.typeName], color: "var(--chart-3)" },
+    { tag: [t.atom, t.number, t.string], color: "var(--syntax-2)" },
+    { tag: [t.variableName, t.typeName], color: "var(--syntax-3)" },
     { tag: [t.heading, t.strong], fontWeight: "600" },
-    { tag: [t.link, t.meta], color: "var(--chart-1)" },
+    { tag: [t.link, t.meta], color: "var(--syntax-1)" },
     { tag: t.emphasis, fontStyle: "italic" },
     { tag: t.invalid, color: "var(--destructive-foreground)" },
   ]);

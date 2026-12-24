@@ -1,5 +1,4 @@
-// The legend and series colors of the usage bar charts, without recharts, so a page
-// can show them while the chart itself loads on its own.
+// The legend and series colors of the bar charts over time (bar-chart).
 
 import { cn } from "@/lib/utils";
 

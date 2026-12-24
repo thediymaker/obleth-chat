@@ -12,7 +12,7 @@ import { toast } from "sonner";
 import { usePageChrome } from "@/components/app-shell/chrome";
 import { EmptyState, ErrorBox, FeatureOff, isFeatureOff, Loading } from "@/components/app-shell/page";
 import { FormActions, FormDialog, FormError, Note, TextField, useConfirm, useSubmit, DangerButton } from "@/components/manage/kit";
-import { SectionHeading } from "@/components/settings/settings-frame";
+import { SettingsHeader } from "@/components/settings/settings-header";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 import { when } from "@/lib/format";
@@ -89,14 +89,14 @@ export function SecretsPage() {
   if ((capabilities.data && !enabled) || isFeatureOff(error))
     return (
       <div>
-        <SectionHeading title="Secrets" />
+        <SettingsHeader title="Secrets" />
         <FeatureOff icon={KeyRound} what="Secrets" plural />
       </div>
     );
   return (
     <div>
       {confirm.element}
-      <SectionHeading
+      <SettingsHeader
         title="Secrets"
         description="Passwords and keys the model can use without ever seeing them. It is told the names; a tool that takes a secret name gets the value where it runs, such as your own browser signing in at a device's console."
         actions={

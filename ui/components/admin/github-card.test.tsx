@@ -4,6 +4,7 @@ import { vi } from "vitest";
 import { mockApi, renderPage } from "@/components/manage/test-utils";
 import type { GithubView } from "@/lib/code/github";
 import { GithubSetupCard } from "./github-card";
+import { itemFrom } from "./system-tab";
 
 vi.mock("@/lib/session", () => import("@/components/manage/test-utils"));
 vi.mock("sonner", () => ({ toast: vi.fn() }));
@@ -62,7 +63,7 @@ test("once set up, the card names the app and can remove it; nobody's account is
   const calls = mockApi((_path, options) => (options.method === "DELETE" ? view({ setup }) : view({ app, setup, account: { login: "ana", status: "connected" } })), { connections: true });
   renderPage(<GithubSetupCard />);
   expect(await screen.findByRole("link", { name: "Example Chat Git" })).toHaveAttribute("href", app.url);
-  expect(screen.getByText(/may create repositories/)).toBeInTheDocument();
+  expect(screen.getByText("May create repositories").nextElementSibling).toHaveTextContent("Yes");
   expect(screen.getByText(/also allows deleting the repositories/)).toBeInTheDocument();
   expect(screen.queryByText("ana")).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Remove the app" }));
@@ -71,7 +72,7 @@ test("once set up, the card names the app and can remove it; nobody's account is
   expect(await screen.findByRole("button", { name: /Create the GitHub App/ })).toBeInTheDocument();
 });
 
-test("the address that names a card carries no hash, which Chat would read as an old-style address, and brings the card into view", async () => {
+test("the address that names a card carries no hash, which Chat would read as an old-style address, and opens its item on the system tab", async () => {
   const { GITHUB_SETUP } = await import("@/lib/code/github");
   const { GLOBUS_SETUP } = await import("@/components/connections/globus-section");
   const { hashPath } = await import("@/lib/hash-links");
@@ -80,11 +81,6 @@ test("the address that names a card carries no hash, which Chat would read as an
     expect(hashPath(url.hash)).toBeNull();
     expect(url.pathname).toBe("/settings/admin/system");
   }
-  const seen = vi.fn();
-  Element.prototype.scrollIntoView = seen;
-  vi.stubGlobal("location", { ...window.location, pathname: "/settings/admin/system", search: "?show=github", hash: "" });
-  mockApi(() => view({ setup }), { connections: true });
-  renderPage(<GithubSetupCard />);
-  await screen.findByRole("button", { name: /Create the GitHub App/ });
-  await waitFor(() => expect(seen).toHaveBeenCalled());
+  expect(itemFrom(new URL(GITHUB_SETUP, "https://chat.example.edu").search)).toBe("github");
+  expect(itemFrom(new URL(GLOBUS_SETUP, "https://chat.example.edu").search)).toBe("globus");
 });

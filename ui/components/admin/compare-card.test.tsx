@@ -33,7 +33,6 @@ test("it shows what is saved, keeps a value that is none of the choices, and sav
   apiRequest.mockResolvedValue({ ...saved, hard: true });
   const onSaved = vi.fn();
   render(<CompareCard compare={saved} onSaved={onSaved} />);
-  expect(screen.getByText("On")).toBeTruthy();
   expect(screen.getByLabelText("How close counts").textContent).toContain("Within 0.07");
   expect(screen.getByLabelText("By chance").textContent).toContain("1 reply in 10");
   fireEvent.click(screen.getByLabelText("When the request is hard"));

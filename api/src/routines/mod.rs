@@ -421,10 +421,9 @@ pub async fn check_for(
 ) -> Result<Checked, ApiError> {
     let pool = &s.store.pool;
     let (name, prompt, schedule, minutes) = check_text_for(input, settings, board)?;
-    let zone = input.time_zone.trim().to_owned();
-    if !crate::project_log::known_zone(pool, &zone).await? {
-        return Err(ApiError::bad("That is not a time zone this server knows"));
-    }
+    let zone = crate::project_log::find_zone(pool, input.time_zone.trim())
+        .await?
+        .ok_or_else(|| ApiError::bad("That is not a time zone this server knows"))?;
     let gateway = s.gateway.as_ref().ok_or_else(off)?;
     let model = match input
         .model

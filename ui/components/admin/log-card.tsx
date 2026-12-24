@@ -5,7 +5,7 @@
 // api/src/project_log/mod.rs.
 
 import { toast } from "sonner";
-import { CheckField, FormActions, FormError, Note, Pill, Section, TextField, useSubmit } from "@/components/manage/kit";
+import { FormError, Note, SaveRow, Section, SwitchRow, TextField, useSubmit } from "@/components/manage/kit";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 import { useModels } from "@/lib/queries";
@@ -34,10 +34,9 @@ export function LogCard({ log: l, onSaved }: { log: LogSettings; onSaved: (l: Lo
     <Section
       title="Project log"
       description="Each project gets a Log tab: one entry a day for each person, written from their own chats, research runs and commits in the project, with every line linked to where it came from. People see only their own log, also in a shared project, add their own notes, and can turn it off for themselves in Settings. Temporary chats are never read."
-      actions={<Pill tone={l.enabled ? "accent" : ""}>{l.enabled ? "On" : "Off"}</Pill>}
     >
-      <form onSubmit={onSubmit} className="grid gap-4">
-        <CheckField id="log-enabled" label="Turn on the project log" defaultChecked={l.enabled} disabled={!l.gateway} description={l.gateway ? undefined : "The project log asks models through the gateway; connect one first."} />
+      <form onSubmit={onSubmit} className="grid gap-3">
+        <SwitchRow id="log-enabled" label="Turn on the project log" defaultChecked={l.enabled} disabled={!l.gateway} description={l.gateway ? undefined : "The project log asks models through the gateway; connect one first."} />
         <TextField
           id="log-model"
           label="Model"
@@ -61,11 +60,11 @@ export function LogCard({ log: l, onSaved }: { log: LogSettings; onSaved: (l: Lo
           {l.days} {l.days === 1 ? "day" : "days"} written for {l.people} {l.people === 1 ? "person" : "people"}.
         </Note>
         <FormError message={error} />
-        <FormActions>
+        <SaveRow>
           <Button type="submit" disabled={busy}>
             Save
           </Button>
-        </FormActions>
+        </SaveRow>
       </form>
     </Section>
   );

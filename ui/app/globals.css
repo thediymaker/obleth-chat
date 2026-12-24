@@ -74,11 +74,28 @@
   --project-gray: #8b8b93;
   --group: #a3b3d6;
   --group-foreground: #10131a;
-  --chart-1: #8fa3d6;
-  --chart-2: #5fb39a;
-  --chart-3: #d1b06b;
-  --chart-4: #d68f9b;
-  --chart-5: #a993d6;
+  /* Chart series, in this order: neighbours in a stack stay apart for every kind of
+     color vision, and each has 3:1 on a card. --chart-other is everything folded. */
+  --chart-1: #5b82e8;
+  --chart-2: #1fa37d;
+  --chart-3: #c08a1e;
+  --chart-4: #d9608a;
+  --chart-5: #8f6fe0;
+  --chart-other: #6b6b76;
+  --chart-bad: #e0565b;
+  /* How much, from nothing to most, with the text color each step takes. */
+  --heat-0: #18181c;
+  --heat-1: #22305a;
+  --heat-2: #30498f;
+  --heat-3: #466bc9;
+  --heat-4: #7f9ff0;
+  --heat-5: #c3d1fa;
+  --heat-ink-low: #f4f4f5;
+  --heat-ink-mid: #ffffff;
+  --heat-ink-high: #0c1020;
+  --syntax-1: #8fa3d6;
+  --syntax-2: #5fb39a;
+  --syntax-3: #d1b06b;
   /* The accent: only for what is alive (a reply being written, a step running, a
      chat still working). lib/accent.ts sets --signal-dark and --signal-light when a
      site or a person picks another color. */
@@ -146,11 +163,25 @@
   --project-gray: #687180;
   --group: #dbe5f6;
   --group-foreground: #35496c;
-  --chart-1: #45659f;
-  --chart-2: #26785e;
-  --chart-3: #88621c;
-  --chart-4: #a84d63;
-  --chart-5: #7655a6;
+  --chart-1: #4a74e0;
+  --chart-2: #17916e;
+  --chart-3: #b57a08;
+  --chart-4: #d1558a;
+  --chart-5: #8160d8;
+  --chart-other: #878c97;
+  --chart-bad: #cc3f45;
+  --heat-0: #f0f1f4;
+  --heat-1: #d3ddf8;
+  --heat-2: #a5bbf1;
+  --heat-3: #7f9fec;
+  --heat-4: #4169d6;
+  --heat-5: #2a4aa6;
+  --heat-ink-low: #20242c;
+  --heat-ink-mid: #20242c;
+  --heat-ink-high: #ffffff;
+  --syntax-1: #45659f;
+  --syntax-2: #26785e;
+  --syntax-3: #88621c;
   --signal: var(--signal-light, #6b792d);
   --signal-foreground: var(--signal-light-foreground, #ffffff);
 }
@@ -220,6 +251,8 @@
   --color-chart-3: var(--chart-3);
   --color-chart-4: var(--chart-4);
   --color-chart-5: var(--chart-5);
+  --color-chart-other: var(--chart-other);
+  --color-chart-bad: var(--chart-bad);
   --color-signal: var(--signal);
   --color-signal-foreground: var(--signal-foreground);
 

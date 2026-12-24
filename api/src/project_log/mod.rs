@@ -28,7 +28,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 /// The zone of a person whose browser has not said: days run midnight to midnight UTC.
@@ -895,21 +895,61 @@ struct ChoiceInput {
     time_zone: Option<String>,
 }
 
-/// Whether a time zone, as a browser names it, is one Postgres knows.
-pub async fn known_zone(pool: &PgPool, zone: &str) -> Result<bool, sqlx::Error> {
-    let shaped = !zone.is_empty()
-        && zone.len() <= 64
-        && zone.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+/// Time zones that were renamed: the name Chrome and Edge still report, and today's. Many
+/// systems, Debian 13 among them, no longer ship the old names.
+const RENAMED_ZONES: &[(&str, &str)] = &[
+    ("Africa/Asmera", "Africa/Asmara"),
+    ("America/Buenos_Aires", "America/Argentina/Buenos_Aires"),
+    ("America/Catamarca", "America/Argentina/Catamarca"),
+    ("America/Coral_Harbour", "America/Atikokan"),
+    ("America/Cordoba", "America/Argentina/Cordoba"),
+    ("America/Godthab", "America/Nuuk"),
+    ("America/Indianapolis", "America/Indiana/Indianapolis"),
+    ("America/Jujuy", "America/Argentina/Jujuy"),
+    ("America/Louisville", "America/Kentucky/Louisville"),
+    ("America/Mendoza", "America/Argentina/Mendoza"),
+    ("Asia/Calcutta", "Asia/Kolkata"),
+    ("Asia/Katmandu", "Asia/Kathmandu"),
+    ("Asia/Rangoon", "Asia/Yangon"),
+    ("Asia/Saigon", "Asia/Ho_Chi_Minh"),
+    ("Atlantic/Faeroe", "Atlantic/Faroe"),
+    ("Europe/Kiev", "Europe/Kyiv"),
+    ("Pacific/Enderbury", "Pacific/Kanton"),
+    ("Pacific/Ponape", "Pacific/Pohnpei"),
+    ("Pacific/Truk", "Pacific/Chuuk"),
+];
+
+/// The name in `known` for a time zone as a browser gives it, also when it was renamed.
+fn zone_among(known: &HashSet<String>, zone: &str) -> Option<String> {
+    let has = |name: &&str| known.contains(*name);
+    let renamed = || {
+        let (_, new) = RENAMED_ZONES.iter().find(|(old, _)| *old == zone)?;
+        Some(*new).filter(has)
+    };
+    Some(zone).filter(has).or_else(renamed).map(str::to_owned)
+}
+
+/// The name Postgres has for a time zone as a browser gives it, or None. Postgres reads
+/// its zone files for every look at the list, so the list is kept once read.
+pub async fn find_zone(pool: &PgPool, zone: &str) -> Result<Option<String>, sqlx::Error> {
+    static KNOWN: tokio::sync::OnceCell<HashSet<String>> = tokio::sync::OnceCell::const_new();
+    let shaped = zone.len() <= 64
+        && zone.starts_with(|c: char| c.is_ascii_alphabetic())
         && zone
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "_+/-".contains(c));
-    Ok(shaped
-        && sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)",
-        )
-        .bind(zone)
-        .fetch_one(pool)
-        .await?)
+    if !shaped {
+        return Ok(None);
+    }
+    let known = KNOWN
+        .get_or_try_init(|| async {
+            sqlx::query_scalar::<_, String>("SELECT name FROM pg_timezone_names")
+                .fetch_all(pool)
+                .await
+                .map(HashSet::from_iter)
+        })
+        .await?;
+    Ok(zone_among(known, zone))
 }
 
 /// Saves the person's switch and zone; a zone must be one Postgres knows.
@@ -919,11 +959,14 @@ pub async fn save_choice_for(
     enabled: Option<bool>,
     time_zone: Option<&str>,
 ) -> Result<Choice, ApiError> {
-    if let Some(zone) = time_zone {
-        if !known_zone(pool, zone).await? {
-            return Err(ApiError::bad("That is not a time zone this server knows"));
-        }
-    }
+    let time_zone = match time_zone {
+        Some(zone) => Some(
+            find_zone(pool, zone)
+                .await?
+                .ok_or_else(|| ApiError::bad("That is not a time zone this server knows"))?,
+        ),
+        None => None,
+    };
     let (enabled, time_zone): (bool, Option<String>) = sqlx::query_as(
         "INSERT INTO project_log_choices (owner_id, enabled, time_zone) VALUES ($1, COALESCE($2, TRUE), $3)
          ON CONFLICT (owner_id) DO UPDATE SET enabled = COALESCE($2, project_log_choices.enabled),

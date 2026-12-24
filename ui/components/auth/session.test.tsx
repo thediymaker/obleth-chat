@@ -1,3 +1,4 @@
+import { chatPage, rememberChatPage } from "@/lib/chat-page";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -63,6 +64,7 @@ test("a sign-out the server did not take says so, hides the app and offers to tr
 test("a sign-out the server answers shows the sign-in page and forgets the tab's app conversations", async () => {
   logout = () => Promise.resolve({});
   sessionStorage.setItem("obleth-chat:app-chat:u1:k7f3q2xm", "[]");
+  rememberChatPage("/chat/c1");
   sessionStorage.setItem("something-else", "kept");
   show();
   await userEvent.click(await screen.findByRole("button", { name: "Sign out" }));
@@ -71,5 +73,6 @@ test("a sign-out the server answers shows the sign-in page and forgets the tab's
   expect(screen.queryByText("Private chats")).toBeNull();
   expect(screen.queryByRole("heading", { name: "You are still signed in" })).toBeNull();
   expect(sessionStorage.getItem("obleth-chat:app-chat:u1:k7f3q2xm")).toBeNull();
+  expect(chatPage()).toBe("/");
   expect(sessionStorage.getItem("something-else")).toBe("kept");
 });

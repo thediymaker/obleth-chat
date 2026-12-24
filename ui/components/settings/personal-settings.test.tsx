@@ -4,14 +4,13 @@ import { vi } from "vitest";
 import { toast } from "sonner";
 import { mockApi, renderPage } from "@/components/manage/test-utils";
 import { PersonalSettings, shownPreferences } from "./personal-settings";
-import { usageDays } from "./usage-card";
 import { usageText } from "@/components/chat/status-bar";
 import { useUsage } from "@/lib/queries";
 
 vi.mock("@/lib/session", () => import("@/components/manage/test-utils"));
 vi.mock("sonner", () => ({ toast: vi.fn() }));
 const push = vi.fn();
-vi.mock("next/navigation", () => ({ usePathname: () => "/settings", useRouter: () => ({ push, replace: vi.fn() }) }));
+vi.mock("next/navigation", () => ({ usePathname: () => "/settings", useRouter: () => ({ push, replace: vi.fn() }), useSearchParams: () => new URLSearchParams(window.location.search) }));
 
 const models = [
   { id: "auto", name: "Auto" },
@@ -19,7 +18,7 @@ const models = [
   { id: "gemma", name: "Gemma" },
 ];
 const prefs = { preferences: { defaultModel: "glm", temperature: 0.9, topP: 1, maxTokens: 0, reasoningEffort: "medium", systemPrompt: "", density: "comfortable", focus: false, context: true, favorites: ["gemma"], agentInstructions: null }, overrides: { temperature: 0.9 }, defaultAgentInstructions: "Default agent text" };
-/** The status bar's count of today, which reads the same usage as Settings. */
+/** The status bar's count of today. */
 function Today() {
   return <p>{usageText(useUsage().data)}</p>;
 }
@@ -49,19 +48,9 @@ test("a locked control shows the model's value, and others the saved one", () =>
   expect(shown.systemPrompt).toBe("");
 });
 
-test("thirty days are drawn, ending today, with zeros where nothing was used", () => {
-  const days = usageDays([{ date: "2026-11-02", promptTokens: 5, completionTokens: 1, requests: 2 }], 30, new Date("2026-11-03T12:00:00Z"));
-  expect(days).toHaveLength(30);
-  expect(days.at(-1)!.date).toBe("2026-11-03");
-  expect(days.at(-2)).toMatchObject({ input: 5, output: 1, requests: 2 });
-});
-
 test("personal settings save defaults, appearance and favorites to the account", async () => {
   const calls = page();
-  expect(await screen.findByText("Your usage")).toBeInTheDocument();
-  // The chart loads on its own, after the page.
-  expect(await screen.findByRole("img", { name: /^Tokens per day/ })).toBeInTheDocument();
-  expect(screen.getAllByText("GLM").length).toBeGreaterThan(0);
+  expect(await screen.findByRole("heading", { level: 1, name: "Personal" })).toBeInTheDocument();
   await waitFor(() => expect(screen.getByLabelText("Default model")).toHaveTextContent("GLM"));
   await userEvent.click(screen.getByRole("button", { name: "Save defaults" }));
   await waitFor(() => expect(calls.find((c) => c.method === "PATCH")?.body).toEqual({ defaultModel: "glm", systemPrompt: "", reasoningEffort: "medium", temperature: 0.3, topP: 1, maxTokens: 0 }));
@@ -79,11 +68,12 @@ test("personal settings save defaults, appearance and favorites to the account",
   await waitFor(() => expect(calls.filter((c) => c.method === "PATCH").at(-1)?.body).toEqual({ favorites: ["glm", "gemma"] }));
 });
 
-test("settings and the status bar share one usage request", async () => {
+test("usage has its own page: Personal shows none and asks for none", async () => {
   const calls = page();
-  expect(await screen.findByText("Your usage")).toBeInTheDocument();
-  expect(screen.getByText("2 / 100 requests · 900 tokens")).toBeInTheDocument();
-  expect(calls.filter((c) => c.path === "/api/usage")).toHaveLength(1);
+  expect(await screen.findByText("2 / 100 requests · 900 tokens")).toBeInTheDocument();
+  expect(screen.queryByText("Your usage")).toBeNull();
+  // The one request is the status bar's.
+  expect(calls.filter((c) => c.path.startsWith("/api/usage"))).toHaveLength(1);
 });
 
 test("signed-in devices can be revoked, but not this one", async () => {

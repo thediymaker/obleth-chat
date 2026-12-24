@@ -5,7 +5,7 @@
 // person may start in a day. Endpoint in api/src/check/mod.rs.
 
 import { toast } from "sonner";
-import { CheckField, FormActions, FormError, Note, Pill, Section, TextField, useSubmit } from "@/components/manage/kit";
+import { FormError, Note, NumberRow, SaveRow, Section, SwitchRow, TextField, useSubmit } from "@/components/manage/kit";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 import { useModels } from "@/lib/queries";
@@ -38,10 +38,9 @@ export function SourceCheckCard({ check: c, onSaved }: { check: SourceCheckSetti
     <Section
       title="Source check"
       description="People can select a statement in a reply and press Check this. Chat looks for it in the chat’s own files, collections and research runs, never on the web. Quoted words and run numbers are checked by Chat itself, the words ignoring case, spacing and the styles of quotation marks, apostrophes and dashes; anything else is read by a model, and its reading is shown only beside a passage in which Chat found the words the model quotes."
-      actions={<Pill tone={c.enabled ? "accent" : ""}>{c.enabled ? "On" : "Off"}</Pill>}
     >
-      <form onSubmit={onSubmit} className="grid gap-4">
-        <CheckField id="check-on" label="Offer Check this" defaultChecked={c.enabled} description="Turned off, the button goes away and checks already made still show." />
+      <form onSubmit={onSubmit} className="grid gap-3">
+        <SwitchRow id="check-on" label="Offer Check this" defaultChecked={c.enabled} description="Turned off, the button goes away and checks already made still show." />
         <TextField
           id="check-model"
           label="Check model"
@@ -60,10 +59,9 @@ export function SourceCheckCard({ check: c, onSaved }: { check: SourceCheckSetti
               <option key={id} value={id} />
             ))}
         </datalist>
-        <TextField
+        <NumberRow
           id="check-daily"
           label="Checks started a day, for one person"
-          type="number"
           min={1}
           max={10000}
           required
@@ -72,11 +70,11 @@ export function SourceCheckCard({ check: c, onSaved }: { check: SourceCheckSetti
         />
         {c.gateway === false && <Note>Checks ask models through the gateway; connect one first.</Note>}
         <FormError message={error} />
-        <FormActions>
+        <SaveRow>
           <Button type="submit" disabled={busy}>
             Save
           </Button>
-        </FormActions>
+        </SaveRow>
       </form>
     </Section>
   );

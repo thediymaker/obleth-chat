@@ -1,7 +1,8 @@
 //! Workspaces and browsers for administrators: the pods open now with what they use, and
 //! over a period their pod hours, the busiest moment against the slots, starts that failed
-//! and starts turned away because every slot was in use. Shows who and when, never what ran
-//! in a workspace or which pages a browser had open.
+//! and starts turned away because every slot was in use, for a week or less each pod from
+//! start to stop, and how long starts took. Shows who and when, never what ran in a workspace
+//! or which pages a browser had open.
 use crate::audit::{self, Action, Target};
 use crate::{auth::Identity, error::ApiError, AppState};
 use axum::{
@@ -154,6 +155,80 @@ pub fn timeline(
     })
 }
 
+/// The longest period, in days, that shows each pod's run, and the most runs it lists.
+const RUN_DAYS: i32 = 7;
+const MAX_RUNS: usize = 2000;
+/// The most starts of each kind that show how long they took.
+const MAX_WAITS: usize = 200;
+
+/// One bar of the timeline, without whose pod it was.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Run<'a> {
+    kind: &'a str,
+    started_at: DateTime<Utc>,
+    ready_at: Option<DateTime<Utc>>,
+    /// None while the pod is open.
+    stopped_at: Option<DateTime<Utc>>,
+    outcome: Option<&'a str>,
+}
+
+/// The newest `most` runs of the log, oldest first as the log is, and whether older ones
+/// were left out. A start that was turned away ran nothing.
+fn runs(sessions: &[Session], most: usize) -> (Vec<Run<'_>>, bool) {
+    let mut runs: Vec<Run> = sessions
+        .iter()
+        .filter(|s| s.outcome.as_deref() != Some("full"))
+        .map(|s| Run {
+            kind: &s.kind,
+            started_at: s.started_at,
+            ready_at: s.ready_at,
+            stopped_at: s.stopped_at,
+            outcome: s.outcome.as_deref(),
+        })
+        .collect();
+    let cut = runs.len().saturating_sub(most);
+    runs.drain(..cut);
+    (runs, cut > 0)
+}
+
+/// Seconds until ready of the newest `most` starts of one kind since `start`, oldest first.
+fn waits(sessions: &[Session], kind: &str, start: DateTime<Utc>, most: usize) -> Vec<i64> {
+    let mut waits: Vec<i64> = sessions
+        .iter()
+        .rev()
+        .filter(|s| s.kind == kind && s.started_at >= start && s.outcome.as_deref() != Some("full"))
+        .filter_map(|s| s.ready_at.map(|r| (r - s.started_at).num_seconds().max(0)))
+        .take(most)
+        .collect();
+    waits.reverse();
+    waits
+}
+
+/// The period's history: the timeline, how long starts took and, for a week or less, each
+/// pod's run.
+fn history(
+    sessions: &[Session],
+    days: i32,
+    start: DateTime<Utc>,
+    now: DateTime<Utc>,
+    step: Duration,
+) -> Value {
+    let mut history = timeline(sessions, start, now, step);
+    history["ready"] = json!({
+        "workspace": waits(sessions, "workspace", start, MAX_WAITS),
+        "browser": waits(sessions, "browser", start, MAX_WAITS),
+    });
+    if days <= RUN_DAYS {
+        let (runs, cut) = runs(sessions, MAX_RUNS);
+        history["sessions"] = json!(runs);
+        if cut {
+            history["sessionsCut"] = json!(true);
+        }
+    }
+    history
+}
+
 async fn overview(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -260,7 +335,7 @@ async fn overview(
         },
         "metrics": usage.is_some(),
         "open": rows,
-        "history": timeline(&sessions, start, now, step),
+        "history": history(&sessions, days, start, now, step),
         "recordedSince": since,
     })))
 }
@@ -382,5 +457,64 @@ mod tests {
         assert_eq!(totals["refused"], 1);
         assert_eq!(totals["people"], 4, "the refused start ran nothing");
         assert_eq!(totals["medianStartSeconds"], 60);
+    }
+
+    #[test]
+    fn runs_show_each_pod_and_not_whose_it_was() {
+        let t0 = DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let sessions = vec![
+            // Started the day before and ran into the period: a run, not one of its starts.
+            session("workspace", -60, Some(-50), Some(60), Some("stopped")),
+            session("browser", 30, Some(31), Some(90), Some("stopped")),
+            session("workspace", 45, None, Some(46), Some("error")),
+            session("workspace", 50, None, Some(50), Some("full")),
+            session("workspace", 100, Some(102), None, None),
+        ];
+        let now = t0 + Duration::minutes(160);
+        let week = history(&sessions, 7, t0, now, Duration::days(1));
+        let runs = week["sessions"].as_array().unwrap();
+        assert_eq!(runs.len(), 4, "a start that was turned away is no run");
+        assert_eq!(runs[0]["startedAt"], "2026-10-31T23:00:00Z");
+        assert_eq!(runs[2]["outcome"], "error");
+        assert!(runs[3]["stoppedAt"].is_null(), "still open");
+        assert!(week["sessionsCut"].is_null());
+        assert_eq!(week["ready"], json!({"workspace": [120], "browser": [60]}));
+        for run in runs {
+            let mut keys: Vec<&str> = run.as_object().unwrap().keys().map(|k| &**k).collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                ["kind", "outcome", "readyAt", "startedAt", "stoppedAt"]
+            );
+        }
+        let month = history(&sessions, 28, t0, now, Duration::days(1));
+        assert!(month.get("sessions").is_none());
+        assert_eq!(month["ready"], week["ready"]);
+    }
+
+    #[test]
+    fn a_busy_period_lists_only_its_newest_runs_and_starts() {
+        let t0 = DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let sessions: Vec<Session> = (0..2003)
+            .map(|i| session("workspace", i, Some(i + 1 + i / 2000), Some(i + 5), None))
+            .collect();
+        let now = t0 + Duration::minutes(2010);
+        let out = history(&sessions, 7, t0, now, Duration::days(1));
+        let runs = out["sessions"].as_array().unwrap();
+        assert_eq!(runs.len(), MAX_RUNS);
+        assert_eq!(out["sessionsCut"], true);
+        assert_eq!(
+            runs[0]["startedAt"],
+            json!(t0 + Duration::minutes(3)),
+            "the oldest are left out"
+        );
+        let ready = out["ready"]["workspace"].as_array().unwrap();
+        assert_eq!(ready.len(), MAX_WAITS);
+        assert_eq!(ready[196], 60);
+        assert_eq!(ready[199], 120, "the newest come last");
     }
 }

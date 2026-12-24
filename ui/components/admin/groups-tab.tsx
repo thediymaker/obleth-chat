@@ -81,10 +81,7 @@ function GroupList() {
   );
   return (
     <div className="grid gap-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <Note className="max-w-2xl">Members share projects and collections with their group, and a model can be limited to certain groups. Groups do not grant administrator access.</Note>
-        {create}
-      </div>
+      <div className="flex justify-end">{create}</div>
       <ErrorBox error={error} onRetry={() => refetch()} />
       {isLoading ? (
         <Loading label="Loading administration…" />

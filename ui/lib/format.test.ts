@@ -10,7 +10,7 @@ test("counts group by locale and agree in number", () => {
 });
 
 test("large amounts read at a glance with K and M", () => {
-  expect([compact(950), compact(999), compact(1000), compact(1500), compact(9999), compact(10_000), compact(48_000), compact(999_999), compact(1_250_000)]).toEqual([
+  expect([compact(950), compact(999), compact(1000), compact(1500), compact(9999), compact(10_000), compact(48_000), compact(999_499), compact(999_500), compact(999_999), compact(1_250_000)]).toEqual([
     "950",
     "999",
     "1.0K",
@@ -18,7 +18,9 @@ test("large amounts read at a glance with K and M", () => {
     "10.0K",
     "10K",
     "48K",
-    "1000K",
+    "999K",
+    "1.0M",
+    "1.0M",
     "1.3M",
   ]);
   expect(compact(null)).toBe("0");

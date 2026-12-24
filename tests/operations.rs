@@ -230,6 +230,7 @@ async fn store_accounts_actual_generations_once_and_import_cannot_add_usage(pool
     assert_eq!(report["totals"]["requests"], 2);
     assert_eq!(report["totals"]["totalTokens"], 50);
     assert_eq!(report["totals"]["errors"], 1);
+    assert_eq!(report["totals"]["stopped"], 0);
     assert_eq!(report["totals"]["incompleteUsage"], 1);
     assert_eq!(report["totals"]["reservedTokens"], 0);
     assert_eq!(report["daily"].as_array().unwrap().len(), 2);
@@ -394,6 +395,11 @@ async fn token_reservations_release_after_finish_and_expiry_without_inventing_us
         "expired leases never retain reservations even before lazy recovery"
     );
     assert_eq!(expired["today"]["incompleteUsage"], 1);
+    assert_eq!(
+        (&expired["today"]["stopped"], &expired["today"]["errors"]),
+        (&json!(1), &json!(0)),
+        "a reply whose lease lapsed stopped, it did not fail"
+    );
     let c = store
         .start_turn(user.id, third.id, "Three", "test-model", "", 0.7, 300)
         .await
@@ -422,6 +428,8 @@ async fn token_reservations_release_after_finish_and_expiry_without_inventing_us
     assert_eq!(report["today"]["totalTokens"], 150);
     assert_eq!(report["today"]["incompleteUsage"], 2);
     assert_eq!(report["today"]["reservedTokens"], 0);
+    assert_eq!(report["today"]["stopped"], 1);
+    assert_eq!(report["today"]["errors"], 0);
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -552,6 +560,9 @@ async fn unreported_usage_is_charged_an_estimate_for_admission_only(pool: PgPool
         "estimates never appear as reported usage"
     );
     assert_eq!(report["today"]["incompleteUsage"], 4);
+    // The reply someone stopped and the abandoned one are not failures.
+    assert_eq!(report["today"]["errors"], 2);
+    assert_eq!(report["today"]["stopped"], 2);
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -707,7 +718,7 @@ async fn used(
     pool: &PgPool,
     owner: Uuid,
     days_ago: i32,
-    model: &str,
+    model: impl Into<Option<&str>>,
     purpose: &str,
     status: &str,
     tokens: Option<i64>,
@@ -724,7 +735,7 @@ async fn used(
     .bind(tokens)
     .bind(days_ago)
     .bind(purpose)
-    .bind(model)
+    .bind(model.into())
     .execute(pool)
     .await
     .unwrap();
@@ -883,6 +894,343 @@ async fn administrators_see_usage_over_a_period_by_model_group_and_person(pool: 
         .0,
         StatusCode::NOT_FOUND
     );
+}
+
+/// The numbers of one part of a split added up.
+fn sum(numbers: &Value) -> i64 {
+    numbers
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_i64().unwrap())
+        .sum()
+}
+/// The parts of a split by name, with `other` in place of the name of the folded rest.
+fn names(split: &Value) -> Vec<String> {
+    split
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| match (part["other"].as_i64(), &part["name"]) {
+            (Some(n), Value::Null) => format!("other {n}"),
+            (None, Value::Null) => "earlier".into(),
+            (None, name) => name.as_str().unwrap().into(),
+            both => panic!("a part with a name and a count: {both:?}"),
+        })
+        .collect()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_person_sees_their_own_usage_bucket_by_bucket(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let alice = session(&pool, "user").await;
+    let bob = session(&pool, "admin").await;
+    set_limits(&pool, json!({"dailyTokens": 1000})).await;
+    let owner = alice.id;
+    used(&pool, owner, 0, "a", "chat", "completed", Some(400)).await;
+    used(&pool, owner, 0, "a", "follow_up", "interrupted", None).await;
+    // A lapsed follow-up that nothing has cleaned up yet.
+    used(&pool, owner, 0, "a", "follow_up", "reserved", None).await;
+    used(&pool, owner, 2, "b", "chat", "completed", Some(300)).await;
+    used(&pool, owner, 2, "b", "chat", "error", None).await;
+    used(&pool, owner, 3, None, "chat", "completed", Some(1000)).await;
+    used(&pool, owner, 29, "c", "agent", "completed", Some(20)).await;
+    used(&pool, owner, 40, "old", "chat", "completed", Some(5000)).await;
+    used(&pool, bob.id, 0, "secret", "chat", "error", Some(9000)).await;
+
+    let (status, o) = call(&app, &alice, "GET", "/api/usage/overview", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{o}");
+    assert_eq!(
+        (&o["days"], &o["step"], &o["timezone"]),
+        (&json!(30), &json!("day"), &json!("UTC"))
+    );
+    assert!(o["start"].as_str().unwrap().contains("T00:00:00"));
+    assert_eq!(o["totals"]["requests"], 7);
+    assert_eq!(o["totals"]["totalTokens"], 1720);
+    assert_eq!(o["totals"]["errors"], 1);
+    assert_eq!(o["totals"]["stopped"], 2);
+    assert_eq!(o["today"]["requests"], 3);
+    assert_eq!(o["today"]["totalTokens"], 400);
+    for kind in ["promptTokens", "completionTokens"] {
+        assert_eq!(o["perBucket"][kind].as_array().unwrap().len(), 30);
+        assert_eq!(json!(sum(&o["perBucket"][kind])), o["totals"][kind]);
+    }
+    assert_eq!(o["limits"]["dailyTokens"], 1000);
+    assert!(!o.to_string().contains("secret"), "{o}");
+    let models = o["byModel"].as_array().unwrap();
+    assert_eq!(
+        models.iter().map(|m| m["name"].clone()).collect::<Vec<_>>(),
+        [Value::Null, json!("a"), json!("b"), json!("c")]
+    );
+    assert_eq!(models[1]["requests"], 3);
+    assert_eq!(models[1]["stopped"], 2);
+    let trend = models[2]["trend"].as_array().unwrap();
+    assert_eq!((trend.len(), &trend[27]), (30, &json!(300)));
+    assert_eq!(o["byPurpose"][0]["name"], "chat");
+    assert_eq!(o["byPurpose"][0]["totalTokens"], 1700);
+    assert_eq!(names(&o["splits"]["model"]), ["earlier", "a", "b", "c"]);
+    assert_eq!(
+        names(&o["splits"]["purpose"]),
+        ["chat", "agent", "follow_up"]
+    );
+    let c = &o["splits"]["model"][3];
+    assert_eq!(
+        c["tokens"][0], 20,
+        "the first bucket is the period's first day"
+    );
+    assert_eq!(sum(&o["splits"]["model"][2]["errors"]), 1);
+
+    // More than five models: the smallest are folded into one.
+    for (model, tokens) in [("d", 10), ("e", 9), ("f", 8)] {
+        used(&pool, owner, 1, model, "chat", "completed", Some(tokens)).await;
+    }
+    let (_, week) = call(
+        &app,
+        &alice,
+        "GET",
+        "/api/usage/overview?days=7",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        names(&week["splits"]["model"]),
+        ["earlier", "a", "b", "d", "e", "other 1"]
+    );
+    assert_eq!(
+        week["splits"]["model"][5]["tokens"],
+        json!([0, 0, 0, 0, 0, 8, 0])
+    );
+    let whole: i64 = week["splits"]["model"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| sum(&part["tokens"]))
+        .sum();
+    assert_eq!(whole, week["totals"]["totalTokens"].as_i64().unwrap());
+
+    let (_, day) = call(
+        &app,
+        &alice,
+        "GET",
+        "/api/usage/overview?days=1",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(day["step"], "hour");
+    assert_eq!(day["totals"], day["today"]);
+    assert_eq!(
+        day["today"], week["today"],
+        "today is today in every period"
+    );
+    let part = &day["splits"]["model"][0];
+    assert_eq!(part["requests"].as_array().unwrap().len(), 24);
+    assert_eq!(sum(&part["requests"]), 3);
+
+    // Someone without any usage gets the same shape, empty.
+    let carol = session(&pool, "user").await;
+    let (status, none) = call(&app, &carol, "GET", "/api/usage/overview", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(none["totals"]["requests"], 0);
+    assert_eq!(none["splits"], json!({"model": [], "purpose": []}));
+    assert_eq!(none["hours"], json!([]));
+
+    let nobody = Session {
+        id: Uuid::new_v4(),
+        cookie: "obleth_chat_session=none".into(),
+        csrf: String::new(),
+    };
+    assert_eq!(
+        call(&app, &nobody, "GET", "/api/usage/overview", Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn hours_of_the_week_follow_the_persons_time_zone(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let alice = session(&pool, "user").await;
+    used(&pool, alice.id, 1, "a", "chat", "completed", Some(1)).await;
+    used(&pool, alice.id, 1, "a", "chat", "completed", Some(1)).await;
+    // Both at 23:30 UTC on the same day, 05:00 the next day in Kolkata.
+    let (utc, next): (i32, i32) = sqlx::query_as(
+        "WITH t AS (SELECT date_trunc('day',NOW() AT TIME ZONE 'UTC')-INTERVAL '30 minutes' AS at),
+           u AS (UPDATE generation_usage SET created_at=(SELECT at FROM t) AT TIME ZONE 'UTC')
+         SELECT EXTRACT(ISODOW FROM at)::int,EXTRACT(ISODOW FROM at+INTERVAL '1 day')::int FROM t",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for (query, hours) in [
+        ("days=7", json!([[utc, 23, 2]])),
+        ("days=7&tz=UTC", json!([[utc, 23, 2]])),
+        ("days=7&tz=Asia/Kolkata", json!([[next, 5, 2]])),
+        ("days=7&tz=Asia%2FKolkata", json!([[next, 5, 2]])),
+        // Chrome's name for it.
+        ("days=7&tz=Asia/Calcutta", json!([[next, 5, 2]])),
+    ] {
+        let path = format!("/api/usage/overview?{query}");
+        let (status, o) = call(&app, &alice, "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{o}");
+        assert_eq!(o["hours"], hours, "{query}");
+        assert_eq!(o["timezone"], "UTC", "the days stay UTC days");
+    }
+    let long = "A".repeat(5000);
+    for bad in [
+        "tz=Mars/Olympus",
+        "tz=",
+        "tz=UTC'%20OR%20'1'='1",
+        "tz=%2B05:30",
+        "tz=%3C%2B05%3E-05",
+        &format!("tz={long}"),
+    ] {
+        let path = format!("/api/usage/overview?{bad}");
+        let (status, o) = call(&app, &alice, "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(
+            o["error"]["message"].as_str().or(o["error"].as_str()),
+            Some("That is not a time zone this server knows"),
+            "{o}"
+        );
+    }
+    for bad in ["days=28", "days=0", "days=x", "user=1"] {
+        let path = format!("/api/usage/overview?{bad}");
+        assert_eq!(
+            call(&app, &alice, "GET", &path, Value::Null).await.0,
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn administrators_see_who_and_what_makes_up_each_day(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let admin = session(&pool, "admin").await;
+    let mut people = Vec::new();
+    for (i, name) in ["Ann", "Ben", "Cy", "Di", "Eve", "Flo", "  "]
+        .into_iter()
+        .enumerate()
+    {
+        let person = session(&pool, "user").await;
+        sqlx::query("UPDATE users SET display_name=$2,username=$3 WHERE id=$1")
+            .bind(person.id)
+            .bind(name)
+            .bind(format!("person{i}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        // The later, the less, except the last one, who used the most.
+        let tokens = if i == 6 { 9000 } else { 1000 - i as i64 };
+        used(&pool, person.id, 1, "a", "chat", "completed", Some(tokens)).await;
+        people.push(person.id);
+    }
+    used(&pool, people[0], 0, "b", "follow_up", "error", None).await;
+    used(&pool, people[0], 3, "b", "follow_up", "error", None).await;
+    used(&pool, people[1], 3, "b", "chat", "error", None).await;
+    used(&pool, people[1], 0, "b", "chat", "completed", Some(7)).await;
+    used(&pool, people[1], 0, "b", "follow_up", "interrupted", None).await;
+    used(&pool, people[1], 40, "b", "chat", "error", None).await;
+    let get = |query: String| {
+        let (app, admin) = (app.clone(), &admin);
+        async move {
+            let path = format!("/api/admin/usage/overview?days=28{query}");
+            let (status, o) = call(&app, admin, "GET", &path, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{o}");
+            o
+        }
+    };
+    let o = get(String::new()).await;
+    assert_eq!(o["step"], "day");
+    assert_eq!(o["totals"]["errors"], 3);
+    assert_eq!(o["totals"]["stopped"], 1);
+    assert_eq!(names(&o["splits"]["model"]), ["a", "b"]);
+    assert_eq!(names(&o["splits"]["purpose"]), ["chat", "follow_up"]);
+    assert_eq!(
+        (&o["byModel"][0]["people"], &o["byModel"][1]["people"]),
+        (&json!(7), &json!(2))
+    );
+    assert_eq!(
+        (&o["byPurpose"][0]["people"], &o["byPurpose"][1]["people"]),
+        (&json!(7), &json!(2))
+    );
+    // By display name, or the username of someone without one.
+    let person = &o["splits"]["person"];
+    assert_eq!(
+        names(person),
+        ["person6", "Ben", "Ann", "Cy", "Di", "other 2"]
+    );
+    assert_eq!(person[5]["tokens"][26], 996 + 995);
+    for split in ["model", "purpose", "person"] {
+        for (field, total) in [
+            ("tokens", "totalTokens"),
+            ("requests", "requests"),
+            ("errors", "errors"),
+        ] {
+            let parts = o["splits"][split].as_array().unwrap();
+            assert!(parts
+                .iter()
+                .all(|part| part[field].as_array().unwrap().len() == 28));
+            let whole: i64 = parts.iter().map(|part| sum(&part[field])).sum();
+            assert_eq!(o["totals"][total], whole, "{split} {field}");
+        }
+    }
+    // Every row of the tables has its own line.
+    for row in ["byModel", "people"] {
+        for row in o[row].as_array().unwrap() {
+            assert_eq!(row["trend"].as_array().unwrap().len(), 28);
+            assert_eq!(row["totalTokens"], sum(&row["trend"]));
+        }
+    }
+    let problems = o["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 2);
+    assert_eq!(
+        (
+            &problems[0]["model"],
+            &problems[0]["purpose"],
+            &problems[0]["errors"],
+            &problems[0]["requests"]
+        ),
+        (&json!("b"), &json!("follow_up"), &json!(2), &json!(5)),
+        "against all the model's requests in the period"
+    );
+    assert_eq!(problems[1]["errors"], 1);
+    let last: chrono::DateTime<chrono::Utc> =
+        problems[0]["lastAt"].as_str().unwrap().parse().unwrap();
+    assert!(
+        chrono::Utc::now() - last < chrono::Duration::hours(1),
+        "the latest failure"
+    );
+
+    // A search narrows the table of people and leaves the chart alone.
+    let found = get("&q=flo".into()).await;
+    assert_eq!(found["people"].as_array().unwrap().len(), 1);
+    assert_eq!(sum(&found["people"][0]["trend"]), 995);
+    assert_eq!(found["splits"], o["splits"]);
+
+    // The filters reach the splits, the lines and the failures.
+    let only = get("&model=b".into()).await;
+    assert_eq!(names(&only["splits"]["model"]), ["b"]);
+    assert_eq!(names(&only["splits"]["person"]), ["Ben", "Ann"]);
+    assert_eq!(sum(&only["people"][0]["trend"]), 7);
+    assert_eq!(only["problems"], o["problems"]);
+    let group = Uuid::new_v4();
+    sqlx::query("INSERT INTO user_groups(id,name) VALUES($1,'Lab')")
+        .bind(group)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO user_group_members(group_id,user_id) VALUES($1,$2)")
+        .bind(group)
+        .bind(people[1])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let lab = get(format!("&group={group}")).await;
+    assert_eq!(names(&lab["splits"]["person"]), ["Ben"]);
+    assert_eq!(lab["problems"].as_array().unwrap().len(), 1);
+    assert_eq!(lab["problems"][0]["requests"], 3);
 }
 
 #[sqlx::test(migrations = "./migrations")]

@@ -2,7 +2,8 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { vi } from "vitest";
 import { choose, mockApi, renderPage } from "@/components/manage/test-utils";
-import { SystemTab, embeddingBody, nextPrefixes, type Embedding } from "./system-tab";
+import { embeddingBody, nextPrefixes, type Embedding } from "./embedding-card";
+import { SystemTab } from "./system-tab";
 
 vi.mock("@/lib/session", () => import("@/components/manage/test-utils"));
 
@@ -18,6 +19,8 @@ const settings: Embedding = {
   },
   index: { documents: 12, pendingDocuments: 0, savedItems: 3, pendingSavedItems: 0 },
 };
+beforeEach(() => window.history.replaceState(null, "", "/settings/admin/system?show=search"));
+
 function tab() {
   const calls = mockApi(
     (path, options) => {

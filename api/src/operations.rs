@@ -12,10 +12,19 @@ use axum::{
     routing::{get, put},
     Json, Router,
 };
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
-use std::{collections::HashMap, time::Duration};
+use sqlx::{
+    postgres::{PgArguments, PgRow},
+    query::QueryAs,
+    FromRow, PgConnection, PgPool, Postgres, Transaction,
+};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, HashMap},
+    time::Duration,
+};
 use uuid::Uuid;
 
 const QUOTA_BASIS: &str =
@@ -419,7 +428,11 @@ struct Counts {
     prompt_tokens: i64,
     completion_tokens: i64,
     total_tokens: i64,
+    /// Requests that failed.
     errors: i64,
+    /// Requests that ended early: a reply someone stopped, a follow-up suggestion the
+    /// next message overtook, or a reservation whose lease lapsed. Not failures.
+    stopped: i64,
     active_generations: i64,
     incomplete_usage: i64,
     reserved_tokens: i64,
@@ -431,6 +444,7 @@ impl Counts {
         self.completion_tokens += other.completion_tokens;
         self.total_tokens += other.total_tokens;
         self.errors += other.errors;
+        self.stopped += other.stopped;
         self.active_generations += other.active_generations;
         self.incomplete_usage += other.incomplete_usage;
         self.reserved_tokens += other.reserved_tokens;
@@ -452,10 +466,11 @@ const AGGREGATES: &str = concat!(
     COALESCE(SUM(prompt_tokens),0)::bigint AS prompt_tokens,
     COALESCE(SUM(completion_tokens),0)::bigint AS completion_tokens,
     COALESCE(SUM(total_tokens),0)::bigint AS total_tokens,
-    COUNT(*) FILTER(WHERE status IN ('error','interrupted') OR
+    COUNT(*) FILTER(WHERE status='error') AS errors,
+    COUNT(*) FILTER(WHERE status='interrupted' OR
         (status='reserved' AND NOT ",
     live!(),
-    ")) AS errors,
+    ")) AS stopped,
     COUNT(*) FILTER(WHERE status='reserved' AND ",
     live!(),
     ") AS active_generations,
@@ -497,12 +512,12 @@ async fn by_model(pool: &PgPool, owner: Uuid) -> Result<Vec<ByModel>, ApiError> 
     Ok(sqlx::query_as::<_,ByModel>(&format!("SELECT g.model,{AGGREGATES} FROM generation_usage g WHERE user_id=$1 AND created_at >= (date_trunc('day',NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')-INTERVAL '29 days' GROUP BY g.model ORDER BY COALESCE(SUM(g.total_tokens),0) DESC LIMIT 20")).bind(owner).fetch_all(pool).await?)
 }
 /// When this replica started, for the About card.
-static STARTED: std::sync::LazyLock<chrono::DateTime<chrono::Utc>> =
-    std::sync::LazyLock::new(chrono::Utc::now);
+static STARTED: std::sync::LazyLock<DateTime<Utc>> = std::sync::LazyLock::new(Utc::now);
 pub fn router(state: AppState) -> Router {
     std::sync::LazyLock::force(&STARTED);
     Router::new()
         .route("/api/usage", get(own_usage))
+        .route("/api/usage/overview", get(own_overview))
         .route("/api/admin/usage", get(admin_usage))
         .route("/api/admin/usage/overview", get(admin_overview))
         .route("/api/admin/limits", get(get_limits).patch(save_limits))
@@ -535,6 +550,293 @@ async fn own_usage(
     Ok(Json(
         json!({"periodDays":30,"timezone":"UTC","quotaBasis":QUOTA_BASIS,"today":today,"totals":totals,"daily":daily,"byModel":models,"limits":limits}),
     ))
+}
+/// The time an overview covers: whole UTC days up to now, or today hour by hour.
+#[derive(Clone, Copy)]
+struct Span {
+    days: i32,
+    start: DateTime<Utc>,
+}
+impl Span {
+    fn new(days: i32, now: DateTime<Utc>) -> Self {
+        let today = now
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight")
+            .and_utc();
+        Self {
+            days,
+            start: today - chrono::Duration::days(i64::from(days) - 1),
+        }
+    }
+    fn step(self) -> &'static str {
+        if self.days == 1 {
+            "hour"
+        } else {
+            "day"
+        }
+    }
+    fn buckets(self) -> usize {
+        if self.days == 1 {
+            24
+        } else {
+            self.days as usize
+        }
+    }
+    /// A bucket's day (YYYY-MM-DD), or its hour (YYYY-MM-DDTHH) for one day.
+    fn name(self, bucket: i32) -> String {
+        if self.days == 1 {
+            let at = self.start + chrono::Duration::hours(i64::from(bucket));
+            at.format("%Y-%m-%dT%H").to_string()
+        } else {
+            let at = self.start + chrono::Duration::days(i64::from(bucket));
+            at.format("%Y-%m-%d").to_string()
+        }
+    }
+    /// A record's bucket, counted from the start ($1). A record that arrives as the day
+    /// turns stays in the last one, so the buckets always add up to the totals.
+    fn bucket_sql(self) -> String {
+        let seconds = if self.days == 1 { 3600 } else { 86400 };
+        format!(
+            "LEAST(FLOOR(date_part('epoch',g.created_at-$1::timestamptz)/{seconds})::int,{})",
+            self.buckets() - 1
+        )
+    }
+    /// One row for each bucket, model and purpose with requests in `scope`.
+    fn cells_sql(self, scope: &str) -> String {
+        format!("SELECT {} AS bucket,g.model,g.purpose,MAX(g.created_at) FILTER(WHERE status='error') AS last_error,{AGGREGATES} FROM generation_usage g WHERE {scope} GROUP BY 1,2,3", self.bucket_sql())
+    }
+}
+/// What one model did for one purpose in one bucket.
+#[derive(FromRow)]
+struct Cell {
+    bucket: i32,
+    model: Option<String>,
+    purpose: String,
+    last_error: Option<DateTime<Utc>>,
+    #[sqlx(flatten)]
+    counts: Counts,
+}
+/// The figures a chart draws, one of each for every bucket.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct Line {
+    tokens: Vec<i64>,
+    requests: Vec<i64>,
+    errors: Vec<i64>,
+}
+impl Line {
+    fn new(buckets: usize) -> Self {
+        Self {
+            tokens: vec![0; buckets],
+            requests: vec![0; buckets],
+            errors: vec![0; buckets],
+        }
+    }
+    fn add(&mut self, bucket: i32, counts: &Counts) {
+        let bucket = bucket as usize;
+        self.tokens[bucket] += counts.total_tokens;
+        self.requests[bucket] += counts.requests;
+        self.errors[bucket] += counts.errors;
+    }
+    /// What is left without another line. Never below zero, also when a request arrived
+    /// between the two queries.
+    fn less(&mut self, other: &Self) {
+        for (ours, theirs) in [
+            (&mut self.tokens, &other.tokens),
+            (&mut self.requests, &other.requests),
+            (&mut self.errors, &other.errors),
+        ] {
+            for (a, b) in ours.iter_mut().zip(theirs) {
+                *a = (*a - b).max(0);
+            }
+        }
+    }
+}
+/// One part of a stacked chart. The last part can stand for `other` smaller ones.
+#[derive(Debug, PartialEq, Serialize)]
+struct Split {
+    /// None for the folded rest, and for records from before models were recorded.
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    other: Option<usize>,
+    #[serde(flatten)]
+    line: Line,
+}
+/// How many parts a chart shows by name before the rest is folded.
+const SPLIT_PARTS: usize = 5;
+/// The first five `parts` by name and, when there are more than five of `count`, the rest
+/// of `all` as one.
+fn split(parts: Vec<(Option<String>, Line)>, count: usize, mut all: Line) -> Vec<Split> {
+    let mut out: Vec<Split> = parts
+        .into_iter()
+        .take(SPLIT_PARTS)
+        .map(|(name, line)| Split {
+            name,
+            other: None,
+            line,
+        })
+        .collect();
+    if count > out.len() {
+        for part in &out {
+            all.less(&part.line);
+        }
+        out.push(Split {
+            name: None,
+            other: Some(count - out.len()),
+            line: all,
+        });
+    }
+    out
+}
+/// Everything one model, or one purpose, did in the period.
+struct Group {
+    name: Option<String>,
+    counts: Counts,
+    line: Line,
+}
+impl Group {
+    /// Its row in a table: the name and the counts.
+    fn row(&self) -> Value {
+        let mut row = json!(self.counts);
+        row["name"] = json!(self.name);
+        row
+    }
+    /// Its row, with the tokens bucket by bucket.
+    fn row_with_trend(&self) -> Value {
+        let mut row = self.row();
+        row["trend"] = json!(self.line.tokens);
+        row
+    }
+}
+/// The cells added up by model or by purpose, in the order the tables use: most tokens
+/// first, then most requests, then by name.
+fn group_by(cells: &[Cell], span: Span, name: fn(&Cell) -> Option<&String>) -> Vec<Group> {
+    let mut groups: HashMap<Option<&String>, (Counts, Line)> = HashMap::new();
+    for cell in cells {
+        let (counts, line) = groups
+            .entry(name(cell))
+            .or_insert_with(|| (Counts::default(), Line::new(span.buckets())));
+        counts.add(&cell.counts);
+        line.add(cell.bucket, &cell.counts);
+    }
+    let mut groups: Vec<Group> = groups
+        .into_iter()
+        .map(|(name, (counts, line))| Group {
+            name: name.cloned(),
+            counts,
+            line,
+        })
+        .collect();
+    groups.sort_by(|a, b| {
+        let key = |g: &Group| (Reverse(g.counts.total_tokens), Reverse(g.counts.requests));
+        (key(a), a.name.is_none(), &a.name).cmp(&(key(b), b.name.is_none(), &b.name))
+    });
+    groups
+}
+fn by_model_of(cells: &[Cell], span: Span) -> Vec<Group> {
+    group_by(cells, span, |cell| cell.model.as_ref())
+}
+fn by_purpose_of(cells: &[Cell], span: Span) -> Vec<Group> {
+    group_by(cells, span, |cell| Some(&cell.purpose))
+}
+/// The whole period, bucket by bucket.
+fn all_of(cells: &[Cell], span: Span) -> Line {
+    let mut all = Line::new(span.buckets());
+    for cell in cells {
+        all.add(cell.bucket, &cell.counts);
+    }
+    all
+}
+/// Tokens read and tokens written, bucket by bucket.
+fn per_bucket(cells: &[Cell], span: Span) -> Value {
+    let (mut prompt, mut completion) = (vec![0; span.buckets()], vec![0; span.buckets()]);
+    for cell in cells {
+        prompt[cell.bucket as usize] += cell.counts.prompt_tokens;
+        completion[cell.bucket as usize] += cell.counts.completion_tokens;
+    }
+    json!({"promptTokens": prompt, "completionTokens": completion})
+}
+fn split_groups(groups: &[Group], all: &Line) -> Vec<Split> {
+    let parts = groups
+        .iter()
+        .take(SPLIT_PARTS)
+        .map(|g| (g.name.clone(), g.line.clone()))
+        .collect();
+    split(parts, groups.len(), all.clone())
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnQuery {
+    days: Option<i32>,
+    tz: Option<String>,
+}
+const OWN_PERIODS: [i32; 4] = [1, 7, 30, 90];
+const OVERVIEW_MODELS: usize = 20;
+/// A person's own usage over a period, for their usage page: totals, models and purposes,
+/// each also bucket by bucket, the hours of the week they use Chat in their time zone, and
+/// today against their limits. Reads only the signed-in person's records.
+async fn own_overview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<OwnQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let user = state.auth.require(&headers, false).await?;
+    let pool = &state.store.pool;
+    let days = query.days.unwrap_or(30);
+    if !OWN_PERIODS.contains(&days) {
+        return Err(ApiError::bad("Choose 1, 7, 30 or 90 days"));
+    }
+    let zone = match query.tz.as_deref().unwrap_or("UTC") {
+        "UTC" => "UTC".to_owned(),
+        zone => crate::project_log::find_zone(pool, zone)
+            .await?
+            .ok_or_else(|| ApiError::bad("That is not a time zone this server knows"))?,
+    };
+    let span = Span::new(days, Utc::now());
+    let cells_sql = span.cells_sql("g.created_at >= $1 AND g.user_id=$2");
+    let (cells, hours, limits) = tokio::try_join!(
+        async {
+            Ok(sqlx::query_as::<_, Cell>(&cells_sql)
+                .bind(span.start)
+                .bind(user.id)
+                .fetch_all(pool)
+                .await?)
+        },
+        hours_of_week(pool, user.id, span.start, &zone),
+        effective_limits(pool, user.id)
+    )?;
+    let (models, purposes) = (by_model_of(&cells, span), by_purpose_of(&cells, span));
+    let all = all_of(&cells, span);
+    let (mut totals, mut today) = (Counts::default(), Counts::default());
+    for cell in &cells {
+        totals.add(&cell.counts);
+        if days == 1 || cell.bucket + 1 == days {
+            today.add(&cell.counts);
+        }
+    }
+    let by_model: Vec<Value> = models
+        .iter()
+        .take(OVERVIEW_MODELS)
+        .map(Group::row_with_trend)
+        .collect();
+    let by_purpose: Vec<Value> = purposes.iter().map(Group::row).collect();
+    Ok(Json(json!({
+        "days": days, "start": span.start, "step": span.step(), "timezone": "UTC",
+        "totals": totals, "byModel": by_model, "byPurpose": by_purpose,
+        "splits": {"model": split_groups(&models, &all), "purpose": split_groups(&purposes, &all)},
+        "perBucket": per_bucket(&cells, span),
+        "hours": hours, "today": today, "limits": limits,
+    })))
+}
+/// One person's requests by day of the week (1 is Monday) and hour of the day in `zone`, a
+/// time zone Postgres knows. Hours without requests are left out.
+async fn hours_of_week(
+    pool: &PgPool,
+    owner: Uuid,
+    start: DateTime<Utc>,
+    zone: &str,
+) -> Result<Vec<(i32, i32, i64)>, ApiError> {
+    Ok(sqlx::query_as("SELECT EXTRACT(ISODOW FROM g.created_at AT TIME ZONE $3::text)::int,EXTRACT(HOUR FROM g.created_at AT TIME ZONE $3::text)::int,COUNT(*) FROM generation_usage g WHERE g.user_id=$1 AND g.created_at >= $2 GROUP BY 1,2 ORDER BY 1,2").bind(owner).bind(start).bind(zone).fetch_all(pool).await?)
 }
 #[derive(Deserialize)]
 struct UserQuery {
@@ -633,6 +935,20 @@ struct OverviewQuery {
     model: Option<String>,
     q: Option<String>,
 }
+impl OverviewQuery {
+    /// The days, the model and the search, trimmed and checked.
+    fn read(&self) -> Result<(i32, Option<String>, String), ApiError> {
+        let days = self.days.unwrap_or(28);
+        let trimmed = |text: &Option<String>| text.as_deref().unwrap_or_default().trim().to_owned();
+        let (model, search) = (trimmed(&self.model), trimmed(&self.q));
+        if !PERIODS.contains(&days) || search.len() > 256 || model.len() > 256 {
+            return Err(ApiError::bad(
+                "Choose 1, 7, 28 or 90 days, and a shorter model or search",
+            ));
+        }
+        Ok((days, Some(model).filter(|m| !m.is_empty()), search))
+    }
+}
 #[derive(Serialize, FromRow, Default)]
 #[serde(rename_all = "camelCase")]
 struct Totals {
@@ -641,22 +957,10 @@ struct Totals {
     counts: Counts,
     people: i64,
 }
-#[derive(Serialize, FromRow)]
-#[serde(rename_all = "camelCase")]
+#[derive(Serialize)]
 struct Bucket {
-    /// A UTC day (YYYY-MM-DD), or an hour (YYYY-MM-DDTHH) for one day.
     at: String,
     #[serde(flatten)]
-    #[sqlx(flatten)]
-    totals: Totals,
-}
-#[derive(Serialize, FromRow)]
-#[serde(rename_all = "camelCase")]
-struct Share {
-    /// A model, or what a request was for: chat, follow_up, agent or log.
-    name: Option<String>,
-    #[serde(flatten)]
-    #[sqlx(flatten)]
     totals: Totals,
 }
 #[derive(Serialize, FromRow)]
@@ -666,42 +970,56 @@ struct Heavy {
     username: String,
     display_name: String,
     enabled: bool,
-    last_active: chrono::DateTime<chrono::Utc>,
+    last_active: DateTime<Utc>,
     #[serde(flatten)]
     #[sqlx(flatten)]
     counts: Counts,
+}
+impl Heavy {
+    fn shown_name(&self) -> &str {
+        if self.display_name.trim().is_empty() {
+            &self.username
+        } else {
+            &self.display_name
+        }
+    }
 }
 /// Usage in a period ($1 start, $2 end or none), for a group ($3) and a model ($4).
 const SCOPE: &str = "g.created_at >= $1 AND ($2::timestamptz IS NULL OR g.created_at < $2)
     AND ($3::uuid IS NULL OR g.user_id IN (SELECT user_id FROM user_group_members WHERE group_id=$3))
     AND ($4::text IS NULL OR g.model=$4)";
+/// Binds a query's SCOPE. The caller adds what the query takes from $5 on.
+fn scoped<'q, T>(
+    sql: &'q str,
+    start: DateTime<Utc>,
+    end: Option<DateTime<Utc>>,
+    group: Option<Uuid>,
+    model: Option<&'q str>,
+) -> QueryAs<'q, Postgres, T, PgArguments>
+where
+    T: for<'r> FromRow<'r, PgRow>,
+{
+    sqlx::query_as(sql)
+        .bind(start)
+        .bind(end)
+        .bind(group)
+        .bind(model)
+}
 const PERIODS: [i32; 4] = [1, 7, 28, 90];
 const OVERVIEW_PEOPLE: i64 = 100;
 /// Share of a daily allowance from which someone counts as close to it.
 const NEAR_LIMIT: f64 = 0.8;
 /// Usage for administrators over a period: totals against the period before, a day-by-day
 /// (or, for today, hour-by-hour) series, models, what requests were for, the people who used
-/// the most, who is near a daily limit, and, when insights are on, what the tokens went to.
+/// the most, who is near a daily limit, what failed, and, when insights are on, what the
+/// tokens went to.
 async fn admin_overview(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<OverviewQuery>,
 ) -> Result<Json<Value>, ApiError> {
     state.auth.require_admin(&headers, false).await?;
-    let days = query.days.unwrap_or(28);
-    let model = query
-        .model
-        .map(|m| m.trim().to_owned())
-        .filter(|m| !m.is_empty());
-    let search = query.q.unwrap_or_default().trim().to_owned();
-    if !PERIODS.contains(&days)
-        || search.len() > 256
-        || model.as_ref().is_some_and(|m| m.len() > 256)
-    {
-        return Err(ApiError::bad(
-            "Choose 1, 7, 28 or 90 days, and a shorter model or search",
-        ));
-    }
+    let (days, model, search) = query.read()?;
     let pool = &state.store.pool;
     let groups: Vec<(Uuid, String)> =
         sqlx::query_as("SELECT id,name FROM user_groups ORDER BY name")
@@ -713,111 +1031,321 @@ async fn admin_overview(
     {
         return Err(ApiError::not_found());
     }
-    let today = chrono::Utc::now()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .expect("midnight")
-        .and_utc();
-    let start = today - chrono::Duration::days(i64::from(days) - 1);
+    let (group, model) = (query.group, model.as_deref());
+    let span = Span::new(days, Utc::now());
+    let start = span.start;
     let before = start - chrono::Duration::days(i64::from(days));
-    let none: Option<chrono::DateTime<chrono::Utc>> = None;
-    let bucket = if days == 1 {
-        "YYYY-MM-DD\"T\"HH24"
-    } else {
-        "YYYY-MM-DD"
-    };
     let totals_sql = format!("SELECT {AGGREGATES},COUNT(DISTINCT g.user_id) AS people FROM generation_usage g WHERE {SCOPE}");
-    let series_sql = format!("SELECT to_char(g.created_at AT TIME ZONE 'UTC','{bucket}') AS at,{AGGREGATES},COUNT(DISTINCT g.user_id) AS people FROM generation_usage g WHERE {SCOPE} GROUP BY at ORDER BY at");
-    let share_sql = |column: &str| {
-        format!("SELECT g.{column} AS name,{AGGREGATES},COUNT(DISTINCT g.user_id) AS people FROM generation_usage g WHERE {SCOPE} GROUP BY g.{column} ORDER BY COALESCE(SUM(g.total_tokens),0) DESC,COUNT(*) DESC LIMIT 20")
-    };
-    let people_sql = format!("SELECT u.id,u.username,u.display_name,u.enabled,MAX(g.created_at) AS last_active,{AGGREGATES} FROM generation_usage g JOIN users u ON u.id=g.user_id WHERE {SCOPE} AND ($5='' OR strpos(lower(u.username),lower($5))>0 OR strpos(lower(u.display_name),lower($5))>0) GROUP BY u.id ORDER BY COALESCE(SUM(g.total_tokens),0) DESC,COUNT(*) DESC,u.username LIMIT $6");
-    let (models_sql, purposes_sql) = (share_sql("model"), share_sql("purpose"));
-    let (totals, previous, series, models, purposes, mut people, choices) = tokio::try_join!(
-        sqlx::query_as::<_, Totals>(&totals_sql).bind(start).bind(none).bind(query.group).bind(&model).fetch_one(pool),
-        sqlx::query_as::<_, Totals>(&totals_sql).bind(before).bind(start).bind(query.group).bind(&model).fetch_one(pool),
-        sqlx::query_as::<_, Bucket>(&series_sql).bind(start).bind(none).bind(query.group).bind(&model).fetch_all(pool),
-        sqlx::query_as::<_, Share>(&models_sql).bind(start).bind(none).bind(query.group).bind(&model).fetch_all(pool),
-        sqlx::query_as::<_, Share>(&purposes_sql).bind(start).bind(none).bind(query.group).bind(&model).fetch_all(pool),
-        sqlx::query_as::<_, Heavy>(&people_sql).bind(start).bind(none).bind(query.group).bind(&model).bind(&search).bind(OVERVIEW_PEOPLE + 1).fetch_all(pool),
+    let cells_sql = span.cells_sql(SCOPE);
+    let (cells, previous, counted, active, mut people, choices) = tokio::try_join!(
+        scoped::<Cell>(&cells_sql, start, None, group, model).fetch_all(pool),
+        scoped::<Totals>(&totals_sql, before, Some(start), group, model).fetch_one(pool),
+        people_counts(pool, start, group, model),
+        people_by_bucket(pool, span, group, model),
+        heaviest(pool, start, group, model, &search, OVERVIEW_PEOPLE + 1),
         sqlx::query_scalar::<_, String>("SELECT DISTINCT model FROM generation_usage WHERE model IS NOT NULL AND created_at >= NOW()-INTERVAL '90 days' ORDER BY model").fetch_all(pool)
     )?;
     let has_more = people.len() > OVERVIEW_PEOPLE as usize;
     people.truncate(OVERVIEW_PEOPLE as usize);
-    // Today's use against each person's own allowance, for everyone in the group who used
-    // Chat today, whatever the model filter.
-    // Tokens as admission counts them: reported, or estimated when a provider did not say.
-    let today_sql = format!("SELECT t.user_id,t.requests,t.charged,t.reserved_tokens FROM (SELECT g.user_id,COALESCE(SUM(COALESCE(g.charged_tokens,g.total_tokens)),0)::bigint AS charged,{AGGREGATES} FROM generation_usage g WHERE {SCOPE} GROUP BY g.user_id) t");
-    let (used_today, overrides, defaults) = tokio::try_join!(
-        sqlx::query_as::<_, (Uuid, i64, i64, i64)>(&today_sql)
-            .bind(today)
-            .bind(none)
-            .bind(query.group)
-            .bind(None::<String>)
-            .fetch_all(pool),
-        sqlx::query_as::<_, (Uuid, Value)>("SELECT user_id,limits FROM user_limit_overrides")
-            .fetch_all(pool),
-        sqlx::query_scalar::<_, Value>("SELECT limits FROM site_limits WHERE id=TRUE")
-            .fetch_one(pool)
-    )?;
-    let overrides: HashMap<Uuid, Value> = overrides.into_iter().collect();
-    let limits_of = |id: &Uuid| {
-        resolved(
-            defaults.clone(),
-            overrides.get(id).cloned().unwrap_or_else(|| json!({})),
-        )
+    // The search narrows the table of people, never the chart.
+    let top = if search.is_empty() {
+        None
+    } else {
+        Some(heaviest(pool, start, group, model, "", SPLIT_PARTS as i64).await?)
     };
-    let mut today_of: HashMap<Uuid, Value> = HashMap::new();
-    let (mut at_limit, mut near_limit) = (Vec::new(), Vec::new());
-    for (id, requests, tokens, reserved) in used_today {
-        let limits = limits_of(&id)?;
-        let fraction = [
-            limits.daily_requests.map(|l| requests as f64 / l as f64),
-            limits
-                .daily_tokens
-                .map(|l| (tokens + reserved) as f64 / l as f64),
-        ]
-        .into_iter()
-        .flatten()
-        .fold(0.0, f64::max);
-        if fraction >= 1.0 {
-            at_limit.push(id);
-        } else if fraction >= NEAR_LIMIT {
-            near_limit.push(id);
-        }
-        today_of.insert(id, json!({"requests": requests, "totalTokens": tokens, "reservedTokens": reserved, "fraction": fraction}));
+    let top = top.as_deref().unwrap_or(&people);
+    let top = &top[..top.len().min(SPLIT_PARTS)];
+    let ids: Vec<Uuid> = people.iter().chain(top).map(|p| p.id).collect();
+    let (lines, allowances, mix) = tokio::try_join!(
+        person_lines(pool, span, group, model, &ids),
+        Allowances::load(pool, group),
+        async { Ok(crate::insights::usage_mix(pool, start, group, model).await?) }
+    )?;
+    let (model_groups, purpose_groups) = (by_model_of(&cells, span), by_purpose_of(&cells, span));
+    let all = all_of(&cells, span);
+    let series = series_of(&cells, &active, span);
+    let mut totals = Totals {
+        counts: Counts::default(),
+        people: counted.all,
+    };
+    for cell in &cells {
+        totals.counts.add(&cell.counts);
     }
+    let line_of = |id: &Uuid| {
+        lines
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| Line::new(span.buckets()))
+    };
+    let person_split = split(
+        top.iter()
+            .map(|p| (Some(p.shown_name().to_owned()), line_of(&p.id)))
+            .collect(),
+        usize::try_from(totals.people).unwrap_or_default(),
+        all.clone(),
+    );
+    let people_with = |group: &Group, purpose: bool| {
+        let key = (purpose, group.name.clone());
+        json!(counted.of.get(&key).copied().unwrap_or_default())
+    };
+    let by_model: Vec<Value> = model_groups
+        .iter()
+        .take(OVERVIEW_MODELS)
+        .map(|g| {
+            let mut row = g.row_with_trend();
+            row["people"] = people_with(g, false);
+            row
+        })
+        .collect();
+    let by_purpose: Vec<Value> = purpose_groups
+        .iter()
+        .map(|g| {
+            let mut row = g.row();
+            row["people"] = people_with(g, true);
+            row
+        })
+        .collect();
     let people: Vec<Value> = people
-        .into_iter()
+        .iter()
         .map(|person| {
-            let limits = limits_of(&person.id)?;
-            let today = today_of.get(&person.id).cloned().unwrap_or_else(
-                || json!({"requests": 0, "totalTokens": 0, "reservedTokens": 0, "fraction": 0.0}),
-            );
             let mut value = json!(person);
-            value["today"] = today;
-            value["limits"] = json!(limits);
-            value["override"] = json!(overrides.contains_key(&person.id));
+            value["trend"] = json!(line_of(&person.id).tokens);
+            value["today"] = allowances.today_of(&person.id);
+            value["limits"] = json!(allowances.limits_of(&person.id)?);
+            value["override"] = json!(allowances.overrides.contains_key(&person.id));
             Ok(value)
         })
         .collect::<Result<_, ApiError>>()?;
-    let named: Vec<(Uuid, String, String)> = sqlx::query_as("SELECT id,username,display_name FROM users WHERE id=ANY($1) ORDER BY display_name,username")
-        .bind(at_limit.iter().chain(&near_limit).copied().collect::<Vec<_>>())
+    let limited = allowances.limited(pool).await?;
+    Ok(Json(json!({
+        "days": days, "group": group, "model": model, "timezone": "UTC", "quotaBasis": QUOTA_BASIS,
+        "start": start, "step": span.step(), "groups": groups.iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>(),
+        "models": choices, "totals": totals, "previous": previous, "series": series, "byModel": by_model,
+        "byPurpose": by_purpose, "people": people, "hasMore": has_more,
+        "splits": {"model": split_groups(&model_groups, &all), "purpose": split_groups(&purpose_groups, &all), "person": person_split},
+        "perBucket": per_bucket(&cells, span),
+        "problems": problems(&cells, &model_groups),
+        "limits": resolved(allowances.defaults.clone(), json!({}))?, "overrides": allowances.overrides.len(),
+        "atLimit": allowances.at_limit.len(), "nearLimit": allowances.near_limit.len(), "limited": limited, "mix": mix,
+    })))
+}
+/// How many people used Chat in a period.
+struct PeopleCounts {
+    all: i64,
+    /// By model, and by purpose (true).
+    of: HashMap<(bool, Option<String>), i64>,
+}
+/// Counted from the distinct combinations, which is far quicker than distinct people over
+/// every request.
+async fn people_counts(
+    pool: &PgPool,
+    start: DateTime<Utc>,
+    group: Option<Uuid>,
+    model: Option<&str>,
+) -> Result<PeopleCounts, sqlx::Error> {
+    let sql = format!("WITH used AS (SELECT g.model,g.purpose,g.user_id FROM generation_usage g WHERE {SCOPE} GROUP BY 1,2,3) SELECT FALSE,model,COUNT(DISTINCT user_id) FROM used GROUP BY model UNION ALL SELECT TRUE,purpose,COUNT(DISTINCT user_id) FROM used GROUP BY purpose UNION ALL SELECT NULL,NULL,COUNT(DISTINCT user_id) FROM used");
+    let rows = scoped::<(Option<bool>, Option<String>, i64)>(&sql, start, None, group, model)
         .fetch_all(pool)
         .await?;
-    let limited: Vec<Value> = named
+    let mut out = PeopleCounts {
+        all: 0,
+        of: HashMap::new(),
+    };
+    for (purpose, name, people) in rows {
+        match purpose {
+            Some(purpose) => {
+                out.of.insert((purpose, name), people);
+            }
+            None => out.all = people,
+        }
+    }
+    Ok(out)
+}
+/// How many people used Chat in each bucket that has requests.
+async fn people_by_bucket(
+    pool: &PgPool,
+    span: Span,
+    group: Option<Uuid>,
+    model: Option<&str>,
+) -> Result<HashMap<i32, i64>, sqlx::Error> {
+    let sql = format!("SELECT bucket,COUNT(*) FROM (SELECT {} AS bucket,g.user_id FROM generation_usage g WHERE {SCOPE} GROUP BY 1,2) used GROUP BY bucket", span.bucket_sql());
+    let rows = scoped::<(i32, i64)>(&sql, span.start, None, group, model)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+/// Every bucket with requests, oldest first.
+fn series_of(cells: &[Cell], people: &HashMap<i32, i64>, span: Span) -> Vec<Bucket> {
+    let mut by_bucket: BTreeMap<i32, Counts> = BTreeMap::new();
+    for cell in cells {
+        by_bucket.entry(cell.bucket).or_default().add(&cell.counts);
+    }
+    by_bucket
         .into_iter()
-        .map(|(id, username, display_name)| json!({"id": id, "username": username, "displayName": display_name, "atLimit": at_limit.contains(&id), "today": today_of.get(&id)}))
-        .collect();
-    let mix = crate::insights::usage_mix(pool, start, query.group, model.as_deref()).await?;
-    Ok(Json(json!({
-        "days": days, "group": query.group, "model": model, "timezone": "UTC", "quotaBasis": QUOTA_BASIS,
-        "start": start, "groups": groups.iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>(),
-        "models": choices, "totals": totals, "previous": previous, "series": series, "byModel": models,
-        "byPurpose": purposes, "people": people, "hasMore": has_more,
-        "limits": resolved(defaults, json!({}))?, "overrides": overrides.len(),
-        "atLimit": at_limit.len(), "nearLimit": near_limit.len(), "limited": limited, "mix": mix,
-    })))
+        .map(|(bucket, counts)| Bucket {
+            at: span.name(bucket),
+            totals: Totals {
+                counts,
+                people: people.get(&bucket).copied().unwrap_or_default(),
+            },
+        })
+        .collect()
+}
+/// The people in scope who used the most tokens, most first, narrowed to a search.
+async fn heaviest(
+    pool: &PgPool,
+    start: DateTime<Utc>,
+    group: Option<Uuid>,
+    model: Option<&str>,
+    search: &str,
+    limit: i64,
+) -> Result<Vec<Heavy>, sqlx::Error> {
+    let sql = format!("SELECT u.id,u.username,u.display_name,u.enabled,MAX(g.created_at) AS last_active,{AGGREGATES} FROM generation_usage g JOIN users u ON u.id=g.user_id WHERE {SCOPE} AND ($5='' OR strpos(lower(u.username),lower($5))>0 OR strpos(lower(u.display_name),lower($5))>0) GROUP BY u.id ORDER BY COALESCE(SUM(g.total_tokens),0) DESC,COUNT(*) DESC,u.username LIMIT $6");
+    scoped::<Heavy>(&sql, start, None, group, model)
+        .bind(search)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+}
+#[derive(FromRow)]
+struct PersonCell {
+    user_id: Uuid,
+    bucket: i32,
+    #[sqlx(flatten)]
+    counts: Counts,
+}
+/// What each of these people used, bucket by bucket. Only the people on the page are read,
+/// however many others used Chat.
+async fn person_lines(
+    pool: &PgPool,
+    span: Span,
+    group: Option<Uuid>,
+    model: Option<&str>,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, Line>, ApiError> {
+    let sql = format!("SELECT g.user_id,{} AS bucket,{AGGREGATES} FROM generation_usage g WHERE {SCOPE} AND g.user_id=ANY($5) GROUP BY 1,2", span.bucket_sql());
+    let cells = scoped::<PersonCell>(&sql, span.start, None, group, model)
+        .bind(ids)
+        .fetch_all(pool)
+        .await?;
+    let mut lines: HashMap<Uuid, Line> = HashMap::new();
+    for cell in cells {
+        lines
+            .entry(cell.user_id)
+            .or_insert_with(|| Line::new(span.buckets()))
+            .add(cell.bucket, &cell.counts);
+    }
+    Ok(lines)
+}
+/// One model failing at one purpose.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Problem {
+    model: Option<String>,
+    purpose: String,
+    errors: i64,
+    /// All the model's requests in the period, for any purpose.
+    requests: i64,
+    last_at: Option<DateTime<Utc>>,
+}
+const OVERVIEW_PROBLEMS: usize = 5;
+/// The models and purposes with the most failures in the period, most first.
+fn problems(cells: &[Cell], models: &[Group]) -> Vec<Problem> {
+    let mut failed: HashMap<(Option<&str>, &str), Problem> = HashMap::new();
+    for cell in cells.iter().filter(|cell| cell.counts.errors > 0) {
+        let problem = failed
+            .entry((cell.model.as_deref(), &cell.purpose))
+            .or_insert_with(|| Problem {
+                model: cell.model.clone(),
+                purpose: cell.purpose.clone(),
+                errors: 0,
+                requests: models
+                    .iter()
+                    .find(|g| g.name == cell.model)
+                    .map_or(0, |g| g.counts.requests),
+                last_at: None,
+            });
+        problem.errors += cell.counts.errors;
+        problem.last_at = problem.last_at.max(cell.last_error);
+    }
+    let mut out: Vec<Problem> = failed.into_values().collect();
+    out.sort_by(|a, b| {
+        (b.errors, b.last_at, &a.model, &a.purpose)
+            .cmp(&(a.errors, a.last_at, &b.model, &b.purpose))
+    });
+    out.truncate(OVERVIEW_PROBLEMS);
+    out
+}
+/// Today's use against each person's own daily allowance, for everyone in the group who
+/// used Chat today, whatever the model filter.
+struct Allowances {
+    defaults: Value,
+    overrides: HashMap<Uuid, Value>,
+    today: HashMap<Uuid, Value>,
+    at_limit: Vec<Uuid>,
+    near_limit: Vec<Uuid>,
+}
+impl Allowances {
+    async fn load(pool: &PgPool, group: Option<Uuid>) -> Result<Self, ApiError> {
+        // Tokens as admission counts them: reported, or estimated when a provider did not say.
+        let today_sql = format!("SELECT t.user_id,t.requests,t.charged,t.reserved_tokens FROM (SELECT g.user_id,COALESCE(SUM(COALESCE(g.charged_tokens,g.total_tokens)),0)::bigint AS charged,{AGGREGATES} FROM generation_usage g WHERE {SCOPE} GROUP BY g.user_id) t");
+        let today = Span::new(1, Utc::now()).start;
+        let (used_today, overrides, defaults) = tokio::try_join!(
+            scoped::<(Uuid, i64, i64, i64)>(&today_sql, today, None, group, None).fetch_all(pool),
+            sqlx::query_as::<_, (Uuid, Value)>("SELECT user_id,limits FROM user_limit_overrides")
+                .fetch_all(pool),
+            sqlx::query_scalar::<_, Value>("SELECT limits FROM site_limits WHERE id=TRUE")
+                .fetch_one(pool)
+        )?;
+        let mut all = Self {
+            defaults,
+            overrides: overrides.into_iter().collect(),
+            today: HashMap::new(),
+            at_limit: Vec::new(),
+            near_limit: Vec::new(),
+        };
+        for (id, requests, tokens, reserved) in used_today {
+            let limits = all.limits_of(&id)?;
+            let fraction = [
+                limits.daily_requests.map(|l| requests as f64 / l as f64),
+                limits
+                    .daily_tokens
+                    .map(|l| (tokens + reserved) as f64 / l as f64),
+            ]
+            .into_iter()
+            .flatten()
+            .fold(0.0, f64::max);
+            if fraction >= 1.0 {
+                all.at_limit.push(id);
+            } else if fraction >= NEAR_LIMIT {
+                all.near_limit.push(id);
+            }
+            all.today.insert(id, json!({"requests": requests, "totalTokens": tokens, "reservedTokens": reserved, "fraction": fraction}));
+        }
+        Ok(all)
+    }
+    fn limits_of(&self, id: &Uuid) -> Result<Limits, ApiError> {
+        resolved(
+            self.defaults.clone(),
+            self.overrides.get(id).cloned().unwrap_or_else(|| json!({})),
+        )
+    }
+    fn today_of(&self, id: &Uuid) -> Value {
+        self.today.get(id).cloned().unwrap_or_else(
+            || json!({"requests": 0, "totalTokens": 0, "reservedTokens": 0, "fraction": 0.0}),
+        )
+    }
+    /// The people at or near a daily limit, by name.
+    async fn limited(&self, pool: &PgPool) -> Result<Vec<Value>, ApiError> {
+        let named: Vec<(Uuid, String, String)> = sqlx::query_as("SELECT id,username,display_name FROM users WHERE id=ANY($1) ORDER BY display_name,username")
+            .bind(self.at_limit.iter().chain(&self.near_limit).copied().collect::<Vec<_>>())
+            .fetch_all(pool)
+            .await?;
+        Ok(named
+            .into_iter()
+            .map(|(id, username, display_name)| json!({"id": id, "username": username, "displayName": display_name, "atLimit": self.at_limit.contains(&id), "today": self.today.get(&id)}))
+            .collect())
+    }
 }
 async fn limit_document(pool: &PgPool) -> Result<Value, ApiError> {
     let defaults: Value = sqlx::query_scalar("SELECT limits FROM site_limits WHERE id=TRUE")
@@ -966,4 +1494,139 @@ async fn health(
     Ok(Json(
         json!({"application":"obleth-chat","version":env!("CARGO_PKG_VERSION"),"about":about,"database":{"ready":db,"poolSize":state.store.pool.size(),"idleConnections":state.store.pool.num_idle()},"gateway":{"configured":state.gateway.is_some()},"oidc":{"configured":state.auth.oidc_enabled()},"client":client,"streams":{"activeOnReplica":state.metrics.streams.get(),"availableOnReplica":state.slots.available_permits()},"workspaces":{"enabled":state.sandboxes.is_some(),"namespace":state.sandboxes.as_ref().map(|sb| sb.config().namespace.clone()),"browser":state.browsers.is_some(),"off":state.workspaces_off},"shuttingDown":state.shutdown.is_cancelled(),"metricsPath":"/metrics","readinessPath":"/readyz","scope":"Current application replica; gateway readiness is checked when discovering models."}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(hour: u32) -> DateTime<Utc> {
+        chrono::NaiveDate::from_ymd_opt(2026, 11, 20)
+            .unwrap()
+            .and_hms_opt(hour, 30, 0)
+            .unwrap()
+            .and_utc()
+    }
+    /// One cell: tokens for one request, failed when `error` is set.
+    fn cell(bucket: i32, model: Option<&str>, purpose: &str, tokens: i64, error: bool) -> Cell {
+        Cell {
+            bucket,
+            model: model.map(str::to_owned),
+            purpose: purpose.into(),
+            last_error: error.then(|| at(bucket as u32)),
+            counts: Counts {
+                requests: 1,
+                total_tokens: tokens,
+                errors: i64::from(error),
+                ..Counts::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_span_starts_at_midnight_and_counts_its_buckets() {
+        let day = Span::new(1, at(13));
+        assert_eq!((day.step(), day.buckets()), ("hour", 24));
+        assert_eq!(day.name(7), "2026-11-20T07");
+        assert_eq!(day.start.to_rfc3339(), "2026-11-20T00:00:00+00:00");
+        let month = Span::new(30, at(13));
+        assert_eq!((month.step(), month.buckets()), ("day", 30));
+        assert_eq!(month.name(12), "2026-11-03");
+        assert_eq!(month.start.to_rfc3339(), "2026-10-22T00:00:00+00:00");
+    }
+
+    #[test]
+    fn a_split_names_five_and_folds_the_rest() {
+        let span = Span::new(7, at(13));
+        let mut cells: Vec<Cell> = ["a", "b", "c", "d"]
+            .iter()
+            .enumerate()
+            .map(|(i, m)| cell(i as i32, Some(m), "chat", 100 - i as i64, false))
+            .collect();
+        // Records without a model are one of the five here, and no folded rest.
+        cells.push(cell(6, None, "chat", 1000, false));
+        let models = by_model_of(&cells, span);
+        let five = split_groups(&models, &all_of(&cells, span));
+        assert_eq!(five.len(), 5);
+        assert_eq!((five[0].name.as_deref(), five[0].other), (None, None));
+        assert_eq!(five[0].line.tokens, [0, 0, 0, 0, 0, 0, 1000]);
+
+        cells.push(cell(2, Some("e"), "chat", 7, true));
+        cells.push(cell(3, Some("f"), "chat", 5, false));
+        let models = by_model_of(&cells, span);
+        let all = all_of(&cells, span);
+        let six = split_groups(&models, &all);
+        assert_eq!(six.len(), 6);
+        assert_eq!((six[5].name.as_deref(), six[5].other), (None, Some(2)));
+        assert_eq!(six[5].line.tokens, [0, 0, 7, 5, 0, 0, 0]);
+        assert_eq!(six[5].line.errors, [0, 0, 1, 0, 0, 0, 0]);
+        for bucket in 0..7 {
+            let sum: i64 = six.iter().map(|part| part.line.tokens[bucket]).sum();
+            assert_eq!(sum, all.tokens[bucket], "the parts add up to the whole");
+        }
+        assert!(split_groups(&[], &Line::new(7)).is_empty());
+    }
+
+    #[test]
+    fn the_folded_rest_is_never_negative() {
+        let line = |n: i64| Line {
+            tokens: vec![n],
+            requests: vec![n],
+            errors: vec![n],
+        };
+        // A person's request arrived after the period was added up.
+        let out = split(vec![(Some("Ann".into()), line(9))], 3, line(4));
+        assert_eq!(out[1].other, Some(2));
+        assert_eq!(out[1].line, line(0));
+    }
+
+    #[test]
+    fn groups_order_by_tokens_then_requests_then_name() {
+        let span = Span::new(1, at(13));
+        let cells = [
+            cell(0, None, "chat", 5, false),
+            cell(0, Some("b"), "chat", 5, false),
+            cell(0, Some("a"), "chat", 5, false),
+            cell(1, Some("z"), "chat", 2, false),
+            cell(2, Some("z"), "chat", 3, false),
+        ];
+        let names: Vec<_> = by_model_of(&cells, span)
+            .into_iter()
+            .map(|g| g.name)
+            .collect();
+        assert_eq!(
+            names,
+            [Some("z".into()), Some("a".into()), Some("b".into()), None]
+        );
+    }
+
+    #[test]
+    fn problems_count_failures_against_all_the_models_requests() {
+        let span = Span::new(1, at(13));
+        let mut cells = vec![
+            cell(1, Some("a"), "follow_up", 0, true),
+            cell(4, Some("a"), "follow_up", 0, true),
+            cell(5, Some("a"), "chat", 10, false),
+            cell(6, Some("b"), "chat", 0, true),
+            cell(7, None, "chat", 0, true),
+        ];
+        let found = problems(&cells, &by_model_of(&cells, span));
+        assert_eq!(found.len(), 3);
+        assert_eq!(
+            found[0],
+            Problem {
+                model: Some("a".into()),
+                purpose: "follow_up".into(),
+                errors: 2,
+                requests: 3,
+                last_at: Some(at(4)),
+            }
+        );
+        // Then the latest.
+        assert_eq!(found[1].model, None);
+        for name in ["c", "d", "e", "f"] {
+            cells.push(cell(2, Some(name), "chat", 0, true));
+        }
+        assert_eq!(problems(&cells, &by_model_of(&cells, span)).len(), 5);
+    }
 }

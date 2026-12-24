@@ -1058,3 +1058,17 @@ async fn settings_and_choices_are_saved_and_checked() {
     }
     db.close().await;
 }
+
+#[test]
+fn a_renamed_time_zone_is_found_under_todays_name() {
+    let known: HashSet<String> = ["UTC", "Asia/Kolkata", "Europe/Kyiv", "Europe/Kiev"]
+        .map(str::to_owned)
+        .into();
+    let found = |zone: &str| zone_among(&known, zone);
+    assert_eq!(found("Asia/Kolkata").as_deref(), Some("Asia/Kolkata"));
+    assert_eq!(found("Asia/Calcutta").as_deref(), Some("Asia/Kolkata"));
+    // A name the server still has is kept.
+    assert_eq!(found("Europe/Kiev").as_deref(), Some("Europe/Kiev"));
+    assert_eq!(found("Asia/Saigon"), None, "the new name is missing too");
+    assert_eq!(found("Mars/Olympus"), None);
+}

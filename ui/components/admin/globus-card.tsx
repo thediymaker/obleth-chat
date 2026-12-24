@@ -9,12 +9,11 @@ import { useQueryClient } from "@tanstack/react-query";
 import { TriangleAlert } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { CopyField, DangerButton, FormActions, FormError, Note, Section, TextField, useConfirm, useSubmit } from "@/components/manage/kit";
+import { CopyField, DangerButton, DetailRow, FormError, Note, SaveRow, Section, TextField, useConfirm, useSubmit } from "@/components/manage/kit";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 import { count } from "@/lib/format";
 import { type GlobusView, globusKey, useGlobus } from "@/lib/globus";
-import { useAnchor } from "./github-card";
 
 /** The administrator's form: the app's client ID and secret, and the address to register. */
 function AppForm({ view, onDone }: { view: GlobusView; onDone?: () => void }) {
@@ -56,7 +55,7 @@ function AppForm({ view, onDone }: { view: GlobusView; onDone?: () => void }) {
         className="max-w-md"
       />
       <FormError message={error} />
-      <FormActions>
+      <SaveRow>
         {onDone && (
           <Button type="button" variant="ghost" onClick={onDone}>
             Cancel
@@ -65,7 +64,7 @@ function AppForm({ view, onDone }: { view: GlobusView; onDone?: () => void }) {
         <Button type="submit" disabled={busy}>
           {view.configured ? "Save" : "Set up Globus"}
         </Button>
-      </FormActions>
+      </SaveRow>
     </form>
   );
 }
@@ -76,7 +75,6 @@ export function GlobusSetupCard() {
   const queries = useQueryClient();
   const confirm = useConfirm();
   const [changing, setChanging] = useState(false);
-  const anchor = useAnchor("globus", !!view);
   if (!view) return null;
   const remove = () =>
     confirm.ask({
@@ -90,16 +88,21 @@ export function GlobusSetupCard() {
       },
     });
   return (
-    <div ref={anchor} data-card="globus" className="scroll-mt-4">
+    <div data-card="globus">
       <Section title="Globus" description="Lets people move data between storage systems with Globus from their chats. Each person connects their own Globus account under Settings › Connections; everything runs as them.">
         {confirm.element}
         {!view.configured || changing ? (
           <AppForm view={view} onDone={view.configured ? () => setChanging(false) : undefined} />
         ) : (
           <div className="grid gap-3">
-            <Note>
-              Client ID <code className="font-mono break-all text-foreground">{view.clientId}</code> · {count(view.people ?? 0, "person", "people")} connected
-            </Note>
+            <div className="border-t border-line-soft">
+              <DetailRow label="Client ID">
+                <code className="font-mono text-sm" title={view.clientId}>
+                  {view.clientId}
+                </code>
+              </DetailRow>
+              <DetailRow label="Sign-ins">{count(view.people ?? 0, "person", "people")} connected</DetailRow>
+            </div>
             {view.redirectUri && <CopyField id="globus-redirect" label="Redirect address" value={view.redirectUri} done="Redirect address copied" help="Registered with the app at Globus, exactly as written." />}
             <div className="flex flex-wrap gap-1.5">
               <Button size="xs" variant="outline" onClick={() => setChanging(true)}>

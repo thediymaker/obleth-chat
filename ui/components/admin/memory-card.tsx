@@ -5,7 +5,7 @@
 // memories. Endpoint in api/src/memory.rs.
 
 import { toast } from "sonner";
-import { CheckField, FormActions, FormError, Note, Pill, Section, TextField, useSubmit } from "@/components/manage/kit";
+import { FormError, Note, SaveRow, Section, SwitchRow, TextField, useSubmit } from "@/components/manage/kit";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 import { useModels } from "@/lib/queries";
@@ -40,11 +40,10 @@ export function MemoryCard({ memory: m, onSaved }: { memory: MemorySettings; onS
     <Section
       title="Memory"
       description="Chat learns lasting things about each person from their chats, such as their role, projects, tools and how they like answers, and gives later chats the ones that fit. Each person sees, changes and deletes their own memories on the Memory page, and can turn memory off. Temporary chats are never read."
-      actions={<Pill tone={m.enabled ? "accent" : ""}>{m.enabled ? "On" : "Off"}</Pill>}
     >
-      <form onSubmit={onSubmit} className="grid gap-4">
-        <CheckField id="memory-enabled" label="Turn on memory" defaultChecked={m.enabled} disabled={!m.gateway} description={m.gateway ? undefined : "Memory asks models through the gateway; connect one first."} />
-        <CheckField
+      <form onSubmit={onSubmit} className="grid gap-3">
+        <SwitchRow id="memory-enabled" label="Turn on memory" defaultChecked={m.enabled} disabled={!m.gateway} description={m.gateway ? undefined : "Memory asks models through the gateway; connect one first."} />
+        <SwitchRow
           id="memory-default-on"
           label="On for people who haven't chosen"
           defaultChecked={m.defaultOn}
@@ -74,11 +73,11 @@ export function MemoryCard({ memory: m, onSaved }: { memory: MemorySettings; onS
           {m.memories} {m.memories === 1 ? "memory" : "memories"} kept for {m.people} {m.people === 1 ? "person" : "people"}.
         </Note>
         <FormError message={error} />
-        <FormActions>
+        <SaveRow>
           <Button type="submit" disabled={busy}>
             Save
           </Button>
-        </FormActions>
+        </SaveRow>
       </form>
     </Section>
   );

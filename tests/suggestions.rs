@@ -208,6 +208,49 @@ async fn generated_once_with_same_model_private_context_and_actual_usage(pool: P
     server.abort();
 }
 
+/// A question such as "done" does not say which language the person writes in, so the
+/// model also sees what they asked before, and questions in a writing system the chat
+/// never used are not shown.
+#[sqlx::test(migrations = "./migrations")]
+async fn earlier_questions_say_the_language_and_another_one_is_not_shown(pool: PgPool) {
+    let (state, fake, server) = fixture(&pool, Duration::from_millis(10)).await;
+    let (user, conversation, _) = seed(&pool).await;
+    let (question, answer) = (Uuid::new_v4(), Uuid::new_v4());
+    let listing = format!(
+        "Here is the folder:\n{}\nAnything else to look at?",
+        "├── slurm.out\n".repeat(600)
+    );
+    sqlx::query("INSERT INTO messages(id,conversation_id,ordinal,role,content,status)VALUES($1,$2,2,'user','done','completed')").bind(question).bind(conversation).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO messages(id,conversation_id,ordinal,role,content,status,settings,parent_message_id,generation_id)VALUES($1,$2,3,'assistant',$5,'completed','{\"model\":\"test-model\"}',$3,$4)").bind(answer).bind(conversation).bind(question).bind(Uuid::new_v4()).bind(&listing).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE conversations SET selected_leaf_id=$2 WHERE id=$1")
+        .bind(conversation)
+        .bind(answer)
+        .execute(&pool)
+        .await
+        .unwrap();
+    *fake.reply.lock().unwrap() = json!([
+        "어떤 폴더 안에 어떤 파일이 있는지 자세히 보고 싶어요",
+        "특정 폴더의 용량을 확인하려면 어떻게 해야 하나요",
+        "가상환경을 만드는 방법을 알려주세요"
+    ])
+    .to_string();
+    assert!(suggestions::schedule(state, user, conversation, answer, "test-model".into()).await);
+    assert_eq!(result(&pool, answer).await, ("error".into(), json!([])));
+    {
+        let seen = fake.seen.lock().unwrap();
+        let sent: Value =
+            serde_json::from_str(seen[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(sent["userQuestion"], "done");
+        assert_eq!(sent["earlierQuestions"], json!(["Explain loops"]));
+        // Both ends of a long answer, so its own sentences are among them.
+        let answer = sent["assistantAnswer"].as_str().unwrap();
+        assert!(answer.starts_with("Here is the folder"), "{answer}");
+        assert!(answer.ends_with("Anything else to look at?"), "{answer}");
+        assert!(answer.chars().count() < 4100);
+    }
+    server.abort();
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn ownership_latest_selection_and_current_model_policy_are_enforced(pool: PgPool) {
     let (state, fake, server) = fixture(&pool, Duration::from_millis(200)).await;

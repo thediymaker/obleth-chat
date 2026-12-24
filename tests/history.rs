@@ -520,3 +520,57 @@ async fn the_list_says_which_chats_are_working_and_which_wait_for_an_answer(pool
     .unwrap();
     assert_eq!(flags(busy.id).await, (false, false, None));
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn search_finds_words_with_a_separator_inside(pool: PgPool) {
+    let alice = user(&pool).await;
+    let s = Store::new(pool.clone());
+    let both = s.create(alice, "One", "fixture").await.unwrap();
+    exchange(
+        &s,
+        alice,
+        both.id,
+        "the solar wind with gpt-oss",
+        "connection refused in run_experiment",
+    )
+    .await;
+    let other = s.create(alice, "Two", "fixture").await.unwrap();
+    exchange(
+        &s,
+        alice,
+        other.id,
+        "the solar wind",
+        "gpt and oss apart, run",
+    )
+    .await;
+    let ids = |query: &str| {
+        let query = query.to_owned();
+        let s = &s;
+        async move {
+            let q = serde_json::from_value(json!({"query":query})).unwrap();
+            let page = s.history(alice, q).await.unwrap();
+            let mut ids: Vec<Uuid> = page.conversations.iter().map(|c| c.id).collect();
+            ids.sort();
+            ids
+        }
+    };
+    let mut all = vec![both.id, other.id];
+    all.sort();
+    for query in [
+        "gpt-oss",
+        "run_experiment",
+        "\"solar wind\" gpt-oss",
+        "\"connection refused\" run_experiment",
+        "run_experiment refused",
+    ] {
+        assert_eq!(ids(query).await, [both.id], "{query}");
+    }
+    assert_eq!(ids("\"solar wind\"").await, all);
+    // Every message is judged on its own.
+    for query in ["\"solar wind\" -gpt-oss", "solar -gpt-oss"] {
+        assert_eq!(ids(query).await, [other.id], "{query}");
+    }
+    assert!(ids("\"connection refused\" -run_experiment")
+        .await
+        .is_empty());
+}

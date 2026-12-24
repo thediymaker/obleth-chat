@@ -359,19 +359,28 @@ async fn worker<S: Shell>(
     board: &Board,
     progress: &mpsc::UnboundedSender<Value>,
 ) -> Result<String, String> {
-    let permit = RUNNING
-        .acquire()
-        .await
-        .map_err(|_| "Workers are shutting down".to_string())?;
+    // Waiting for room has an end of its own, so the reports of the workers that did
+    // run always reach the model.
+    let permit = match tokio::time::timeout(TIMEOUT, RUNNING.acquire()).await {
+        Ok(permit) => permit.map_err(|_| "Workers are shutting down".to_string())?,
+        Err(_) => {
+            let full = "No room for this worker: the server is busy with other workers. Try again later, or do this part yourself.";
+            update(board, progress, i, |a| {
+                a["status"] = json!("error");
+                a["doing"] = json!("No room to start");
+            });
+            return Err(full.into());
+        }
+    };
     update(board, progress, i, |a| {
         a["status"] = json!("running");
         a["doing"] = json!("Starting");
     });
-    let mut usage = json!({});
+    let mut spent = Spent::default();
     let generation = Uuid::new_v4();
     let result = match reserve(ctx, generation, model, task).await {
         Ok(resolved) => {
-            let work = steps(ctx, i, task, &resolved, board, progress, &mut usage);
+            let work = steps(ctx, i, task, &resolved, board, progress, &mut spent);
             let result = tokio::time::timeout(TIMEOUT, work)
                 .await
                 .unwrap_or_else(|_| {
@@ -380,7 +389,9 @@ async fn worker<S: Shell>(
                         TIMEOUT.as_secs() / 60
                     ))
                 });
-            settle(ctx.pool, generation, &usage, result.is_ok()).await;
+            // The request the time ran out on counts as well.
+            spent.end();
+            settle(ctx.pool, generation, &spent, result.is_ok()).await;
             result
         }
         Err(e) => Err(e),
@@ -389,7 +400,7 @@ async fn worker<S: Shell>(
     if let Err(e) = &result {
         tracing::warn!(model, conversation = %ctx.conversation, error = %e, "a worker failed");
     }
-    let tokens = usage["total_tokens"].as_i64();
+    let tokens = spent.usage["total_tokens"].as_i64();
     update(board, progress, i, |a| {
         a["tokens"] = json!(tokens);
         match &result {
@@ -447,14 +458,55 @@ async fn reserve<S: Shell>(
     Ok(resolved)
 }
 
-async fn settle(pool: &PgPool, generation: Uuid, usage: &Value, ok: bool) {
+/// What a worker's requests used, however they ended: the usage reported, and the size
+/// of the requests that never reported any, which are charged by an estimate.
+struct Spent {
+    usage: Value,
+    silent_bytes: u64,
+    /// The request being answered: its size, and the usage its stream reported so far.
+    open: Option<(usize, Option<Value>)>,
+}
+
+impl Default for Spent {
+    fn default() -> Self {
+        Self {
+            usage: json!({}),
+            silent_bytes: 0,
+            open: None,
+        }
+    }
+}
+
+impl Spent {
+    /// A request of `bytes` was accepted.
+    fn begin(&mut self, bytes: usize) {
+        self.end();
+        self.open = Some((bytes, None));
+    }
+    fn reported(&mut self, usage: &Value) {
+        if let Some((_, reported)) = &mut self.open {
+            *reported = Some(usage.clone());
+        }
+    }
+    fn end(&mut self) {
+        match self.open.take() {
+            Some((_, Some(usage))) => gateway::add_usage(&mut self.usage, &usage),
+            Some((bytes, None)) => self.silent_bytes += bytes as u64,
+            None => {}
+        }
+    }
+}
+
+async fn settle(pool: &PgPool, generation: Uuid, spent: &Spent, ok: bool) {
     let saved: Result<(), ApiError> = async {
         let mut tx = pool.begin().await?;
-        operations::finish_in(
+        operations::finish_with_output_in(
             &mut tx,
             generation,
-            Some(usage),
+            Some(&spent.usage),
             if ok { "completed" } else { "error" },
+            None,
+            operations::Silent::Bytes(spent.silent_bytes),
         )
         .await?;
         tx.commit().await?;
@@ -474,7 +526,7 @@ async fn steps<S: Shell>(
     resolved: &models::ResolvedRequest,
     board: &Board,
     progress: &mpsc::UnboundedSender<Value>,
-    usage: &mut Value,
+    spent: &mut Spent,
 ) -> Result<String, String> {
     let brief = if ctx.note.is_empty() {
         task.task.clone()
@@ -506,13 +558,11 @@ async fn steps<S: Shell>(
         if resolved.capabilities.supports_reasoning != Some(false) {
             payload["reasoning_effort"] = json!("low");
         }
-        let (content, calls, reported) = request(ctx, &payload).await?;
-        if let Some(reported) = reported {
-            gateway::add_usage(usage, &reported);
-        }
+        let (content, calls) = request(ctx, &payload, spent).await?;
+        spent.end();
         update(board, progress, i, |a| {
             a["steps"] = json!(step);
-            a["tokens"] = usage["total_tokens"].clone();
+            a["tokens"] = spent.usage["total_tokens"].clone();
         });
         if calls.is_empty() || last {
             let report = content.trim();
@@ -547,20 +597,23 @@ async fn steps<S: Shell>(
     Err("It used all its steps without a report".into())
 }
 
-/// One request to the gateway: the streamed text, the tool calls and the usage.
+/// One request to the gateway: the streamed text and the tool calls. What it used goes
+/// into `spent` as it is reported.
 async fn request<S: Shell>(
     ctx: &Ctx<'_, S>,
     payload: &Value,
-) -> Result<(String, Vec<ToolCall>, Option<Value>), String> {
+    spent: &mut Spent,
+) -> Result<(String, Vec<ToolCall>), String> {
     let response = ctx
         .gateway
         .chat(ctx.user, ctx.conversation, payload)
         .await
         .map_err(|e| format!("The worker model did not answer: {}", e.1))?;
+    // Counted from when the model took it: a refused request used nothing.
+    spent.begin(payload.to_string().len());
     let mut stream = response.bytes_stream();
     let mut decoder = Decoder::default();
-    let (mut content, mut calls, mut usage, mut bytes) =
-        (String::new(), Vec::<ToolCall>::new(), None, 0usize);
+    let (mut content, mut calls, mut bytes) = (String::new(), Vec::<ToolCall>::new(), 0usize);
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|_| "The worker's stream broke off".to_string())?;
         bytes += chunk.len();
@@ -573,7 +626,7 @@ async fn request<S: Shell>(
             .map_err(|_| "The worker's stream was invalid".to_string())?
         {
             let v = match event {
-                gateway::Event::Done => return Ok((content, calls, usage)),
+                gateway::Event::Done => return Ok((content, calls)),
                 gateway::Event::Failed { reason, .. } => {
                     return Err(match reason {
                         Some(reason) => format!("The worker model reported an error: {reason}"),
@@ -583,7 +636,7 @@ async fn request<S: Shell>(
                 gateway::Event::Chunk(v) => v,
             };
             if let Some(u) = gateway::usage_of(&v) {
-                usage = Some(u.clone());
+                spent.reported(u);
             }
             let Some(choice) = v.pointer("/choices/0") else {
                 continue;
@@ -807,6 +860,24 @@ mod tests {
         assert!(tasks(&json!({ "tasks": many })).is_err());
         let one = tasks(&json!({"tasks":[{"task":"Find where jobs are scheduled"}]})).unwrap();
         assert_eq!(one[0].title, "Find where jobs are scheduled");
+    }
+
+    #[test]
+    fn every_request_a_worker_made_is_counted() {
+        let used = |n: u64| json!({"prompt_tokens":n,"completion_tokens":1,"total_tokens":n + 1});
+        let mut spent = Spent::default();
+        spent.begin(4000);
+        spent.reported(&used(10));
+        spent.end();
+        // One that reports nothing, and one that broke off after it had reported.
+        spent.begin(8000);
+        spent.begin(100);
+        spent.reported(&used(20));
+        spent.reported(&used(30));
+        spent.end();
+        spent.end();
+        assert_eq!(spent.usage["total_tokens"], 42);
+        assert_eq!(spent.silent_bytes, 8000);
     }
 
     #[test]

@@ -57,6 +57,9 @@ export function PreviewOpener({ slug, path, query }: { slug: string; path: strin
           if (!stopped) window.location.replace(link.url);
           return;
         }
+        if (link.idle) {
+          throw new Error("No app is running in this workspace. Its owner can start it from their chat.");
+        }
         if (Date.now() - started > GIVE_UP_MS) {
           throw new Error("The app did not start. Its owner can open it from their chat to see what went wrong.");
         }

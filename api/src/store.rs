@@ -243,6 +243,10 @@ pub struct Turn {
     pub messages: Vec<Message>,
 }
 
+/// In the usage handed to `finish_turn_detailed`: how many of the turn's requests
+/// reported none. It is counted and left out of what is stored.
+pub(crate) const UNMEASURED: &str = "unmeasured_requests";
+
 impl Store {
     pub fn new(pool: PgPool) -> Self {
         Self {
@@ -1028,6 +1032,15 @@ impl Store {
         finish_reason: Option<&str>,
         error_message: Option<&str>,
     ) -> Result<(), ApiError> {
+        // How many requests reported no usage is for the settlement, not the reply.
+        let mut usage = usage;
+        let silent = usage
+            .as_mut()
+            .and_then(Value::as_object_mut)
+            .and_then(|u| u.remove(UNMEASURED))
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0);
+        let usage = usage.filter(|u| u.as_object().is_none_or(|u| !u.is_empty()));
         if finish_reason.is_some_and(|s| s.len() > 80)
             || error_message.is_some_and(|s| s.chars().count() > 1000)
         {
@@ -1067,6 +1080,7 @@ impl Store {
             usage.as_ref(),
             status,
             Some(content.len() + reasoning_content.len()),
+            crate::operations::Silent::Requests(silent),
         )
         .await?;
         sqlx::query(

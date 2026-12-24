@@ -52,6 +52,9 @@ struct FakeKube {
     on_list: Mutex<Option<(PgPool, String)>>,
     /// Answers 500 to everything, as an API server that is down.
     down: std::sync::atomic::AtomicBool,
+    /// Where commands run in the pod, on this machine: its /workspace and /tmp are
+    /// folders in here. Without one, the pod takes no commands.
+    home: Mutex<Option<PathBuf>>,
 }
 
 impl FakeKube {
@@ -161,6 +164,7 @@ async fn serve_kube(kube: Arc<FakeKube>) -> (String, PathBuf) {
                 },
             ),
         )
+        .route("/api/v1/namespaces/nowhere/pods/{name}/exec", get(fake_exec))
         .route(
             "/api/v1/namespaces/nowhere/pods",
             get(|State(kube): State<Arc<FakeKube>>| async move {
@@ -199,7 +203,10 @@ async fn serve_kube(kube: Arc<FakeKube>) -> (String, PathBuf) {
         )
         .route(
             "/api/v1/namespaces/nowhere/persistentvolumeclaims/{name}",
-            axum::routing::delete(
+            get(|Path(name): Path<String>| async move {
+                Json(json!({"metadata": {"name": name}}))
+            })
+            .delete(
                 |State(kube): State<Arc<FakeKube>>, Path(name): Path<String>| async move {
                     kube.volumes
                         .lock()
@@ -248,6 +255,53 @@ async fn serve_kube(kube: Arc<FakeKube>) -> (String, PathBuf) {
     };
     tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     (format!("https://{address}"), ca_file)
+}
+
+/// The pod's exec: runs the command here, with the pod's folders under `home`, over
+/// the cluster's channel protocol.
+async fn fake_exec(
+    State(kube): State<Arc<FakeKube>>,
+    uri: Uri,
+    upgrade: axum::extract::ws::WebSocketUpgrade,
+) -> axum::response::Response {
+    use axum::{extract::ws::Message, response::IntoResponse};
+    let Some(home) = kube.home.lock().unwrap().clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let at = home.display().to_string();
+    let argv: Vec<String> = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+        .filter(|(name, _)| name == "command")
+        .map(|(_, arg)| {
+            // In this order: `at` is under /tmp itself.
+            arg.replace("cd /tmp", &format!("cd {at}/tmp"))
+                .replace("/tmp/obleth-", &format!("{at}/tmp/obleth-"))
+                .replace("/workspace", &format!("{at}/workspace"))
+        })
+        .collect();
+    upgrade
+        .protocols(["v5.channel.k8s.io"])
+        .on_upgrade(move |mut socket| async move {
+            let output = tokio::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await
+                .unwrap();
+            let status = match output.status.code() {
+                Some(0) => json!({"status":"Success"}),
+                code => json!({"status":"Failure","reason":"NonZeroExitCode","details":{"causes":[
+                    {"reason":"ExitCode","message":code.unwrap_or(1).to_string()}]}}),
+            };
+            for (channel, data) in [
+                (1u8, output.stdout),
+                (2, output.stderr),
+                (3, status.to_string().into_bytes()),
+            ] {
+                let frame = [&[channel][..], &data].concat();
+                let _ = socket.send(Message::Binary(frame.into())).await;
+            }
+            let _ = socket.send(Message::Close(None)).await;
+        })
 }
 
 async fn app(pool: PgPool, preview_domain: Option<&str>) -> Router {
@@ -3008,4 +3062,247 @@ async fn the_preview_console_is_kept_for_the_owner_only(pool: PgPool) {
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert!(kept_console(&pool).await.is_empty());
+}
+
+/// A pod that runs commands in a folder of its own on this machine.
+fn running_pod(kube: &FakeKube) -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("workspace")).unwrap();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    *kube.home.lock().unwrap() = Some(home.path().into());
+    kube.set_pod(Some("127.0.0.1"));
+    home
+}
+
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+async fn project(sandboxes: &Sandboxes, pool: &PgPool) -> obleth_chat::sandbox::Sandbox {
+    let owner: Uuid = sqlx::query_scalar("SELECT owner_id FROM sandboxes WHERE slug=$1")
+        .bind(SLUG)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    sandboxes.viewable(SLUG, owner).await.unwrap().unwrap()
+}
+
+/// As the reconciler leaves an unused project: its server stopped, nothing shown.
+async fn sleep(sandboxes: &Sandboxes, pool: &PgPool) {
+    let sandbox = project(sandboxes, pool).await;
+    obleth_chat::sandbox::tools::stop_server(sandboxes, &sandbox).await;
+    sqlx::query("UPDATE sandboxes SET preview_port=NULL")
+        .execute(pool)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_server_the_model_started_comes_back_for_readers(pool: PgPool) {
+    use obleth_chat::sandbox::tools;
+    let kube = Arc::new(FakeKube::default());
+    let home = running_pod(&kube);
+    let (app, sandboxes) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
+    let admin = login(&app).await;
+    let reader = reader(&app, &admin).await;
+    let conversation = workspace(&pool, 3000, "running").await;
+    sleep(&sandboxes, &pool).await;
+    share_app(&app, &admin, conversation).await;
+
+    // Awake with nothing to run: the reader hears so at once.
+    let (status, link) = address_link(&app, &reader, "").await;
+    assert_eq!(status, StatusCode::OK, "{link}");
+    assert_eq!(
+        (&link["running"], &link["idle"]),
+        (&json!(false), &json!(true))
+    );
+
+    let port = free_port();
+    let run = |command: String| {
+        let (sandboxes, pool) = (sandboxes.clone(), pool.clone());
+        async move {
+            let sandbox = project(&sandboxes, &pool).await;
+            let args = json!({"command":command,"port":port}).to_string();
+            tools::run(&sandboxes, &sandbox, "start_server", &args).await
+        }
+    };
+    let started = run(format!("python3 -m http.server {port} --bind 127.0.0.1")).await;
+    assert!(started.ok, "{}", started.output);
+    let cookie = enter_shared(&app, &reader).await;
+    assert_eq!(status_of(&app, "/", &cookie).await, StatusCode::OK);
+
+    // After a sleep the reader's visit starts it again.
+    sleep(&sandboxes, &pool).await;
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    let (_, link) = address_link(&app, &reader, "").await;
+    assert_eq!(
+        (&link["running"], &link["idle"]),
+        (&json!(true), &json!(false))
+    );
+    assert_eq!(status_of(&app, "/", &cookie).await, StatusCode::OK);
+
+    // One that answered only after Chat had given up on it, or whose replica stopped,
+    // is found by the next visit instead of sending the reader round in circles.
+    sqlx::query("UPDATE sandboxes SET preview_port=NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, link) = address_link(&app, &reader, "").await;
+    assert_eq!(link["running"], true);
+    let shown: Option<i32> = sqlx::query_scalar("SELECT preview_port FROM sandboxes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(shown, Some(i32::from(port)));
+
+    // A notebook server, here a stand-in of that name, is the owner's alone.
+    let tool = home.path().join("workspace").join(SLUG).join("jupyter-lab");
+    std::fs::write(&tool, "import http.server, sys\nhttp.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), http.server.SimpleHTTPRequestHandler).serve_forever()\n").unwrap();
+    let started = run(format!("python3 ./jupyter-lab {port}")).await;
+    assert!(started.ok, "{}", started.output);
+    assert!(started.output.contains("only they can open it"));
+    assert_eq!(status_of(&app, "/", &cookie).await, StatusCode::NOT_FOUND);
+    let (status, _) = address_link(&app, &reader, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A command that ends at once is not kept.
+    let failed = run("echo no; exit 3".into()).await;
+    assert!(!failed.ok);
+    let kept: Option<String> = sqlx::query_scalar("SELECT server_command FROM sandboxes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, None);
+    sleep(&sandboxes, &pool).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_persons_console_reaches_the_model_and_not_the_steps_detail(pool: PgPool) {
+    use obleth_chat::sandbox::check;
+    let kube = Arc::new(FakeKube::default());
+    let _home = running_pod(&kube);
+    let (app, sandboxes) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
+    login(&app).await;
+    workspace(&pool, 3000, "running").await;
+    let sandbox = project(&sandboxes, &pool).await;
+    sqlx::query("INSERT INTO sandbox_consoles(sandbox_id,page,entries) VALUES($1,'p',$2)")
+        .bind(sandbox.id)
+        .bind(json!([{"page":"p","level":"log","text":"token=private-1","at":chrono::Utc::now()}]))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ctx = check::Ctx {
+        sb: &sandboxes,
+        sandbox: &sandbox,
+        browsers: None,
+        owner: sandbox.owner_id,
+        vision: false,
+    };
+    // With nothing running, and with an app but no browser.
+    for ok in [false, true] {
+        let checked = check::run(&ctx, "{}").await.outcome;
+        assert_eq!(checked.ok, ok, "{}", checked.output);
+        assert!(checked.output.contains("private-1"), "{}", checked.output);
+        assert!(!checked.detail.contains("private-1"), "{}", checked.detail);
+        let port = free_port();
+        let args = json!({"command":format!("python3 -m http.server {port}"),"port":port});
+        let started = obleth_chat::sandbox::tools::run(
+            &sandboxes,
+            &sandbox,
+            "start_server",
+            &args.to_string(),
+        )
+        .await;
+        assert!(started.ok, "{}", started.output);
+    }
+    sleep(&sandboxes, &pool).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn chats_waiting_for_a_pod_hear_of_its_failure_together(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    kube.set_pod(Some("127.0.0.1"));
+    kube.pods.lock().unwrap()[0]["status"] = json!({"phase": "Pending"});
+    let (app, sandboxes) = app_with(pool.clone(), Some(DOMAIN), Some(kube.clone())).await;
+    login(&app).await;
+    workspace(&pool, 3000, "stopped").await;
+    let sandbox = project(&sandboxes, &pool).await;
+    let fail = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        kube.pods.lock().unwrap()[0]["status"] = json!({"phase": "Failed"});
+    };
+    let started = std::time::Instant::now();
+    let (a, b, c, ()) = tokio::join!(
+        sandboxes.ensure_running(&sandbox),
+        sandboxes.ensure_running(&sandbox),
+        sandboxes.ensure_running(&sandbox),
+        fail,
+    );
+    for result in [a, b, c] {
+        assert!(result.unwrap_err().contains("exited"));
+    }
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn readers_visits_leave_slots_for_owners(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    let (app, _) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
+    let admin = login(&app).await;
+    let reader = reader(&app, &admin).await;
+    let slug = |n: usize| format!("sharedapp000000{n}");
+    for n in 0..5 {
+        let (owner, conversation, pod) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query("INSERT INTO users(id,username,display_name,role) VALUES($1,$2,'O','admin')")
+            .bind(owner)
+            .bind(format!("owner{n}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO conversations(id,owner_id,title,model,share_scope,share_preview) VALUES($1,$2,'S','m','signed_in',TRUE)")
+            .bind(conversation).bind(owner).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sandbox_pods(id,owner_id,slug,status) VALUES($1,$2,$3,'stopped')")
+            .bind(pod)
+            .bind(owner)
+            .bind(format!("sharedpod000000{n}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO sandboxes(id,conversation_id,owner_id,slug,pod_id,port) VALUES($1,$2,$3,$4,$5,3000)")
+            .bind(Uuid::new_v4()).bind(conversation).bind(owner).bind(slug(n)).bind(pod)
+            .execute(&pool).await.unwrap();
+    }
+    let open = |n: usize| {
+        let (app, path) = (app.clone(), format!("/api/previews/{}", slug(n)));
+        let request = req(&path, "localhost:8085", &reader, Some(json!({})));
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            (response.status(), text(response).await)
+        }
+    };
+    // Half of the eight slots, and the same app again as often as they like.
+    for n in [0, 1, 2, 3, 0] {
+        let (status, body) = open(n).await;
+        assert!(
+            status == StatusCode::OK || body.contains("could not start"),
+            "{status} {body}"
+        );
+    }
+    let (status, body) = open(4).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+
+    // A start that found every slot taken is tried again later, not given up on.
+    let full = "UPDATE sandbox_pods SET status='error',starting_since=NOW()-make_interval(secs=>$1), \
+        error_message='All workspace slots are in use right now. Try again in a few minutes.' WHERE slug='sharedpod0000000'";
+    // The earlier visits' starts have to have ended, or they write over this.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    sqlx::query(full).bind(1.0).execute(&pool).await.unwrap();
+    let (status, body) = open(0).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("slots are in use"), "{body}");
+    sqlx::query(full).bind(60.0).execute(&pool).await.unwrap();
+    let (status, body) = open(0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

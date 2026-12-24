@@ -48,3 +48,11 @@ test("a browser that keeps coming back stops here instead of looping", async () 
   expect(await screen.findByText(/blocking its cookie/)).toBeTruthy();
   expect(apiRequest).not.toHaveBeenCalled();
 });
+
+test("a workspace with no app says so at once instead of waiting", async () => {
+  apiRequest.mockResolvedValue({ ...link, running: false, idle: true });
+  render(<PreviewOpener slug="abc" path={null} query={null} />);
+  expect(await screen.findByText(/No app is running/)).toBeTruthy();
+  expect(apiRequest).toHaveBeenCalledTimes(1);
+  expect(fetchMock).not.toHaveBeenCalled();
+});

@@ -8,16 +8,29 @@ use super::{tools, Sandbox, Sandboxes};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 /// How long a looked-up release is trusted before it is looked up again.
 const FRESH: Duration = Duration::from_secs(6 * 3600);
+/// How long a lookup that found nothing is not tried again, so a workspace that cannot
+/// reach GitHub or nodejs.org does not wait for them at every write.
+const MISSED: Duration = Duration::from_secs(30 * 60);
+/// Names looked up for one file; the rest are left unchecked until the next write.
+const LOOKUPS: usize = 20;
 /// Files larger than this are not read for versions.
 const READ_LIMIT: usize = 256 * 1024;
 
-/// The newest major release per GitHub repository, and the Node.js LTS line under
-/// [`NODE`], shared by every workspace.
-static LATEST: LazyLock<Mutex<HashMap<String, (u64, Instant)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// What each person's pod found: the newest major release per GitHub repository, and
+/// the Node.js LTS line under [`NODE`]; `None` when it found nothing. Kept per pod,
+/// since the lookup runs in the pod, where its owner decides what `git` and `node`
+/// answer: what one person's pod says is never told to another.
+type Found = HashMap<String, (Option<u64>, Instant)>;
+static LATEST: LazyLock<Mutex<HashMap<Uuid, Found>>> = LazyLock::new(Mutex::default);
+
+/// Whether a remembered lookup still stands.
+fn stands((major, at): &(Option<u64>, Instant)) -> bool {
+    at.elapsed() < if major.is_some() { FRESH } else { MISSED }
+}
 const NODE: &str = "node";
 
 /// A version the file names, with how it appears there.
@@ -33,9 +46,9 @@ enum Named {
 const LOOKUP: &str = r#"export GIT_TERMINAL_PROMPT=0
 for key in "$@"; do
   if [ "$key" = node ]; then
-    node -e 'fetch("https://nodejs.org/dist/index.json",{signal:AbortSignal.timeout(10000)}).then(r=>r.json()).then(d=>{const v=d.find(x=>x.lts);if(v)console.log("node "+v.version)}).catch(()=>{})' &
+    node -e 'fetch("https://nodejs.org/dist/index.json",{signal:AbortSignal.timeout(8000)}).then(r=>r.json()).then(d=>{const v=d.find(x=>x.lts);if(v)console.log("node "+v.version)}).catch(()=>{})' &
   else
-    timeout 15 git ls-remote --tags --refs "https://github.com/$key" 2>/dev/null | sed "s#^#$key #" &
+    timeout 8 git ls-remote --tags --refs "https://github.com/$key" 2>/dev/null | sed "s#^#$key #" &
   fi
 done
 wait"#;
@@ -242,30 +255,39 @@ async fn latest(sb: &Sandboxes, sandbox: &Sandbox, named: &[Named]) -> HashMap<S
     wanted.dedup();
     let mut known = HashMap::new();
     {
-        let cache = LATEST.lock().unwrap();
-        wanted.retain(|key| match cache.get(key) {
-            Some((major, at)) if at.elapsed() < FRESH => {
-                known.insert(key.clone(), *major);
-                false
-            }
-            _ => true,
+        let mut cache = LATEST.lock().unwrap();
+        cache.retain(|_, found| {
+            found.retain(|_, entry| stands(entry));
+            !found.is_empty()
         });
+        if let Some(found) = cache.get(&sandbox.pod_id) {
+            wanted.retain(|key| match found.get(key) {
+                Some((major, _)) => {
+                    known.extend(major.map(|major| (key.clone(), major)));
+                    false
+                }
+                None => true,
+            });
+        }
     }
+    wanted.truncate(LOOKUPS);
     if wanted.is_empty() {
         return known;
     }
     let args: Vec<&str> = wanted.iter().map(String::as_str).collect();
-    let Ok((out, _, _)) =
-        tools::sh(sb, sandbox, LOOKUP, &args, None, Duration::from_secs(25)).await
-    else {
-        return known;
+    let looked_up = match tools::sh(sb, sandbox, LOOKUP, &args, None, Duration::from_secs(15)).await
+    {
+        Ok((out, _, _)) => parse_lookup(&out),
+        Err(_) => HashMap::new(),
     };
-    let looked_up = parse_lookup(&out);
     let now = Instant::now();
     let mut cache = LATEST.lock().unwrap();
-    for (key, major) in looked_up {
-        cache.insert(key.clone(), (major, now));
-        known.insert(key, major);
+    let found = cache.entry(sandbox.pod_id).or_default();
+    // Only what was asked for: the output is the pod's word.
+    for key in wanted {
+        let major = looked_up.get(&key).copied();
+        known.extend(major.map(|major| (key.clone(), major)));
+        found.insert(key, (major, now));
     }
     known
 }
@@ -322,6 +344,16 @@ fn stale(named: &[Named], latest: &HashMap<String, u64>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lookup_that_found_nothing_is_tried_again_sooner() {
+        let ago = |minutes: u64| Instant::now().checked_sub(Duration::from_secs(minutes * 60));
+        // A machine up for less than this has no such instant; nothing to check then.
+        if let (Some(recent), Some(older)) = (ago(29), ago(31)) {
+            assert!(stands(&(None, recent)) && !stands(&(None, older)));
+            assert!(stands(&(Some(7), older)));
+        }
+    }
 
     const WORKFLOW: &str = r#"name: Deploy
 on: push

@@ -51,7 +51,7 @@ describe("ProjectOffer", () => {
     expect(screen.getByText("New project Coral thesis")).toBeTruthy();
     expect(screen.getByText("From c1")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
-    expect(send).toHaveBeenCalledWith("I started the project “Coral thesis” for this chat. Go ahead.", { attached: [], composer: false });
+    expect(send).toHaveBeenCalledWith("I started the project “Coral thesis” for this chat. Go ahead.", { attached: [], composer: false, heldKey: expect.stringMatching(/:(paper|project)$/) });
     expect(screen.getByText(/Started\./)).toBeTruthy();
   });
 

@@ -23,7 +23,13 @@ const QUOTA_BASIS: &str =
 /// Admission charge for a finished turn without reported usage: about four bytes
 /// per token of context, plus streamed output (all of the reservation if unknown).
 fn charge_estimate(output_bytes: &str) -> String {
-    format!("CEIL(context_bytes/4.0)::bigint+LEAST(reserved_output_tokens,COALESCE(CEIL(({output_bytes})/4.0)::bigint,reserved_output_tokens))")
+    format!(
+        "CEIL(context_bytes/4.0)::bigint+{}",
+        output_estimate(output_bytes)
+    )
+}
+fn output_estimate(output_bytes: &str) -> String {
+    format!("LEAST(reserved_output_tokens,COALESCE(CEIL(({output_bytes})/4.0)::bigint,reserved_output_tokens))")
 }
 /// Both durable auxiliary leases outlast the whole task and its bounded cleanup.
 pub const FOLLOW_UP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -343,7 +349,17 @@ pub async fn finish_in(
     usage: Option<&Value>,
     status: &str,
 ) -> Result<(), ApiError> {
-    finish_with_output_in(tx, generation, usage, status, None).await
+    finish_with_output_in(tx, generation, usage, status, None, Silent::Requests(0)).await
+}
+
+/// Requests of a turn whose provider reported no usage for them. They are charged an
+/// estimate of what they sent, about four bytes per token.
+#[derive(Clone, Copy, Debug)]
+pub enum Silent {
+    /// How many there were, each counted as large as the turn's first.
+    Requests(u64),
+    /// The size of all of them together.
+    Bytes(u64),
 }
 /// `output_bytes` is the saved answer plus reasoning, used only when the
 /// provider did not report a total.
@@ -353,6 +369,7 @@ pub async fn finish_with_output_in(
     usage: Option<&Value>,
     status: &str,
     output_bytes: Option<usize>,
+    silent: Silent,
 ) -> Result<(), ApiError> {
     if !matches!(status, "completed" | "interrupted" | "error") {
         return Err(ApiError::bad("Invalid generation outcome"));
@@ -366,8 +383,12 @@ pub async fn finish_with_output_in(
     let prompt = counter("prompt_tokens");
     let completion = counter("completion_tokens");
     let reported = counter("total_tokens");
-    // Requests of a turn that reported no usage: the totals are only a part.
-    let unmeasured = counter("unmeasured_requests").unwrap_or(0);
+    let (requests, bytes) = match silent {
+        Silent::Requests(n) => (n, 0),
+        Silent::Bytes(n) => (0, n),
+    };
+    let whole = |n: u64| i64::try_from(n).unwrap_or(i64::MAX).min(1 << 40);
+    let (requests, bytes) = (whole(requests), whole(bytes));
     let sum = prompt.zip(completion).map(|(a, b)| a + b);
     let total = match (reported, sum) {
         (Some(a), Some(b)) => Some(a.max(b)),
@@ -377,13 +398,17 @@ pub async fn finish_with_output_in(
         && completion.is_some()
         && reported.is_some()
         && reported == sum
-        && unmeasured == 0;
+        // With silent requests the totals are only a part.
+        && requests == 0
+        && bytes == 0;
     let output_bytes = output_bytes.and_then(|n| i64::try_from(n).ok());
-    let charge = charge_estimate("$7::bigint");
     // The token columns keep only what was reported. The allowance counts
     // `charged_tokens` when set: an estimate without a total, or the total plus an
-    // estimate of the context each unreported request sent.
-    sqlx::query(&format!("UPDATE generation_usage SET status=CASE WHEN status='interrupted' THEN status ELSE $2 END,prompt_tokens=$3,completion_tokens=$4,total_tokens=$5,usage_complete=$6,charged_tokens=CASE WHEN $5::bigint IS NULL THEN {charge} WHEN $8::bigint>0 THEN $5::bigint+$8::bigint*CEIL(context_bytes/4.0)::bigint END,finished_at=NOW() WHERE generation_id=$1 AND (status='reserved' OR (purpose='follow_up' AND status='interrupted' AND NOT usage_complete))")).bind(generation).bind(status).bind(prompt).bind(completion).bind(total).bind(complete).bind(output_bytes).bind(unmeasured).execute(&mut **tx).await?;
+    // estimate of the context each silent request sent. A turn without a total sent
+    // one request at least, whether or not its silent ones were counted.
+    let context = "CASE WHEN $9::bigint>0 THEN CEIL($9::bigint/4.0)::bigint ELSE GREATEST($8::bigint,1)*CEIL(context_bytes/4.0)::bigint END";
+    let output = output_estimate("$7::bigint");
+    sqlx::query(&format!("UPDATE generation_usage SET status=CASE WHEN status='interrupted' THEN status ELSE $2 END,prompt_tokens=$3,completion_tokens=$4,total_tokens=$5,usage_complete=$6,charged_tokens=CASE WHEN $5::bigint IS NULL THEN {context}+{output} WHEN $8::bigint>0 OR $9::bigint>0 THEN $5::bigint+{context} END,finished_at=NOW() WHERE generation_id=$1 AND (status='reserved' OR (purpose='follow_up' AND status='interrupted' AND NOT usage_complete))")).bind(generation).bind(status).bind(prompt).bind(completion).bind(total).bind(complete).bind(output_bytes).bind(requests).bind(bytes).execute(&mut **tx).await?;
     Ok(())
 }
 

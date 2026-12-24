@@ -61,6 +61,10 @@ export interface Operation {
   attached?: Attachment[];
   /** Preview elements pointed at for this message. */
   picked?: Picked[];
+  /** Sent from the composer, whose picks and files it took. */
+  composer?: boolean;
+  /** The card whose follow-up this is; a message the server refuses goes back on it. */
+  heldKey?: string;
   beforeMessageIds?: (string | undefined)[];
   stopRequested: boolean;
   stopSent: boolean;
@@ -886,10 +890,18 @@ export class ChatStore {
     this.watches.delete(op.key);
     op.controller?.abort();
     if (saved) this.showConversation(saved);
-    if ((op.rejected || op.restoreDraft) && op.kind === "send" && this.conversationIdIs(saved?.id || "") && !this.draft) {
-      this.draft = op.prompt || "";
-      this.picked = op.picked || [];
-      this.attachments.restore(op.attached || []);
+    if ((op.rejected || op.restoreDraft) && op.kind === "send" && this.conversationIdIs(saved?.id || "")) {
+      if (op.heldKey && saved) {
+        // A card's follow-up goes back on its card.
+        this.heldFollowUps.set(op.heldKey, { conversation: saved.id, text: op.prompt || "" });
+      } else if (!this.draft) {
+        this.draft = op.prompt || "";
+        // Another button's message never had the composer's picks and files.
+        if (op.composer) {
+          this.picked = op.picked || [];
+          this.attachments.restore(op.attached || []);
+        }
+      }
     }
     if (saved) {
       this.giveBackNotes(saved, op.assistant?.id);
@@ -1152,13 +1164,14 @@ export class ChatStore {
       return false;
     }
     this.heldFollowUps.delete(key);
-    return this.say(conversation, text);
+    await this.send(text, { attached: [], composer: false, heldKey: key });
+    return true;
   }
   /** The composer's message: it takes the composer's files and picked context with it and
    *  clears them. A message from anywhere else goes through `say`. */
   async send(
     input: string,
-    options: { kind?: "send" | "edit" | "regenerate"; messageId?: string; userIndex?: number; attached?: Attachment[]; composer?: boolean } = {},
+    options: { kind?: "send" | "edit" | "regenerate"; messageId?: string; userIndex?: number; attached?: Attachment[]; composer?: boolean; heldKey?: string } = {},
   ) {
     this.syncStreamingState();
     const prompt = String(input || "").trim();
@@ -1185,6 +1198,8 @@ export class ChatStore {
       terminal: false,
       phase: "sending",
       kind,
+      composer,
+      heldKey: options.heldKey,
       prompt,
       attached,
       picked: kind === "send" && composer ? this.picked : [],

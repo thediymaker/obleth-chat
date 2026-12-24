@@ -229,6 +229,29 @@ describe("sending from the home screen", () => {
     expect(store.draft).toBe("Hello");
   });
 
+  it("gives a refused button message back without touching the composer's picks and draft", async () => {
+    const refused = () => Promise.reject(Object.assign(new Error("Your account allows 1 response at once."), { status: 429 }));
+    const { store } = setup({
+      "GET /api/conversations/c1": () => ({ conversation: conversation({ messages: done("Hi there") }) }),
+      "POST /api/conversations/c1/messages": refused,
+    });
+    store.setRoute(routeOf("/chat/c1"));
+    await until(() => store.active?.id === "c1");
+    const picks = [{ id: "k1" }] as never;
+    store.picked = picks;
+    await store.say("c1", "A suggested question");
+    await until(() => store.draft !== "");
+    expect(store.draft).toBe("A suggested question");
+    expect(store.picked).toBe(picks);
+    // With a draft begun, a card's follow-up goes back on its card.
+    store.draft = "My own words";
+    await store.followUp("card", "c1", "The workspace is on. Go ahead.");
+    await until(() => store.heldFollowUps.has("card"));
+    expect(store.heldFollowUps.get("card")).toEqual({ conversation: "c1", text: "The workspace is on. Go ahead." });
+    expect(store.draft).toBe("My own words");
+    expect(store.picked).toBe(picks);
+  });
+
   it("creates the chat, streams the reply and settles on the saved one", async () => {
     const { store, calls, go, chats, stream } = setup({
       "POST /api/conversations": () => ({ conversation: conversation() }),

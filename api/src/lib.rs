@@ -894,9 +894,9 @@ pub(crate) async fn launch_turn(
 }
 /// How often a running reply checks that the sign-in or token that started it is live.
 const SESSION_CHECK_EVERY: Duration = Duration::from_secs(15);
-/// How long the model may send nothing before a tool turn pauses. A tool turn has
-/// no step or time limit: it runs while the model keeps answering, until it is
-/// done or stopped.
+/// How long the model may send nothing before a tool turn pauses. A tool turn has no
+/// step limit: it runs while the model keeps answering, until it is done, stopped, or
+/// out of its working time (`tool_time::Limits::turn`), where it pauses too.
 const STALL_SECS: u64 = 10 * 60;
 /// How a paused tool turn's note ends. Auto mode resumes a reply that ends with it.
 pub(crate) const PAUSED: &str = "Say \"continue\" to pick up where it left off._";
@@ -3046,6 +3046,15 @@ async fn run_generation(
                             )
                             .await;
                             entry["tick"] = json!(tick + 1);
+                            // Past the call's limit no worker says how it ended.
+                            if outcome.extra.get("agents").is_none() {
+                                for agent in entry["agents"].as_array_mut().into_iter().flatten() {
+                                    if agent["status"] == "queued" || agent["status"] == "running" {
+                                        agent["status"] = json!("error");
+                                        agent["doing"] = json!("Stopped at the time limit");
+                                    }
+                                }
+                            }
                             if launch {
                                 outcome.output.push_str("\n\nChat turned on this chat's workspace for the workers. Its tools are yours from the person's next message.");
                             }
@@ -3345,10 +3354,14 @@ async fn run_generation(
     let bounded = async {
         tokio::select! {
             result = work => result,
-            _ = clock.spent(limit) => Err(TurnEnd::Failed(format!(
-                "Generation reached the {} time limit",
-                tool_time::length(limit)
-            ))),
+            _ = clock.spent(limit) => Err(if tool_turn {
+                TurnEnd::OutOfTime
+            } else {
+                TurnEnd::Failed(format!(
+                    "Generation reached the {} time limit",
+                    tool_time::length(limit)
+                ))
+            }),
         }
     };
     drop(preparing);
@@ -3376,17 +3389,27 @@ async fn run_generation(
     if tool_turn {
         connections::finish(&s.store.pool, generation_id).await;
     }
-    // A tool turn the model stalls on pauses: what it did is kept and replayed, and
-    // "continue" resumes it.
-    if tool_turn && result == Err(TurnEnd::Stalled) {
+    // A tool turn the model stalls on, or that used up its time, pauses: what it did is
+    // kept and replayed, and "continue" resumes it.
+    let paused_for = match &result {
+        Err(TurnEnd::Stalled) => Some(format!(
+            "because the model sent nothing for {} minutes",
+            STALL_SECS / 60
+        )),
+        Err(TurnEnd::OutOfTime) => Some(format!(
+            "at the {} limit of work for one reply",
+            tool_time::length(limit)
+        )),
+        _ => None,
+    };
+    if let Some(why) = paused_for.filter(|_| tool_turn) {
         let note = format!(
-            "{}_Paused because the model sent nothing for {} minutes. {PAUSED}",
+            "{}_Paused {why}. {PAUSED}",
             if content.trim().is_empty() {
                 ""
             } else {
                 "\n\n"
             },
-            STALL_SECS / 60,
         );
         let note = note
             .trim_start_matches(|c| content.ends_with("\n\n") && c == '\n')
@@ -3408,8 +3431,9 @@ async fn run_generation(
     let rewritten = (cleaned != content).then(|| cleaned.clone());
     content = cleaned;
     // Usage some requests did not report is a part: settlement estimates the rest.
-    if let Some(u) = usage.as_mut().filter(|_| unmeasured > 0) {
-        u["unmeasured_requests"] = json!(unmeasured);
+    let mut settled = usage.clone();
+    if unmeasured > 0 {
+        settled.get_or_insert_with(|| json!({}))[store::UNMEASURED] = json!(unmeasured);
     }
     let mut persisted = Err(ApiError::internal());
     for attempt in 0..3 {
@@ -3422,7 +3446,7 @@ async fn run_generation(
                 &content,
                 &reasoning_content,
                 status,
-                usage.clone(),
+                settled.clone(),
                 request_id.as_deref(),
                 finish_reason.as_deref(),
                 error.as_deref(),

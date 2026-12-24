@@ -246,6 +246,19 @@ const STOP_STALE: &str = "WITH p AS (UPDATE sandbox_pods SET status='stopped',po
 /// without the other.
 const STOPPED: &str = "WITH p AS (UPDATE sandbox_pods SET status='stopped',pod_ip=NULL WHERE id=$1 RETURNING id) UPDATE sandboxes SET preview_port=NULL WHERE pod_id IN (SELECT id FROM p)";
 
+/// What a person is told when no workspace slot is free.
+const SLOTS_TAKEN: &str = "All workspace slots are in use right now. Try again in a few minutes.";
+/// How long after a start found no free slot a reader's visit tries another.
+const SLOTS_RETRY: chrono::Duration = chrono::Duration::seconds(30);
+
+/// How a pod's start began.
+enum Begun {
+    /// It runs already, at this address.
+    Ready(String),
+    /// It is on its way, made by this start or by an earlier one.
+    Starting { created: bool },
+}
+
 #[derive(Clone)]
 pub struct Sandboxes {
     inner: Arc<Inner>,
@@ -263,6 +276,10 @@ struct Inner {
     /// One start at a time per pod: chats starting the same pod at once wait for the
     /// first, then find it running, rather than each taking the slot lock.
     starts: Turns,
+    /// One look at, and start of, a project's server at a time, by project slug.
+    servers: Turns,
+    /// The pods each person who does not own them woke lately, and when.
+    woken: Mutex<HashMap<Uuid, HashMap<Uuid, Instant>>>,
     /// Preview sign-ins confirmed live, and when.
     sign_ins: Mutex<HashMap<preview::Grant, Instant>>,
     /// Provider grants, when sign-ins follow them (OBLETH_CHAT_GATEWAY_AUTH=forward).
@@ -336,6 +353,8 @@ impl Sandboxes {
                 confirmed: Mutex::default(),
                 checks: Turns::default(),
                 starts: Turns::default(),
+                servers: Turns::default(),
+                woken: Mutex::default(),
                 sign_ins: Mutex::default(),
                 grants: std::sync::OnceLock::new(),
                 password_sessions: std::sync::atomic::AtomicBool::new(true),
@@ -669,6 +688,35 @@ impl Sandboxes {
         .await?)
     }
 
+    /// Whether `viewer`, who does not own this workspace, may wake it now: the ones they
+    /// woke and that may still run take at most half the slots, so one person's visits
+    /// never keep owners out of their own workspaces. Counted on this replica.
+    fn may_wake(&self, sandbox: &Sandbox, viewer: Uuid) -> bool {
+        let share = (self.inner.config.slots / 2).max(1);
+        let idle = self.inner.config.idle;
+        let mut woken = self.inner.woken.lock().unwrap();
+        woken.retain(|_, pods| {
+            pods.retain(|_, at| at.elapsed() < idle);
+            !pods.is_empty()
+        });
+        let pods = woken.entry(viewer).or_default();
+        let may = pods.contains_key(&sandbox.pod_id) || pods.len() < share;
+        if may {
+            pods.insert(sandbox.pod_id, Instant::now());
+        }
+        may
+    }
+
+    /// When the last start of the workspace's pod began, if one did.
+    async fn started_at(&self, sandbox: &Sandbox) -> Result<Option<DateTime<Utc>>, ApiError> {
+        let at: Option<Option<DateTime<Utc>>> =
+            sqlx::query_scalar("SELECT starting_since FROM sandbox_pods WHERE id=$1")
+                .bind(sandbox.pod_id)
+                .fetch_optional(&self.inner.pool)
+                .await?;
+        Ok(at.flatten())
+    }
+
     /// Starts the workspace's pod and then its project's dev server, in the background.
     pub fn wake(&self, sandbox: &Sandbox) {
         let this = self.clone();
@@ -807,8 +855,18 @@ impl Sandboxes {
 
     /// Starts the pod of record `pod` when it is not running, and records the outcome.
     async fn run_pod(&self, pod: Uuid, slug: &str) -> Result<(), String> {
-        let _turn = self.inner.starts.take(slug).await;
-        let result = self.start(pod, slug).await;
+        // One caller at a time looks for the pod and makes it; then all of them wait for
+        // it side by side, so a pod that cannot start fails them together.
+        let turn = self.inner.starts.take(slug).await;
+        let begun = self.start(pod, slug).await;
+        drop(turn);
+        let result = match begun {
+            Ok(Begun::Ready(ip)) => Ok((ip, false)),
+            Ok(Begun::Starting { created }) => {
+                self.ready(&pod_name(slug)).await.map(|ip| (ip, created))
+            }
+            Err(error) => Err(error),
+        };
         let pool = &self.inner.pool;
         match result {
             Ok((ip, created)) => {
@@ -824,7 +882,7 @@ impl Sandboxes {
                 tracing::warn!(pod=%pod, "workspace did not start: {message}");
                 let message = match refusal(&message) {
                     Some(Refusal::Storage) => "There is no storage left for another workspace volume. This will not clear by waiting: an administrator needs to raise the storage quota or remove volumes nobody needs.".into(),
-                    Some(Refusal::Slots) => "All workspace slots are in use right now. Try again in a few minutes.".into(),
+                    Some(Refusal::Slots) => SLOTS_TAKEN.into(),
                     None => message,
                 };
                 let _ = sqlx::query(
@@ -858,18 +916,19 @@ impl Sandboxes {
         }
     }
 
-    /// Returns the pod address, and whether this call created the pod.
-    async fn start(&self, pod: Uuid, slug: &str) -> Result<(String, bool)> {
+    /// Makes the pod unless it is there, without waiting for it to be ready.
+    async fn start(&self, pod: Uuid, slug: &str) -> Result<Begun> {
         let kube = &self.inner.kube;
         let name = pod_name(slug);
+        let mut created = true;
         if let Some(pod) = kube.get("pods", &name).await? {
             match pod_state(&pod) {
-                PodState::Ready(ip) => return Ok((ip, false)),
+                PodState::Ready(ip) => return Ok(Begun::Ready(ip)),
                 PodState::Finished | PodState::Deleting => {
                     kube.delete("pods", &name).await?;
                     self.wait_gone(&name).await?;
                 }
-                PodState::Pending => {}
+                PodState::Pending => created = false,
             }
         }
         // A record the retention released meanwhile is not started: its volume is
@@ -883,20 +942,27 @@ impl Sandboxes {
             bail!("the workspace was removed for being unused. Try again");
         }
         create_volume(kube, &self.volume_manifest(slug)).await?;
-        create_pod(
-            &self.inner.pool,
-            kube,
-            self.inner.config.slots,
-            &self.pod_manifest(slug),
-        )
-        .await?;
+        if created {
+            create_pod(
+                &self.inner.pool,
+                kube,
+                self.inner.config.slots,
+                &self.pod_manifest(slug),
+            )
+            .await?;
+        }
+        Ok(Begun::Starting { created })
+    }
+
+    /// Waits for a pod that is starting, and returns its address.
+    async fn ready(&self, name: &str) -> Result<String> {
         for _ in 0..180 {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let Some(pod) = kube.get("pods", &name).await? else {
+            let Some(pod) = self.inner.kube.get("pods", name).await? else {
                 bail!("the workspace pod disappeared while starting");
             };
             match pod_state(&pod) {
-                PodState::Ready(ip) => return Ok((ip, true)),
+                PodState::Ready(ip) => return Ok(ip),
                 PodState::Finished => bail!("the workspace pod exited: {}", waiting_reason(&pod)),
                 _ => {
                     let reason = waiting_reason(&pod);
@@ -1027,6 +1093,49 @@ impl Sandboxes {
             .bind(sandbox.id)
             .execute(&self.inner.pool)
             .await;
+    }
+
+    /// Shows nothing in the preview, as while its server starts.
+    async fn close_preview(&self, sandbox: &Sandbox) -> Result<(), ApiError> {
+        sqlx::query("UPDATE sandboxes SET preview_port=NULL WHERE id=$1")
+            .bind(sandbox.id)
+            .execute(&self.inner.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The port the preview shows now; the record in hand may be older.
+    async fn preview_port(&self, sandbox: &Sandbox) -> Result<Option<u16>, ApiError> {
+        let port: Option<Option<i32>> =
+            sqlx::query_scalar("SELECT preview_port FROM sandboxes WHERE id=$1")
+                .bind(sandbox.id)
+                .fetch_optional(&self.inner.pool)
+                .await?;
+        Ok(port.flatten().and_then(|p| u16::try_from(p).ok()))
+    }
+
+    /// Keeps the command and port of the server the model started, for the next wake.
+    async fn keep_command(
+        &self,
+        sandbox: &Sandbox,
+        command: Option<(&str, u16)>,
+    ) -> Result<(), ApiError> {
+        sqlx::query("UPDATE sandboxes SET server_command=$2,server_port=$3 WHERE id=$1")
+            .bind(sandbox.id)
+            .bind(command.map(|(command, _)| command))
+            .bind(command.map(|(_, port)| i32::from(port)))
+            .execute(&self.inner.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn kept_command(&self, sandbox: &Sandbox) -> Result<Option<(String, u16)>, ApiError> {
+        let row: Option<(Option<String>, Option<i32>)> =
+            sqlx::query_as("SELECT server_command,server_port FROM sandboxes WHERE id=$1")
+                .bind(sandbox.id)
+                .fetch_optional(&self.inner.pool)
+                .await?;
+        Ok(row.and_then(|(command, port)| Some((command?, u16::try_from(port?).ok()?))))
     }
 
     /// Records the port the preview shows, and whether only the owner may open it.
@@ -1756,14 +1865,26 @@ async fn address_link(
         .viewable(&slug, user.id)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, preview::NOT_VIEWABLE))?;
-    match sandbox.status.as_str() {
-        "stopped" => sandboxes.wake(&sandbox),
-        "error" => {
-            return Err(ApiError::upstream(
-                "The workspace behind this preview could not start. Its owner can open it from their chat.",
-            ))
+    // A start that found no free slot is tried again: slots free up as others sleep.
+    let no_slot =
+        sandbox.status == "error" && sandbox.error_message.as_deref() == Some(SLOTS_TAKEN);
+    if no_slot {
+        let tried = sandboxes.started_at(&sandbox).await?;
+        if tried.is_some_and(|at| Utc::now() - at < SLOTS_RETRY) {
+            return Err(ApiError::unavailable(SLOTS_TAKEN));
         }
-        _ => {}
+    } else if sandbox.status == "error" {
+        return Err(ApiError::upstream(
+            "The workspace behind this preview could not start. Its owner can open it from their chat.",
+        ));
+    }
+    if no_slot || sandbox.status == "stopped" {
+        if user.id != sandbox.owner_id && !sandboxes.may_wake(&sandbox, user.id) {
+            return Err(ApiError::too_many(
+                "You have opened several sleeping apps lately, and they still hold their workspaces. Try again when some have gone back to sleep.",
+            ));
+        }
+        sandboxes.wake(&sandbox);
     }
     Ok(Json(
         preview_ticket(&s, &sandboxes, &sandbox, &user, &headers, &q).await?,
@@ -1787,11 +1908,20 @@ async fn preview_ticket(
         )
     })?;
     // Bring the dev server back if it stopped, for example after the pod slept.
-    let mut serving = sandbox.preview_port.is_some();
+    let mut serving = false;
+    // Nothing runs and nothing is starting, so there is nothing to wait for.
+    let mut idle = false;
     if sandbox.status == "running" {
         match tools::ensure_dev_server(sandboxes, sandbox).await {
-            Ok(server) => serving |= server.is_some(),
-            Err(error) => tracing::warn!("could not restart the workspace server: {error}"),
+            Ok(Some(server)) => serving = server.answering,
+            Ok(None) => idle = true,
+            Err(error) => {
+                tracing::warn!("could not restart the workspace server: {error}");
+                // The pod may only not have answered; what is on record still shows. A
+                // start that failed left nothing there.
+                serving = sandboxes.preview_port(sandbox).await?.is_some();
+                idle = !serving;
+            }
         }
     }
     // What answers now may be a server that runs code, which only its owner may open.
@@ -1833,7 +1963,8 @@ async fn preview_ticket(
         "ticket": ticket,
         "url": format!("{origin}{page}"),
         "origin": origin,
-        "running": sandbox.status == "running" && serving,
+        "running": serving,
+        "idle": idle,
     }))
 }
 

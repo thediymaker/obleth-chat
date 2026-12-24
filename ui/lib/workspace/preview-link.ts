@@ -12,6 +12,8 @@ export interface PreviewLink {
   origin: string;
   /** Whether the app is up to show; otherwise the workspace or its server is starting. */
   running: boolean;
+  /** Nothing runs and nothing is starting: the workspace is awake without an app. */
+  idle?: boolean;
 }
 
 /** The preview accepts its ticket only from Chat's page: a credentialed fetch always

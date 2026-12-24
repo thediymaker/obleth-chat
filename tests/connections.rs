@@ -952,7 +952,8 @@ async fn a_tool_turn_ends_at_its_working_time_but_waiting_for_the_person_is_not_
     assert!(text.contains("Done: lookup ran"), "{text}");
     assert_eq!(reply_end(&pool, &id).await, ("completed".into(), None));
 
-    // A tool that works past the turn's time ends the turn, for Auto mode to pick up.
+    // A tool that works past the turn's time pauses it, for the person or Auto mode to
+    // carry on.
     *f.script.lock().unwrap() =
         tool_script(&[("call_lookup", "fixture__lookup", json!({"job":"hangs"}))]);
     let (id, stream) = send(&f, &admin, "Look the job up").await;
@@ -960,12 +961,17 @@ async fn a_tool_turn_ends_at_its_working_time_but_waiting_for_the_person_is_not_
         .await
         .expect("the turn ends at its limit")
         .unwrap();
-    assert_eq!(
-        reply_end(&pool, &id).await,
-        (
-            "error".into(),
-            Some("Generation reached the 3-second time limit".into())
-        )
+    assert_eq!(reply_end(&pool, &id).await, ("completed".into(), None));
+    let content: String = sqlx::query_scalar(
+        "SELECT content FROM messages WHERE conversation_id=$1::uuid ORDER BY ordinal DESC LIMIT 1",
+    )
+    .bind(&id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        content.ends_with("_Paused at the 3-second limit of work for one reply. Say \"continue\" to pick up where it left off._"),
+        "{content}"
     );
 }
 

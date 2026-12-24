@@ -3,14 +3,16 @@
 // A project's Code tab: the
 // overview (latest commits, chats working on the code, exports, size), the history
 // with each commit's changes and the chat it came from, the files with who changed
-// each line, and comparing two versions. The code goes out as a zip or to GitHub,
-// and an empty project can start from a repository.
+// each line, and comparing two versions. The history is drawn as a graph and the
+// files as a tree. The project can be linked to a GitHub repository it pushes to and
+// pulls from, the code goes out as a zip, and an empty project can start from a
+// repository.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeftRight, ChevronDown, ChevronRight, Download, File as FileIcon, GitBranch, GitCompare, Plus, Undo2, Upload, X } from "lucide-react";
+import { ArrowLeftRight, ChevronDown, ChevronRight, Download, File as FileIcon, Folder, FolderGit2, FolderOpen, GitBranch, GitCompare, Plus, Undo2, Upload, X } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { memo, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState, ErrorBox, Eyebrow, Loading } from "@/components/app-shell/page";
 import { type SectionTab, SectionTabs } from "@/components/app-shell/section-tabs";
@@ -21,8 +23,12 @@ import { Button } from "@/components/ui/button";
 import { ApiError, api } from "@/lib/api";
 import { useFeature } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { CommitGraph, graphLabels } from "./commit-graph";
 import { DiffStat, DiffView } from "./diff-view";
 import { ExportDialog, ImportDialog, codeKeys } from "./export-dialog";
+import { GithubCard, LinkDialog } from "./github-link";
+import { connectGithub, githubReady, useGithub } from "@/lib/code/github";
+import { type TreeNode, fileTree, foldersOf } from "@/lib/code/tree";
 import { type BlameGroup, type ChangedFile, type ChatRef, type CodeOverview, type CodeRoute, type CommitDetail, type CommitEntry, type CompareResult, type LineVersion, codeHref, codeRoute, projectCodePath, short, undoInChatPrompt } from "@/lib/code/model";
 import { useStartInProject } from "./start-chat";
 import { ago, bytes, count } from "@/lib/format";
@@ -111,7 +117,8 @@ function FileList({ files, patchUrl }: { files: ChangedFile[]; patchUrl: (path: 
   );
 }
 
-function Overview({ projectId, o, log, onExport }: { projectId: string; o: CodeOverview; log?: CommitEntry[]; onExport: () => void }) {
+function Overview({ projectId, name, mine, o, log, onExport }: { projectId: string; name: string; mine: boolean; o: CodeOverview; log?: CommitEntry[]; onExport: () => void }) {
+  const github = useGithub().data;
   const main = o.main!;
   const latest = log?.[0];
   const used = main.bytes / (o.limits.bytes || 1);
@@ -190,11 +197,13 @@ function Overview({ projectId, o, log, onExport }: { projectId: string; o: CodeO
         </section>
       </div>
       <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] content-start gap-4">
+        <GithubCard projectId={projectId} name={name} overview={o} mine={mine} />
         <section className={card}>
           <Eyebrow>Take it with you</Eyebrow>
           <div className="mt-2 grid gap-1.5">
             {[
-              [Upload, "Push to GitHub", "With its history"],
+              // Where GitHub is connected once, the card above pushes; a token is not asked for here.
+              ...(github?.available ? [] : [[Upload, "Push to GitHub", "With its history"]]),
               [Download, "Download a zip", "The code, and if you like its history and chats"],
             ].map(([Icon, title, text]) => {
               const I = Icon as typeof Upload;
@@ -223,7 +232,7 @@ function Overview({ projectId, o, log, onExport }: { projectId: string; o: CodeO
               </div>
             ))}
           </div>
-          <p className="mt-2 text-sm text-muted-foreground">To put a site online, push it to GitHub, then import the repository in Vercel or Netlify, or turn on GitHub Pages.</p>
+          <p className="mt-2 text-sm text-muted-foreground">To put a site online, push it to GitHub, then import the repository in Vercel or Netlify, or turn on GitHub Pages. Each later push redeploys it.</p>
         </section>
         <section className={card}>
           <Eyebrow>Size</Eyebrow>
@@ -305,16 +314,33 @@ function CommitView({ projectId, sha, overview, onUndo }: { projectId: string; s
 }
 
 function History({ projectId, sha, log, overview, onUndo }: { projectId: string; sha: string; log?: CommitEntry[]; overview?: CodeOverview | null; onUndo: (c: CommitEntry) => void }) {
+  const labels = useMemo(
+    () =>
+      graphLabels({
+        main: overview?.main?.sha,
+        github: overview?.link ? { sha: overview.link.remoteTip, repository: overview.link.repository, branch: overview.link.branch } : null,
+        chats: (overview?.chats ?? []).map((w) => ({ tip: w.tip, name: w.chat.mine ? (w.chat.title ? `Your chat “${w.chat.title}”` : "Your chat") : `${w.chat.ownerName}’s chat` })),
+      }),
+    [overview],
+  );
   if (!log) return <p className="text-sm text-muted-foreground">Loading history…</p>;
+  const link = overview?.link;
   return (
     <Split
       list={
         <>
-          <ol>
-            {log.map((e) => (
-              <CommitRow key={e.sha} projectId={projectId} e={e} selected={sha} />
-            ))}
-          </ol>
+          {!!link?.toPull && (
+            <p className="mx-1 mb-1 flex items-center gap-2 rounded-md border border-blue/30 bg-blue/10 px-2 py-1.5 text-sm">
+              <Download className="size-3.5 shrink-0 text-blue" />
+              <span className="min-w-0 flex-1">
+                {count(link.toPull, "commit")} on GitHub {link.toPull === 1 ? "is" : "are"} not in the project yet.
+              </span>
+              <Link href={codeHref(projectId)} className="shrink-0 underline underline-offset-2">
+                Pull
+              </Link>
+            </p>
+          )}
+          <CommitGraph projectId={projectId} commits={log} selected={sha} labels={labels} />
           {log.length >= 200 && <p className="p-2 text-sm text-muted-foreground">Showing the latest 200 commits.</p>}
         </>
       }
@@ -559,36 +585,56 @@ function Blame({ projectId, path }: { projectId: string; path: string }) {
   );
 }
 
-/** One file of the project's list; picking another file draws only the two rows that change. */
-const FileRow = memo(function FileRow({ projectId, file, selected }: { projectId: string; file: { path: string; size?: number }; selected: boolean }) {
+/** One row of the file tree: a folder that opens, or a file that shows who changed its lines. */
+const TreeRow = memo(function TreeRow({ projectId, node, depth, open, selected, onToggle }: { projectId: string; node: TreeNode; depth: number; open: boolean; selected: boolean; onToggle: (path: string, open: boolean) => void }) {
+  const pad = { paddingLeft: `${0.5 + depth * 0.875}rem` };
+  if (node.children)
+    return (
+      <button type="button" aria-expanded={open} onClick={() => onToggle(node.path, !open)} style={pad} className="flex w-full items-center gap-1.5 rounded-md py-1 pr-2 text-left hover:bg-accent">
+        <ChevronRight className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")} />
+        {open ? <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" /> : <Folder className="size-3.5 shrink-0 text-muted-foreground" />}
+        <span className="min-w-0 flex-1 truncate font-mono text-xs">{node.name}</span>
+        <small className="shrink-0 text-xs text-faint">{node.files}</small>
+      </button>
+    );
   return (
-    <li>
-      <Link
-        href={codeHref(projectId, { view: "files", path: file.path })}
-        prefetch={false}
-        aria-current={selected ? "page" : undefined}
-        className={cn("flex items-center gap-2 rounded-md px-2 py-1 hover:bg-accent", selected && "bg-secondary")}
-      >
-        <FileIcon className="size-3.5 shrink-0 text-muted-foreground" />
-        <span className="min-w-0 flex-1 truncate font-mono text-xs">{file.path}</span>
-        <small className="shrink-0 text-xs text-faint">{bytes(file.size)}</small>
-      </Link>
-    </li>
+    <Link href={codeHref(projectId, { view: "files", path: node.path })} prefetch={false} aria-current={selected ? "page" : undefined} style={pad} className={cn("flex items-center gap-1.5 rounded-md py-1 pr-2 hover:bg-accent", selected && "bg-secondary")}>
+      <span className="size-3.5 shrink-0" />
+      <FileIcon className="size-3.5 shrink-0 text-muted-foreground" />
+      <span className="min-w-0 flex-1 truncate font-mono text-xs">{node.name}</span>
+      <small className="shrink-0 text-xs text-faint">{bytes(node.file?.size)}</small>
+    </Link>
   );
 });
 
 function Files({ projectId, path }: { projectId: string; path: string }) {
   const q = useCode<{ files: { path: string; size?: number }[] }>(projectId, ["files"], `${projectCodePath(projectId)}/files`);
+  const tree = useMemo(() => fileTree(q.data?.files ?? []), [q.data]);
+  // Top-level folders start open when there are few files; the folders around the
+  // file being read are always open.
+  const [toggled, setToggled] = useState<Record<string, boolean>>({});
+  const around = useMemo(() => new Set(foldersOf(tree, path)), [tree, path]);
+  const few = (q.data?.files.length ?? 0) <= 40;
+  const isOpen = (node: TreeNode, depth: number) => toggled[node.path] ?? (around.has(node.path) || (few && depth === 0));
+  // Stable, so a click redraws only the rows it changes.
+  const toggle = useCallback((folder: string, open: boolean) => setToggled((t) => ({ ...t, [folder]: open })), []);
   if (!q.data) return q.error ? <ErrorBox error={q.error} onRetry={() => q.refetch()} /> : <p className="text-sm text-muted-foreground">Loading files…</p>;
+  const rows: React.ReactNode[] = [];
+  const walk = (nodes: TreeNode[], depth: number) => {
+    for (const node of nodes) {
+      const open = !!node.children && isOpen(node, depth);
+      rows.push(
+        <li key={`${node.children ? "d" : "f"}:${node.path}`}>
+          <TreeRow projectId={projectId} node={node} depth={depth} open={open} selected={node.path === path} onToggle={toggle} />
+        </li>,
+      );
+      if (open) walk(node.children!, depth + 1);
+    }
+  };
+  walk(tree, 0);
   return (
     <Split
-      list={
-        <ul>
-          {q.data.files.map((f) => (
-            <FileRow key={f.path} projectId={projectId} file={f} selected={f.path === path} />
-          ))}
-        </ul>
-      }
+      list={<ul aria-label="Files">{rows}</ul>}
       detail={
         path ? (
           <Blame key={path} projectId={projectId} path={path} />
@@ -619,6 +665,8 @@ export function ProjectCode({ projectId }: { projectId: string }) {
   const log = useCode<{ commits: CommitEntry[] }>(projectId, ["log"], `${projectCodePath(projectId)}/log?limit=200`, route.view !== "files");
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [linking, setLinking] = useState(false);
+  const github = useGithub().data;
   const [undoInChat, setUndoInChat] = useState<{ commit: CommitEntry; message: string } | null>(null);
   const o = overview.data;
 
@@ -678,9 +726,14 @@ export function ProjectCode({ projectId }: { projectId: string }) {
             <Button size="sm" onClick={() => newChat(projectId)}>
               <Plus /> New chat in project
             </Button>
+            {p.mine && github?.available && (github.app || github.account) && (
+              <Button size="sm" variant="outline" onClick={() => (githubReady(github) ? setLinking(true) : void connectGithub().catch((e) => toast((e as Error).message)))}>
+                <FolderGit2 /> {githubReady(github) ? "Start from one of your GitHub repositories" : "Connect GitHub to start from a repository"}
+              </Button>
+            )}
             {p.mine && (
               <Button size="sm" variant="outline" onClick={() => setImporting(true)}>
-                <GitBranch /> Start from a repository
+                <GitBranch /> {github?.available && (github.app || github.account) ? "Start from a repository address" : "Start from a repository"}
               </Button>
             )}
           </>
@@ -690,7 +743,7 @@ export function ProjectCode({ projectId }: { projectId: string }) {
   else if (route.view === "history") content = <History projectId={projectId} sha={route.sha} log={log.data?.commits} overview={o} onUndo={undo} />;
   else if (route.view === "files") content = <Files projectId={projectId} path={route.path} />;
   else if (route.view === "compare") content = <Compare projectId={projectId} from={route.from} to={route.to} log={log.data?.commits} />;
-  else content = <Overview projectId={projectId} o={o} log={log.data?.commits} onExport={() => setExporting(true)} />;
+  else content = <Overview projectId={projectId} name={p.name} mine={!!p.mine} o={o} log={log.data?.commits} onExport={() => setExporting(true)} />;
 
   return (
     <div>
@@ -699,6 +752,7 @@ export function ProjectCode({ projectId }: { projectId: string }) {
       {content}
       <ExportDialog projectId={projectId} name={p.name} overview={o} open={exporting} onOpenChange={setExporting} />
       <ImportDialog projectId={projectId} open={importing} onOpenChange={setImporting} />
+      {linking && github && <LinkDialog projectId={projectId} name={p.name} view={github} hasCode={!!o?.main} open onOpenChange={setLinking} />}
       {confirm.element}
       {undoInChat && (
         <UndoInChat

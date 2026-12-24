@@ -116,4 +116,57 @@ describe("the project's Code tab", () => {
     fireEvent.click(screen.getByRole("button", { name: "History" }));
     expect(await screen.findByText("Lines 1–2, through time")).toBeInTheDocument();
   });
+  it("draws the history as a graph, with main, GitHub and each chat where they stand", async () => {
+    path = "/projects/p1/code/history";
+    const merged = [
+      { sha: "m".repeat(40), parents: ["x".repeat(40), "y".repeat(40)], author: "Ana", time: now - 10, subject: "Bring in changes from GitHub" },
+      { sha: "x".repeat(40), parents: ["a".repeat(40)], author: "Ana", time: now - 60, subject: "Notes" },
+      { sha: "y".repeat(40), parents: ["a".repeat(40)], author: "Octo", time: now - 90, subject: "Add a license" },
+      { sha: "a".repeat(40), parents: [], author: "Bo", time: now - 7200, subject: "Start" },
+    ];
+    const linked = {
+      ...overview,
+      main: { ...overview.main, sha: "m".repeat(40) },
+      chats: [{ chat: { id: "c1", title: "Header chat", ownerName: "Ana", readable: true, mine: false }, tip: "x".repeat(40), behind: 1 }],
+      link: { repository: "jen/gaudi", owner: "jen", name: "gaudi", branch: "main", url: "https://github.com/jen/gaudi", private: true, autoPush: false, toPush: 2, toPull: 1, remoteTip: "y".repeat(40), checkedAt: new Date().toISOString(), mine: true },
+    };
+    mockApi((p) => (p.includes("/log") ? { commits: merged } : linked), { code: true });
+    renderPage(<ProjectCode projectId="p1" />);
+    const list = await screen.findByRole("list", { name: "Commits" });
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows).toHaveLength(4);
+    expect(within(rows[0]!).getByText("main")).toBeInTheDocument();
+    expect(within(rows[0]!).getByText(/combined two lines of work/)).toBeInTheDocument();
+    expect(within(rows[1]!).getByText("Ana’s chat")).toBeInTheDocument();
+    expect(within(rows[2]!).getByText("GitHub")).toHaveAttribute("title", "jen/gaudi, branch main, as last seen");
+    // The merge row sends a line to each of the two commits it combined.
+    expect(rows[0]!.querySelectorAll("svg path")).toHaveLength(2);
+    expect(screen.getByText(/1 commit on GitHub is not in the project yet/)).toBeInTheDocument();
+  });
+
+  it("shows the files as a tree whose folders open and close", async () => {
+    path = "/projects/p1/code/files";
+    mockApi((p) => (p.includes("/files") ? { files: [{ path: "src/lib/util.py", size: 30 }, { path: "src/app.py", size: 30 }, { path: "README.md", size: 5 }] } : overview), { code: true });
+    renderPage(<ProjectCode projectId="p1" />);
+    const src = await screen.findByRole("button", { name: /src/ });
+    expect(src).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("link", { name: /app\.py/ })).toHaveAttribute("href", "/projects/p1/code/files/src%2Fapp.py");
+    expect(screen.queryByRole("link", { name: /util\.py/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /lib/ }));
+    expect(screen.getByRole("link", { name: /util\.py/ })).toBeInTheDocument();
+    fireEvent.click(src);
+    expect(screen.queryByRole("link", { name: /app\.py/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /README\.md/ })).toBeInTheDocument();
+  });
+
+  it("closes a joined top-level folder with the first click", async () => {
+    path = "/projects/p1/code/files";
+    mockApi((p) => (p.includes("/files") ? { files: [{ path: "src/lib/util.py", size: 30 }, { path: "src/lib/app.py", size: 30 }] } : overview), { code: true });
+    renderPage(<ProjectCode projectId="p1" />);
+    const folder = await screen.findByRole("button", { name: /src\/lib/ });
+    expect(folder).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(folder);
+    expect(folder).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("link", { name: /app\.py/ })).not.toBeInTheDocument();
+  });
 });

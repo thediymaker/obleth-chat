@@ -1,10 +1,9 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { toast } from "sonner";
 import { vi } from "vitest";
-import { ApiError } from "@/lib/api";
 import { mockApi, renderPage } from "@/components/manage/test-utils";
-import { GlobusSection, type GlobusView } from "./globus-section";
+import type { GlobusView } from "@/lib/globus";
+import { GlobusSection } from "./globus-section";
 
 vi.mock("@/lib/session", () => import("@/components/manage/test-utils"));
 vi.mock("sonner", () => ({ toast: vi.fn() }));
@@ -22,50 +21,23 @@ test("people see nothing about Globus until an administrator sets it up", async 
   expect(container.textContent).toBe("");
 });
 
-test("an administrator registers the app with the redirect address shown, and the secret is sent once", async () => {
-  const calls = mockApi((_path, options) => (options.method === "PUT" ? { ...set(), ...admin({ clientId: "8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70", hasSecret: true, people: 0 }) } : { configured: false, ...admin() }), { connections: true });
-  renderPage(<GlobusSection />, { user: { role: "admin" } });
-  expect(await screen.findByLabelText("Redirect address")).toHaveValue("https://chat.example.edu/api/globus/callback");
-  expect(screen.getByText(/not a native app/)).toBeInTheDocument();
-  await userEvent.type(screen.getByLabelText("Client ID"), " 8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70 ");
-  await userEvent.type(screen.getByLabelText("Client secret"), "s3cret/+=");
-  await userEvent.click(screen.getByRole("button", { name: "Set up Globus" }));
-  await waitFor(() => expect(calls.find((c) => c.method === "PUT")).toEqual({ path: "/api/globus/app", method: "PUT", body: { clientId: "8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70", clientSecret: "s3cret/+=" } }));
-  expect(await screen.findByText("8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70")).toBeInTheDocument();
-  expect(screen.getByText(/0 people connected/)).toBeInTheDocument();
+test("an administrator is pointed to the admin page until Globus is set up, and sees only their own account after", async () => {
+  mockApi(() => ({ configured: false, ...admin() }), { connections: true });
+  const before = renderPage(<GlobusSection />, { user: { role: "admin" } });
+  expect(await screen.findByRole("link", { name: "Set it up in Administration › System" })).toHaveAttribute("href", "/settings/admin/system#globus");
   expect(screen.queryByLabelText("Client secret")).toBeNull();
-});
-
-test("a client ID and secret Globus refuses are not saved, and the form says so", async () => {
-  mockApi((_path, options) => (options.method === "PUT" ? new ApiError("Globus did not accept this client ID and secret. Check both at app.globus.org and enter them again.", 400) : { configured: false, ...admin() }), { connections: true });
+  before.unmount();
+  mockApi(() => ({ ...set({ account: { state: "connected", identity: "ada@uni.example" } }), ...admin({ clientId: "8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70", people: 1 }) }), { connections: true });
   renderPage(<GlobusSection />, { user: { role: "admin" } });
-  await userEvent.type(await screen.findByLabelText("Client ID"), "8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70");
-  await userEvent.type(screen.getByLabelText("Client secret"), "wrong");
-  await userEvent.click(screen.getByRole("button", { name: "Set up Globus" }));
-  expect(await screen.findByText(/Globus did not accept this client ID and secret/)).toBeInTheDocument();
-  expect(screen.getByLabelText("Client secret")).toBeInTheDocument();
-});
-
-test("when Globus cannot be reached to check them, the app is saved and the toast says they were not checked", async () => {
-  vi.mocked(toast).mockClear();
-  mockApi((_path, options) => (options.method === "PUT" ? { ...set(), ...admin({ clientId: "8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70", hasSecret: true, people: 0 }), checked: false } : { configured: false, ...admin() }), { connections: true });
-  renderPage(<GlobusSection />, { user: { role: "admin" } });
-  await userEvent.type(await screen.findByLabelText("Client ID"), "8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70");
-  await userEvent.type(screen.getByLabelText("Client secret"), "s3cret");
-  await userEvent.click(screen.getByRole("button", { name: "Set up Globus" }));
-  await waitFor(() => expect(toast).toHaveBeenCalledWith("Globus is set up, but the client ID and secret could not be checked with Globus. If connecting fails, check both at app.globus.org."));
+  expect(await screen.findByText("ada@uni.example")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Remove Globus" })).toBeNull();
+  expect(screen.queryByText("8d2c6a3e-1f0b-4c5d-9e7a-2b3c4d5e6f70")).toBeNull();
 });
 
 test("the section says a transfer asks first unless the chat is in Auto mode or allowed for that chat", async () => {
   mockApi(() => set(), { connections: true });
   renderPage(<GlobusSection />, { user: { role: "user" } });
   expect(await screen.findByText(/starting or cancelling a transfer asks you first, unless the chat is in Auto mode or you allowed it for that chat/)).toBeInTheDocument();
-});
-
-test("an address Globus will not take is pointed out", async () => {
-  mockApi(() => ({ configured: false, ...admin({ redirectUri: "http://chat.example.edu/api/globus/callback", redirectAllowed: false }) }), { connections: true });
-  renderPage(<GlobusSection />, { user: { role: "admin" } });
-  expect(await screen.findByRole("alert")).toHaveTextContent("Globus takes only https addresses, or http on localhost");
 });
 
 test("a person connects through Globus, and sees whom they are connected as", async () => {

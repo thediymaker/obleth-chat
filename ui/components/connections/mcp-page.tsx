@@ -15,6 +15,7 @@ import { useCapabilities, useFeature } from "@/lib/queries";
 import { useSession } from "@/lib/session";
 import { ConnectionRow, useConnectionManager } from "./connection-dialogs";
 import { kindOf, useConnections } from "./connections";
+import { GithubSection } from "./github-section";
 import { GlobusSection } from "./globus-section";
 
 export function McpServersPage() {
@@ -37,6 +38,7 @@ export function McpServersPage() {
     );
   return (
     <div>
+      <GithubSection />
       <GlobusSection />
       {manager.element}
       <SectionHeading

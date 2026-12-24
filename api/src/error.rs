@@ -26,6 +26,16 @@ pub mod code {
     pub const AT_ONCE: &str = "at_once";
     /// The person's own daily requests or tokens are used up (429).
     pub const DAILY_ALLOWANCE: &str = "daily_allowance";
+    /// The person has to connect their GitHub account, or connect it again (409).
+    pub const GITHUB_CONNECT: &str = "github_connect";
+    /// GitHub has commits the project lacks; pull before pushing (409).
+    pub const GITHUB_BEHIND: &str = "github_behind";
+    /// The branch on GitHub takes changes only through pull requests (409).
+    pub const GITHUB_PROTECTED: &str = "github_protected";
+    /// GitHub and the project changed the same lines (409).
+    pub const GITHUB_CONFLICT: &str = "github_conflict";
+    /// The linked repository is public, and nobody agreed yet to push there (409).
+    pub const GITHUB_PUBLIC: &str = "github_public";
 }
 
 impl ApiError {

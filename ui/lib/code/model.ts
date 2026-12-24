@@ -2,6 +2,7 @@
 // conflict readers the Git tab and the project's Code tab share.
 
 import { count } from "@/lib/format";
+import type { CodeLink } from "./github";
 
 export interface ChatRef {
   id: string;
@@ -44,14 +45,18 @@ export interface ChatCode {
   ahead?: number;
   draft?: string;
   log?: CommitEntry[];
+  /** The repository the project is linked to, if any. */
+  link?: CodeLink | null;
 }
 
 /** GET /api/projects/:id/code */
 export interface CodeOverview {
   main: { sha: string; commits: number; bytes: number; updatedBy?: string; updatedAt?: string } | null;
   origin?: { url: string; sha?: string | null; history?: boolean | null } | null;
-  chats: { chat: ChatRef; syncedAt?: string | null; behind?: number }[];
+  chats: { chat: ChatRef; syncedAt?: string | null; behind?: number; tip?: string | null }[];
   exports: { kind: string; target: string; url: string; at?: string; behind?: number }[];
+  /** The repository the project is linked to, if any. */
+  link?: CodeLink | null;
   limits: { bytes: number };
 }
 
@@ -83,6 +88,9 @@ export interface BlameGroup {
 export interface LineVersion extends CommitEntry {
   patch: string;
 }
+
+/** The query a chat's Git state is kept under. */
+export const chatCodeKey = (id: string) => ["chat-code", id] as const;
 
 export const LETTER: Record<string, string> = { added: "A", modified: "M", deleted: "D", conflict: "!" };
 export const short = (sha: string | null | undefined) => String(sha || "").slice(0, 7);

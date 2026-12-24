@@ -193,16 +193,6 @@ fn github_error(message: &str) -> ApiError {
     ApiError::upstream(message)
 }
 
-/// Where GitHub is; tests point these at stand-ins.
-fn github_api() -> String {
-    crate::config::env::text("OBLETH_CHAT_GITHUB_API")
-        .unwrap_or_else(|| "https://api.github.com".into())
-}
-fn github_git() -> String {
-    crate::config::env::text("OBLETH_CHAT_GITHUB_GIT")
-        .unwrap_or_else(|| "https://github.com".into())
-}
-
 async fn github(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -240,7 +230,7 @@ async fn github(
             "There is no code to export yet. Sync from a chat first",
         ));
     };
-    let api = github_api();
+    let api = super::github::api();
     let client = reqwest::Client::builder()
         .user_agent("obleth-chat")
         .timeout(std::time::Duration::from_secs(30))
@@ -305,7 +295,7 @@ async fn github(
         return Err(github_error("GitHub could not look up that repository"));
     };
     let url = html_url.unwrap_or_else(|| format!("https://github.com/{owner}/{}", body.name));
-    let remote = format!("{}/{owner}/{}.git", github_git(), body.name);
+    let remote = format!("{}/{owner}/{}.git", super::github::git(), body.name);
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
     let header = format!("Authorization: Basic {basic}");
     let pushed = repo

@@ -6,7 +6,7 @@
 // the "code" tab, and on the workspace's Compute page.
 
 import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Check, ChevronRight, Clock, Download, Folder, GitBranch, Info, RefreshCw, Sparkles, Terminal } from "lucide-react";
+import { ArrowLeft, ArrowUpFromLine, Check, ChevronRight, Clock, Download, Folder, FolderGit2, GitBranch, Info, RefreshCw, Sparkles, Terminal } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
@@ -23,10 +23,12 @@ import { DiffStat, DiffView } from "./diff-view";
 import { SETTLE_MS, codeEvents } from "@/lib/code/events";
 import { ExportDialog } from "./export-dialog";
 import { MoveToProjectDialog } from "@/components/projects/chat-project";
-import { type ChatCode, type ConflictRegion, LETTER, chatCodePath, codeHref, conflictRegions, resolvePrompt, short, syncSays } from "@/lib/code/model";
+import { type ChatCode, type ConflictRegion, LETTER, chatCodeKey, chatCodePath, codeHref, conflictRegions, resolvePrompt, short, syncSays } from "@/lib/code/model";
+import { RepositoryChoice } from "./chat-repository";
+import { linkSays } from "@/lib/code/github";
 import { ago, count } from "@/lib/format";
 
-export const chatCodeKey = (id: string) => ["chat-code", id] as const;
+export { chatCodeKey };
 
 /** The chat's Git state; files the model changes refresh it a moment later. */
 export function useChatCode(id: string) {
@@ -213,9 +215,12 @@ export function CodePanel({ conversationId: id }: { conversationId: string }) {
         icon={GitBranch}
         title="Git works in project chats"
         action={
-          <Button size="sm" variant="outline" onClick={() => setMoving(true)}>
-            <Folder /> Move to project
-          </Button>
+          <span className="flex flex-wrap justify-center gap-1.5">
+            <RepositoryChoice conversationId={id} />
+            <Button size="sm" variant="outline" onClick={() => setMoving(true)}>
+              <Folder /> Move to project
+            </Button>
+          </span>
         }
       >
         Move this chat into a project. Sync then shares its code with the project’s other chats and brings theirs in, with every change kept in the project’s history.
@@ -533,8 +538,40 @@ export function CodePanel({ conversationId: id }: { conversationId: string }) {
             </ol>
           </section>
         )}
+        {d.link && (
+          <div className="flex flex-wrap items-center gap-2 border-t px-4 py-3 text-sm">
+            <FolderGit2 className="size-3.5 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 flex-1">
+              <a href={d.link.url} target="_blank" rel="noopener" className="font-medium hover:underline">
+                {d.link.repository}
+              </a>
+              <small className="block text-xs text-muted-foreground">{d.link.pushError ? `The last push did not go through: ${d.link.pushError}` : d.link.autoPush && !d.link.toPush ? "Every Sync goes on to GitHub" : linkSays(d.link)}</small>
+            </span>
+            {!!d.link.toPush && !d.link.toPull && (
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={!!busy}
+                onClick={() =>
+                  run(
+                    "push",
+                    () => api.request<{ pushed: number }>(`/api/projects/${encodeURIComponent(d.project!.id)}/code/push`, { method: "POST" }),
+                    (r) => toast(r.pushed ? `Pushed ${count(r.pushed, "commit")} to GitHub` : "GitHub already has everything"),
+                  )
+                }
+              >
+                <ArrowUpFromLine /> {busy === "push" ? "Pushing…" : `Push ${d.link.toPush}`}
+              </Button>
+            )}
+            {(!!d.link.toPull || !!d.link.pushError) && (
+              <Button asChild size="xs" variant="ghost">
+                <Link href={codeHref(d.project.id)}>Open the Code tab</Link>
+              </Button>
+            )}
+          </div>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-3">
-          <span className="text-xs text-faint">Kept by Chat while the project runs</span>
+          <span className="text-xs text-faint">{d.link ? "Linked to GitHub" : "Kept by Chat while the project runs"}</span>
           <span className="flex gap-1">
             <Button size="xs" variant="ghost" onClick={() => setExporting(true)}>
               Export…

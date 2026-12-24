@@ -123,6 +123,16 @@ describe("the chat's Git tab", () => {
     renderPage(<CodePanel conversationId="c1" />);
     expect(await screen.findByText("Git works in project chats")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Move to project" })).toBeInTheDocument();
+    // GitHub is not set up on this server, so no repository is offered.
+    expect(screen.queryByRole("button", { name: "Work on a GitHub repository" })).not.toBeInTheDocument();
+  });
+
+  it("offers a chat outside a project one of the person's GitHub repositories", async () => {
+    const app = { name: "Example Chat Git", slug: "example-chat-git", url: "https://github.com/apps/example-chat-git", installUrl: "https://github.com/apps/example-chat-git/installations/new", createsRepositories: true };
+    mockApi((path) => (path === "/api/github" ? { available: true, app, account: { login: "jen", status: "connected" } } : path === "/api/github/repositories" ? { login: "jen", more: false, accounts: [], repositories: [] } : { project: null }), { code: true, connections: true });
+    renderPage(<CodePanel conversationId="c1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Work on a GitHub repository" }));
+    expect(await screen.findByRole("dialog", { name: "Work on a repository" })).toBeInTheDocument();
   });
 
   it("offers Sync for an asleep workspace", async () => {
@@ -140,5 +150,23 @@ describe("the chat's Git tab", () => {
     fireEvent.click((await screen.findAllByRole("button", { name: "Open in terminal" }))[0]!);
     expect(store.showTab).toHaveBeenCalledWith("c1", "terminal");
     expect(store.workspace.takeCommand("c1")).toBe("git status");
+  });
+  it("pushes to the linked GitHub repository from the chat, with no token asked", async () => {
+    const link = { repository: "jen/gaudi", owner: "jen", name: "gaudi", branch: "main", url: "https://github.com/jen/gaudi", private: true, autoPush: false, toPush: 2, toPull: 0, mine: true };
+    const calls = mockApi((path) => (path.endsWith("/code/push") ? { pushed: 2 } : { ...base, changes: [], behind: 0, ahead: 0, link }), { code: true });
+    renderPage(<CodePanel conversationId="c1" />);
+    expect(await screen.findByRole("link", { name: "jen/gaudi" })).toHaveAttribute("href", "https://github.com/jen/gaudi");
+    expect(screen.getByText("Linked to GitHub")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Push 2" }));
+    await waitFor(() => expect(calls.find((c) => c.path === "/api/projects/p1/code/push")?.method).toBe("POST"));
+  });
+
+  it("sends a chat to the Code tab when GitHub has commits to bring in first", async () => {
+    const link = { repository: "jen/gaudi", owner: "jen", name: "gaudi", branch: "main", url: "https://github.com/jen/gaudi", private: true, autoPush: false, toPush: 1, toPull: 3, mine: true };
+    mockApi(() => ({ ...base, link }), { code: true });
+    renderPage(<CodePanel conversationId="c1" />);
+    expect(await screen.findByRole("link", { name: "jen/gaudi" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Push/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Code tab/ })).toHaveAttribute("href", "/projects/p1/code");
   });
 });

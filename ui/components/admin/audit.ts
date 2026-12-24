@@ -133,6 +133,8 @@ export function auditSentence(e: AuditEvent): Part[] {
     "connection.create": () => trim([actor, " added the shared connection ", target("")]),
     "connection.update": () => trim([actor, " changed the shared connection ", target("")]),
     "connection.delete": () => trim([actor, " removed the shared connection ", target("")]),
+    "github.app.set": () => trim([actor, " set up the GitHub App ", quoted(m.name)]),
+    "github.app.removed": () => trim([actor, " removed the GitHub App ", quoted(m.name)]),
     mcp_chat_started: () => [actor, " started a chat over MCP"],
     mcp_message_sent: () => [actor, " sent a message over MCP"],
     mcp_chat_stopped: () => [actor, " stopped a reply over MCP"],

@@ -5,7 +5,8 @@
 // (importDialog, repoFields, importRepo), which the new-project form can use too.
 
 import { useQueryClient } from "@tanstack/react-query";
-import { ChevronRight, Download, ExternalLink, Globe, Upload } from "lucide-react";
+import { ChevronRight, Download, ExternalLink, FolderGit2, Globe, Upload } from "lucide-react";
+import Link from "next/link";
 import { useState } from "react";
 import { toast } from "sonner";
 import { CheckField, FormActions, FormDialog, FormError, Note, TextField, useSubmit } from "@/components/manage/kit";
@@ -14,7 +15,8 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { api } from "@/lib/api";
-import { type CodeOverview, projectCodePath, slug } from "@/lib/code/model";
+import { useGithub } from "@/lib/code/github";
+import { type CodeOverview, codeHref, projectCodePath, slug } from "@/lib/code/model";
 import { startDownload } from "@/lib/workspace/model";
 import { count } from "@/lib/format";
 
@@ -42,6 +44,7 @@ function Part({ icon: Icon, title, text, children }: { icon: typeof Download; ti
 
 export function ExportDialog({ projectId, name, overview, open, onOpenChange }: { projectId: string; name: string; overview?: CodeOverview | null; open: boolean; onOpenChange: (open: boolean) => void }) {
   const queries = useQueryClient();
+  const github = useGithub().data;
   const last = overview?.exports?.find((e) => e.kind === "github");
   const [owner, repo] = last ? last.target.split("/") : ["", slug(name)];
   const [history, setHistory] = useState(true);
@@ -116,42 +119,58 @@ export function ExportDialog({ projectId, name, overview, open, onOpenChange }: 
             </Button>
           </div>
         </Part>
-        <Part icon={Upload} title="Push to GitHub" text="Every commit goes along. The repository is created if it doesn’t exist yet.">
-          <form className="grid gap-3" onSubmit={push.onSubmit}>
-            <div className="grid grid-cols-[1fr_auto_1fr] items-end gap-2">
-              <TextField id="code-gh-owner" label="Owner" defaultValue={owner} placeholder="Your account" maxLength={39} autoComplete="off" spellCheck={false} />
-              <span className="pb-2 text-muted-foreground">/</span>
-              <TextField id="code-gh-name" label="Repository" defaultValue={repo} required maxLength={100} autoComplete="off" spellCheck={false} />
-            </div>
-            <div className="grid gap-1.5">
-              <Label>Visibility</Label>
-              <RadioGroup value={visibility} onValueChange={setVisibility} className="flex gap-4">
-                <label className="flex items-center gap-2 text-md">
-                  <RadioGroupItem value="private" /> Private
-                </label>
-                <label className="flex items-center gap-2 text-md">
-                  <RadioGroupItem value="public" /> Public
-                </label>
-              </RadioGroup>
-            </div>
-            <TextField
-              id="code-gh-token"
-              label="GitHub token"
-              type="password"
-              required
-              autoComplete="off"
-              spellCheck={false}
-              placeholder="github_pat_…"
-              help="Used for this push only and never kept. A fine-grained token needs Contents: read and write, plus Administration: read and write to create the repository."
-            />
-            <FormError message={push.error} />
-            <FormActions>
-              <Button type="submit" disabled={push.busy}>
-                <Upload /> {push.busy ? "Pushing…" : "Push to GitHub"}
+        {github?.available ? (
+          <Part
+            icon={FolderGit2}
+            title="GitHub"
+            text={overview?.link ? `The project is linked to ${overview.link.repository}. Push to it and pull from it on the project’s Code tab.` : "Link the project to a repository once, on its Code tab. After that, pushing and pulling take one click and no token."}
+          >
+            <div>
+              <Button asChild size="sm" variant="outline">
+                <Link href={codeHref(projectId)} onClick={() => close(false)}>
+                  <FolderGit2 /> Open the Code tab
+                </Link>
               </Button>
-            </FormActions>
-          </form>
-        </Part>
+            </div>
+          </Part>
+        ) : (
+        <Part icon={Upload} title="Push to GitHub" text="Every commit goes along. The repository is created if it doesn’t exist yet.">
+            <form className="grid gap-3" onSubmit={push.onSubmit}>
+              <div className="grid grid-cols-[1fr_auto_1fr] items-end gap-2">
+                <TextField id="code-gh-owner" label="Owner" defaultValue={owner} placeholder="Your account" maxLength={39} autoComplete="off" spellCheck={false} />
+                <span className="pb-2 text-muted-foreground">/</span>
+                <TextField id="code-gh-name" label="Repository" defaultValue={repo} required maxLength={100} autoComplete="off" spellCheck={false} />
+              </div>
+              <div className="grid gap-1.5">
+                <Label>Visibility</Label>
+                <RadioGroup value={visibility} onValueChange={setVisibility} className="flex gap-4">
+                  <label className="flex items-center gap-2 text-md">
+                    <RadioGroupItem value="private" /> Private
+                  </label>
+                  <label className="flex items-center gap-2 text-md">
+                    <RadioGroupItem value="public" /> Public
+                  </label>
+                </RadioGroup>
+              </div>
+              <TextField
+                id="code-gh-token"
+                label="GitHub token"
+                type="password"
+                required
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="github_pat_…"
+                help="Used for this push only and never kept. A fine-grained token needs Contents: read and write, plus Administration: read and write to create the repository."
+              />
+              <FormError message={push.error} />
+              <FormActions>
+                <Button type="submit" disabled={push.busy}>
+                  <Upload /> {push.busy ? "Pushing…" : "Push to GitHub"}
+                </Button>
+              </FormActions>
+            </form>
+          </Part>
+        )}
         <Part icon={Globe} title="Put a site online" text="Push to GitHub first. Then import the repository in Vercel or Netlify, or turn on GitHub Pages in its settings. Each later push redeploys it." />
       </div>
     </FormDialog>

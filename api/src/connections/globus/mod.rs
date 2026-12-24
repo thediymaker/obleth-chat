@@ -17,6 +17,7 @@
 //! reach the model, the page or a log.
 pub mod auth;
 mod files;
+pub mod steps;
 
 use super::{mcp::Tool, output, Connections};
 use crate::{error::ApiError, AppState};
@@ -866,9 +867,12 @@ fn wake_key(task: &str) -> String {
     format!("globus-task:{task}")
 }
 
-/// Where a call runs: the chat and reply that made it, for recording a transfer.
+/// Where a call runs: the chat and reply, or the run of an app, that made it, for
+/// recording a transfer.
 pub struct Place {
-    pub conversation: Uuid,
+    pub conversation: Option<Uuid>,
+    /// The run of an app that made it, instead of a chat.
+    pub run: Option<Uuid>,
     pub message: Option<Uuid>,
     pub call: String,
 }
@@ -1346,8 +1350,8 @@ impl Client {
         let destination = self.collection_name(&plan.destination).await;
         let options = json!({"sync": plan.sync, "verify": plan.verify, "notes": plan.notes()});
         let recorded: Result<Recorded, sqlx::Error> = sqlx::query_as(&format!(
-            "INSERT INTO globus_transfers(id,owner_id,connection_id,conversation_id,message_id,call_id,task_id,submission_id,label,source_id,source_name,destination_id,destination_name,items,options) \
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) \
+            "INSERT INTO globus_transfers(id,owner_id,connection_id,conversation_id,message_id,call_id,task_id,submission_id,label,source_id,source_name,destination_id,destination_name,items,options,app_run_id) \
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) \
              ON CONFLICT (owner_id,task_id) DO UPDATE SET call_id=EXCLUDED.call_id RETURNING {RECORDED}"
         ))
         .bind(Uuid::new_v4())
@@ -1365,6 +1369,7 @@ impl Client {
         .bind(destination.as_deref().unwrap_or(&plan.destination))
         .bind(plan.items_json())
         .bind(&options)
+        .bind(place.run)
         .fetch_one(&self.connections.pool)
         .await;
         if let Err(error) = &recorded {

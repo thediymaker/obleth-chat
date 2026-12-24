@@ -1732,7 +1732,8 @@ impl Toolset {
             Backend::Kubernetes(client) => client.call(&name, &arguments).await,
             Backend::Globus(client) => {
                 let place = globus::Place {
-                    conversation,
+                    conversation: Some(conversation),
+                    run: None,
                     message,
                     call: call.to_owned(),
                 };

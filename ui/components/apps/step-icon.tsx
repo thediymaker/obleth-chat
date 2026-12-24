@@ -1,4 +1,4 @@
-import { BookOpen, Box, Code, CornerDownLeft, GitBranch, Globe, type LucideIcon, MessageSquare, Repeat, Split } from "lucide-react";
+import { ArrowRightLeft, BookOpen, Box, Code, CornerDownLeft, FileInput, FileOutput, Folder, GitBranch, Globe, type LucideIcon, MessageSquare, Repeat, Split } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 /** Each step type's icon and accent (one of Chat's project colors). */
@@ -10,6 +10,10 @@ export const STEP_LOOK: Record<string, { icon: LucideIcon; color: string }> = {
   if: { icon: GitBranch, color: "gold" },
   for_each: { icon: Repeat, color: "rose" },
   http: { icon: Globe, color: "blue" },
+  copy_files: { icon: ArrowRightLeft, color: "green" },
+  list_folder: { icon: Folder, color: "green" },
+  read_file: { icon: FileInput, color: "green" },
+  write_file: { icon: FileOutput, color: "green" },
   response: { icon: CornerDownLeft, color: "green" },
 };
 const FALLBACK = { icon: Box, color: "gray" };

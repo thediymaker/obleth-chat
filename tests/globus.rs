@@ -448,6 +448,7 @@ impl Write for Capture {
 
 struct Fixture {
     app: Router,
+    state: AppState,
     stand: Stand,
     gateway_seen: Seen,
     /// Questions put to a decision.
@@ -527,7 +528,8 @@ async fn fixture(pool: PgPool) -> Fixture {
             .globus_hosts(hosts),
     );
     Fixture {
-        app: router(state, "branding".into()),
+        app: router(state.clone(), "branding".into()),
+        state,
         stand,
         gateway_seen,
         verdicts,
@@ -2535,4 +2537,250 @@ async fn a_file_is_written_only_when_allowed_and_replaced_only_when_asked(pool: 
             "{text}"
         );
     }
+}
+
+// ---- Apps that work on Globus ----
+
+/// Makes and publishes an app of the administrator's with these steps: its id.
+async fn published(f: &Fixture, admin: &(String, String), definition: Value) -> String {
+    let (status, project) = call(
+        &f.app,
+        "POST",
+        "/api/projects",
+        json!({"name": "Beamline"}),
+        admin,
+    )
+    .await;
+    assert!(status.is_success(), "{project}");
+    let project = project["project"]["id"].as_str().unwrap().to_owned();
+    let (status, app) = call(
+        &f.app,
+        "POST",
+        &format!("/api/projects/{project}/app"),
+        json!({"definition": definition}),
+        admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let id = app["app"]["id"].as_str().unwrap().to_owned();
+    let (status, app) = call(
+        &f.app,
+        "POST",
+        &format!("/api/apps/{id}/publish"),
+        Value::Null,
+        admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{app}");
+    id
+}
+
+async fn begin(f: &Fixture, admin: &(String, String), app: &str, inputs: Value) -> String {
+    let path = format!("/api/apps/{app}/mine");
+    let (status, started) = call(&f.app, "POST", &path, json!({"inputs": inputs}), admin).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    started["runId"].as_str().unwrap().to_owned()
+}
+
+/// The person's run once `ready` holds of it, within 20 seconds.
+async fn until(
+    f: &Fixture,
+    admin: &(String, String),
+    app: &str,
+    run: &str,
+    ready: impl Fn(&Value) -> bool,
+) -> Value {
+    let mut last = Value::Null;
+    for _ in 0..200 {
+        let path = format!("/api/apps/{app}/mine/{run}");
+        let (status, found) = call(&f.app, "GET", &path, Value::Null, admin).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        if ready(&found["run"]) {
+            return found["run"].clone();
+        }
+        last = found;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the run never got there: {last}");
+}
+
+fn copy_app() -> Value {
+    json!({
+        "inputs": [{"name": "data", "type": "folder", "required": true}, {"name": "sample", "type": "text", "required": true}],
+        "steps": [
+            {"type": "copy_files", "id": "copy", "title": "Copy to scratch", "from": "{{inputs.data}}", "to": {"collection": DESTINATION, "path": "/scratch"}, "into": "{{inputs.sample}}"},
+            {"type": "response", "id": "out", "value": {"where": "{{steps.copy.path}}", "around": "{{steps.copy.folder.path}}", "files": "{{steps.copy.files}}"}}
+        ]
+    })
+}
+
+/// Ends the stand-in's transfer, and has the run's card look at it, which wakes the run.
+async fn finish_transfer(f: &Fixture, admin: &(String, String), run: &Value) {
+    f.stand.lock().unwrap().tasks.get_mut(TASK).unwrap()["status"] = json!("SUCCEEDED");
+    let id = run["transfers"][0]["transfer"]["id"].as_str().unwrap();
+    // A card asks Globus only when what Chat knows is a few seconds old.
+    sqlx::query("UPDATE globus_transfers SET checked_at = NOW() - INTERVAL '1 minute'")
+        .execute(&f.state.store.pool)
+        .await
+        .unwrap();
+    let path = format!("/api/globus/transfers/{id}");
+    let (status, _) = call(&f.app, "GET", &path, Value::Null, admin).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_app_copies_files_and_goes_on_when_they_are_there(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    connect(&f, &admin, "code-alice").await;
+    let app = published(&f, &admin, copy_app()).await;
+    let (_, page) = call(
+        &f.app,
+        "GET",
+        &format!("/api/apps/{app}/page"),
+        Value::Null,
+        &admin,
+    )
+    .await;
+    assert_eq!(page["app"]["form"], true);
+    assert_eq!(page["app"]["globus"], true);
+    assert_eq!(page["app"]["inputs"][0]["type"], "folder");
+
+    // A sample that would lead out of the folder never reaches Globus.
+    let data = json!({"collection": SOURCE, "path": "/data/run-7", "name": LONG_NAME});
+    let run = begin(
+        &f,
+        &admin,
+        &app,
+        json!({"data": data, "sample": "../../etc"}),
+    )
+    .await;
+    let failed = until(&f, &admin, &app, &run, |r| r["status"] == "failed").await;
+    assert!(
+        failed["error"].as_str().unwrap().contains("inside"),
+        "{failed}"
+    );
+    assert!(requests(&f, "POST", "/v0.10/transfer").is_empty());
+
+    let run = begin(&f, &admin, &app, json!({"data": data, "sample": "S-12"})).await;
+    let going = until(&f, &admin, &app, &run, |r| !r["transfers"][0].is_null()).await;
+    assert_eq!(going["status"], "running");
+    assert_eq!(going["now"]["title"], "Copy to scratch");
+    let sent = requests(&f, "POST", "/v0.10/transfer");
+    let sent: Value = serde_json::from_str(sent[0]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(sent["DATA"][0]["source_path"], "/data/run-7/");
+    assert_eq!(sent["DATA"][0]["destination_path"], "/scratch/S-12/run-7/");
+    assert_eq!(sent["DATA"][0]["recursive"], true);
+
+    finish_transfer(&f, &admin, &going).await;
+    let done = until(&f, &admin, &app, &run, |r| r["status"] != "running").await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(
+        done["output"],
+        json!({"where": "/scratch/S-12/run-7/", "around": "/scratch/S-12/", "files": 5})
+    );
+    assert_eq!(done["trace"][0]["title"], "Copy to scratch");
+    // What passed between the steps is not the person's to see.
+    assert!(done["trace"][0]["output"].is_null());
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_run_steps")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_run_taken_up_again_follows_its_transfer_and_does_not_start_another(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    connect(&f, &admin, "code-alice").await;
+    let app = published(&f, &admin, copy_app()).await;
+    let data = json!({"collection": SOURCE, "path": "/data/run-7/"});
+    let run = begin(&f, &admin, &app, json!({"data": data, "sample": "S-12"})).await;
+    let going = until(&f, &admin, &app, &run, |r| !r["transfers"][0].is_null()).await;
+    // As after a restart: nobody renews the claim, and it has run out.
+    sqlx::query("UPDATE app_runs SET claim = gen_random_uuid(), claimed_until = NOW() - INTERVAL '1 second' WHERE id = $1::uuid")
+        .bind(&run)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let taken = obleth_chat::apps::lasting::sweep(&f.state).await.unwrap();
+    assert_eq!(taken, 1);
+    finish_transfer(&f, &admin, &going).await;
+    let done = until(&f, &admin, &app, &run, |r| r["status"] != "running").await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["transfers"].as_array().unwrap().len(), 1);
+    assert_eq!(requests(&f, "POST", "/v0.10/transfer").len(), 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn stopping_a_run_cancels_the_transfer_it_has_under_way(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    connect(&f, &admin, "code-alice").await;
+    let app = published(&f, &admin, copy_app()).await;
+    let data = json!({"collection": SOURCE, "path": "/data/run-7/"});
+    let run = begin(&f, &admin, &app, json!({"data": data, "sample": "S-12"})).await;
+    until(&f, &admin, &app, &run, |r| !r["transfers"][0].is_null()).await;
+    let stop = format!("/api/apps/{app}/mine/{run}/stop");
+    let ada = person(&f, &admin, "ada").await;
+    let (status, _) = call(&f.app, "POST", &stop, Value::Null, &ada).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(&f.app, "POST", &stop, Value::Null, &admin).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let cancel = format!("/v0.10/task/{TASK}/cancel");
+    assert_eq!(requests(&f, "POST", &cancel).len(), 1);
+    let stopped = until(&f, &admin, &app, &run, |_| true).await;
+    assert_eq!(stopped["status"], "failed");
+    assert_eq!(stopped["error"], "Stopped");
+    let (status, _) = call(&f.app, "POST", &stop, Value::Null, &admin).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_run_waits_for_consent_then_reads_and_writes_files(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    connect(&f, &admin, "code-alice").await;
+    f.stand
+        .lock()
+        .unwrap()
+        .files
+        .insert("/data/notes.txt".into(), b"beam 12 keV".to_vec());
+    let app = published(
+        &f,
+        &admin,
+        json!({
+            "inputs": [{"name": "folder", "type": "folder", "required": true}],
+            "steps": [
+                {"type": "list_folder", "id": "list", "folder": "{{inputs.folder}}", "ending": ".TXT"},
+                {"type": "for_each", "id": "each", "items": "{{steps.list}}", "steps": [
+                    {"type": "read_file", "id": "read", "file": "{{item}}"}
+                ]},
+                {"type": "write_file", "id": "write", "folder": "{{inputs.folder}}", "name": "summary.md", "content": "Read: {{steps.each.0}}"},
+                {"type": "response", "id": "out", "value": {"file": "{{steps.write.path}}"}}
+            ]
+        }),
+    )
+    .await;
+    let folder = json!({"folder": {"collection": SOURCE, "path": "/data/"}});
+    let run = begin(&f, &admin, &app, folder.clone()).await;
+    let waiting = until(&f, &admin, &app, &run, |r| !r["now"]["need"].is_null()).await;
+    assert_eq!(waiting["status"], "running");
+    assert_eq!(waiting["now"]["need"]["reason"], "consent");
+    assert_eq!(waiting["now"]["need"]["scopes"], files_scopes());
+    // The person gives it, and the run goes on by itself.
+    connect_files(&f, &admin).await;
+    let done = until(&f, &admin, &app, &run, |r| r["status"] != "running").await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["output"], json!({"file": "/data/summary.md"}));
+    let written = f.stand.lock().unwrap().files["/data/summary.md"].clone();
+    assert_eq!(written, b"Read: beam 12 keV");
+    // A file already there stays, and the run says so.
+    let run = begin(&f, &admin, &app, folder).await;
+    let kept = until(&f, &admin, &app, &run, |r| r["status"] != "running").await;
+    assert!(
+        kept["error"].as_str().unwrap().contains("already there"),
+        "{kept}"
+    );
 }

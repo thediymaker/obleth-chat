@@ -64,6 +64,15 @@ pub(super) struct Folder {
 }
 
 impl Folder {
+    /// The entries on this page of the folder.
+    pub(super) fn entries(&self) -> &[Value] {
+        &self.entries
+    }
+    /// Whether the folder has entries after these.
+    pub(super) fn goes_on(&self) -> bool {
+        self.more > 0
+    }
+
     /// The card a reply shows, and what the page gets when it opens a folder itself.
     pub fn json(&self) -> Value {
         json!({
@@ -555,6 +564,36 @@ impl Client {
         ))
     }
 
+    /// A whole text file of up to what Chat writes, for an app's step.
+    pub(super) async fn whole(&mut self, collection: &str, at: &str) -> Result<String, Failure> {
+        let (url, scopes) = self.address(collection, at).await?;
+        let answer = self
+            .file(collection, &scopes, Method::GET, &url, None, None)
+            .await?;
+        if !answer.status().is_success() {
+            return Err(self.file_refused(answer, at).await);
+        }
+        let large = answer
+            .content_length()
+            .is_some_and(|length| length > WRITTEN as u64);
+        // One byte more than fits tells a file that is too large from one that just fits.
+        let bytes = if large {
+            vec![0; WRITTEN + 1]
+        } else {
+            window(answer, 0, WRITTEN + 1).await?
+        };
+        if bytes.len() > WRITTEN {
+            return Err(Failure::Refused(format!(
+                "{at} is larger than {}, the most a step reads. Copy it to where a job can work on it",
+                size(WRITTEN as f64)
+            )));
+        }
+        String::from_utf8(bytes)
+            .ok()
+            .filter(|text| !text.contains('\0'))
+            .ok_or_else(|| Failure::Refused(format!("{at} is not a text file")))
+    }
+
     pub(super) async fn write(&mut self, args: &Value) -> Result<String, Failure> {
         let collection = id(args, "collection_id", "a collection")?;
         let (at, content, replace) = written(args).map_err(Failure::Refused)?;
@@ -798,7 +837,8 @@ pub(super) async fn start(
     .await?
     .ok_or_else(ApiError::not_found)?;
     let place = Place {
-        conversation,
+        conversation: Some(conversation),
+        run: None,
         message: Some(input.message),
         call: format!("{BY_HAND}{}", Uuid::new_v4()),
     };

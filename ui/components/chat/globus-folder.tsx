@@ -21,7 +21,7 @@ import { useChatStore } from "./chat-provider";
 import { NeedCard, TransferCard } from "./transfer-card";
 
 /** A folder and the way through its neighbours: only the last one asked for is shown. */
-function useFolder(start: GlobusFolder | null) {
+export function useFolder(start: GlobusFolder | null) {
   const [folder, setFolder] = useState(start);
   const [need, setNeed] = useState<FolderAnswer["need"] | null>(null);
   const [problem, setProblem] = useState("");
@@ -93,8 +93,8 @@ function NewFolder({ at }: { at: Folders }) {
 
 const ICON = { dir: Folder, file: File, link: Link2 };
 
-/** A folder's entries, to open and, with `picked`, to pick from. */
-function Entries({ at, picked, onPick }: { at: Folders; picked?: Set<string>; onPick?: (next: Set<string>) => void }) {
+/** A folder's entries, to open and, with `picked`, to pick from; with `onChoose`, a file is chosen by a click. */
+export function Entries({ at, picked, onPick, onChoose }: { at: Folders; picked?: Set<string>; onPick?: (next: Set<string>) => void; onChoose?: (file: FolderEntry) => void }) {
   const { folder, busy, hidden, ask } = at;
   const [filter, setFilter] = useState("");
   const path = folder?.path ?? "";
@@ -165,6 +165,10 @@ function Entries({ at, picked, onPick }: { at: Folders; picked?: Set<string>; on
                   {label}
                   <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                 </button>
+              ) : onChoose && entry.type === "file" ? (
+                <button type="button" onClick={() => onChoose(entry)} className="flex min-w-0 flex-1 items-center gap-2 py-1.5 text-left">
+                  {label}
+                </button>
               ) : (
                 <span className="flex min-w-0 flex-1 items-center gap-2 py-1.5">{label}</span>
               )}
@@ -186,7 +190,7 @@ function Entries({ at, picked, onPick }: { at: Folders; picked?: Set<string>; on
   );
 }
 
-function Trouble({ at }: { at: Folders }) {
+export function Trouble({ at }: { at: Folders }) {
   return (
     <>
       {at.problem && <p role="alert" className="text-sm break-words text-destructive-foreground">{at.problem}</p>}
@@ -195,8 +199,8 @@ function Trouble({ at }: { at: Folders }) {
   );
 }
 
-/** Finds the collection a transfer goes to: the person's recent ones, or by name. */
-function PickCollection({ onPick }: { onPick: (c: GlobusCollection) => void }) {
+/** Finds a collection: the person's recent ones, or by name. */
+export function PickCollection({ onPick }: { onPick: (c: GlobusCollection) => void }) {
   const [query, setQuery] = useState("");
   const [found, setFound] = useState<GlobusCollection[] | null>(null);
   const [problem, setProblem] = useState("");

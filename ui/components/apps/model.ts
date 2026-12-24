@@ -4,9 +4,22 @@
 // and a step by its list path and index, such as "steps.2.paths.0.steps.1".
 // The server (api/src/apps/engine.rs) is the source of truth for these shapes.
 
-export type StepType = "agent" | "search" | "code" | "decide" | "if" | "for_each" | "http" | "response";
+export type StepType = "agent" | "search" | "code" | "decide" | "if" | "for_each" | "http" | "copy_files" | "list_folder" | "read_file" | "write_file" | "response";
 export type Test = "is_empty" | "not_empty" | "equals" | "not_equals" | "contains" | "more_than" | "less_than";
-export type Kind = "text" | "number" | "boolean" | "json";
+export type Kind = "text" | "number" | "boolean" | "json" | "file" | "folder";
+
+/** A file or folder on Globus: its collection and the path there, a folder's with a slash at the end. */
+export interface Place {
+  collection: string;
+  path: string;
+  /** The collection's name, for people. */
+  name?: string;
+}
+/** A place as a step holds it: one chosen for good, or a reference such as "{{inputs.data}}". */
+export type PlaceRef = Place | string;
+export const isPlace = (value: unknown): value is Place => !!value && typeof value === "object" && typeof (value as Place).collection === "string" && typeof (value as Place).path === "string";
+/** A place in words: where on which collection. */
+export const placeText = (value: unknown): string => (isPlace(value) ? `${value.path} on ${value.name || "Globus"}` : typeof value === "string" ? value : value == null ? "" : JSON.stringify(value));
 
 export interface Rule {
   value?: string;
@@ -50,6 +63,19 @@ export interface Step {
   url?: string;
   headers?: Record<string, string>;
   body?: unknown;
+  // copy_files
+  from?: PlaceRef;
+  to?: PlaceRef;
+  into?: string;
+  // list_folder, write_file
+  folder?: PlaceRef;
+  ending?: string;
+  // read_file
+  file?: PlaceRef;
+  // write_file
+  name?: string;
+  content?: string;
+  overwrite?: boolean;
   // code
   code?: string;
   // response
@@ -75,6 +101,10 @@ export const TYPES: [StepType, string, string][] = [
   ["if", "If", "branch"],
   ["for_each", "For each", "refresh"],
   ["http", "HTTP request", "globe"],
+  ["copy_files", "Copy files", "transfer"],
+  ["list_folder", "List a folder", "folder"],
+  ["read_file", "Read a file", "file"],
+  ["write_file", "Write a file", "save"],
   ["response", "Response", "download"],
 ];
 export const TYPE: Record<string, { name: string; glyph: string }> = Object.fromEntries(TYPES.map(([id, name, glyph]) => [id, { name, glyph }]));
@@ -87,6 +117,10 @@ export const TYPE_HELP: Record<StepType, string> = {
   if: "Rules pick a path",
   for_each: "Run steps for every item of a list",
   http: "Call a public web address",
+  copy_files: "Copy between Globus collections and wait",
+  list_folder: "The files in a Globus folder",
+  read_file: "A text file on Globus",
+  write_file: "Save text to a Globus folder",
   response: "Answer and stop",
 };
 export const TESTS: [Test, string][] = [
@@ -104,9 +138,14 @@ export const KINDS: [Kind, string][] = [
   ["number", "Number"],
   ["boolean", "True or false"],
   ["json", "JSON"],
+  ["file", "File on Globus"],
+  ["folder", "Folder on Globus"],
 ];
 export const MAX_RULES = 3;
 export const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+/** Whether any step works on Globus. */
+export const usesGlobus = (steps: Step[] = []): boolean =>
+  steps.some((s) => ["copy_files", "list_folder", "read_file", "write_file"].includes(s.type) || usesGlobus(s.steps) || (s.paths || []).some((p) => usesGlobus(p.steps)) || usesGlobus(s.otherwise));
 export const isBranching = (s: Step) => s.type === "decide" || s.type === "if" || s.type === "for_each";
 
 /** The value at a dotted path, such as "steps.0.paths.1.steps". */
@@ -133,6 +172,10 @@ const DEFAULTS = (model: string): Record<StepType, Partial<Step>> => ({
   if: { paths: [{ when: [{ value: "{{inputs.question}}", test: "is_empty" }], steps: [] }], otherwise: [] },
   for_each: { items: "{{inputs.items}}", steps: [], concurrency: 4 },
   http: { method: "GET", url: "https://", headers: {}, body: null },
+  copy_files: { from: "{{inputs.data}}", to: "", into: "" },
+  list_folder: { folder: "{{inputs.data}}", ending: "" },
+  read_file: { file: "{{item}}" },
+  write_file: { folder: "", name: "result.md", content: "{{steps.agent}}", overwrite: false },
   response: { value: { answer: "{{steps.agent}}" } },
 });
 /** A new step of a type, with the defaults the old step editor started from. */
@@ -161,6 +204,10 @@ export function summary(s: Step): string {
   if (s.type === "if") return "Rules, checked in order";
   if (s.type === "for_each") return `Each of ${s.items}, ${s.concurrency || 4} at a time`;
   if (s.type === "http") return `${s.method} ${s.url}`;
+  if (s.type === "copy_files") return `${placeText(s.from)} to ${placeText(s.to) || "no folder yet"}${s.into ? `, into ${s.into}` : ""}`;
+  if (s.type === "list_folder") return `${placeText(s.folder)}${s.ending ? ` · only ${s.ending}` : ""}`;
+  if (s.type === "read_file") return placeText(s.file);
+  if (s.type === "write_file") return `${s.name} in ${placeText(s.folder) || "no folder yet"}`;
   if (s.type === "response") return typeof s.value === "string" ? s.value : JSON.stringify(s.value);
   return "";
 }

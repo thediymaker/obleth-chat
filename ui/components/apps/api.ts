@@ -2,7 +2,8 @@
 // suggested-app card and an app's own chat page (/a/<id>/<slug>).
 
 import { api } from "@/lib/api";
-import type { Definition } from "./model";
+import type { GlobusNeed, Transfer } from "@/lib/chat/transfer-card";
+import type { Definition, Field } from "./model";
 import type { TraceEntry } from "./layout";
 
 export interface App {
@@ -21,7 +22,7 @@ export interface App {
 }
 export interface AppRun {
   id: string;
-  trigger: "api" | "test" | "chat";
+  trigger: "api" | "test" | "chat" | "form";
   version: number;
   status: "completed" | "failed" | "running";
   error: string | null;
@@ -30,6 +31,19 @@ export interface AppRun {
   inputs?: unknown;
   output?: unknown;
   trace?: TraceEntry[];
+  /** What a run that goes on is doing. */
+  now?: RunNow | null;
+  /** The Globus transfers the run started, on the person's own runs. */
+  transfers?: { connectionId: string; transfer: Transfer }[];
+}
+/** The step a run is on, and what keeps it waiting. */
+export interface RunNow {
+  id: string;
+  type: string;
+  title: string;
+  waiting?: string;
+  /** What Globus needs from the person before the run goes on. */
+  need?: Omit<GlobusNeed, "key"> | null;
 }
 export interface AppKey {
   id: string;
@@ -40,11 +54,12 @@ export interface AppKey {
 }
 export interface TryResult {
   runId: string;
-  status: "completed" | "failed";
+  status: "completed" | "failed" | "running";
   output: unknown;
   error: string | null;
   trace: TraceEntry[];
-  ms: number;
+  ms: number | null;
+  now?: RunNow | null;
 }
 
 export const appKeys = {
@@ -69,7 +84,8 @@ export const saveApp = async (app: App, definition: Definition, details: { name?
 export const deleteApp = (app: App) => api.request(appPath(app.id), { method: "DELETE" });
 export const publishApp = async (app: App) => (await api.request<{ app: App }>(`${appPath(app.id)}/publish`, { method: "POST" })).app;
 export const unpublishApp = async (app: App) => (await api.request<{ app: App }>(`${appPath(app.id)}/unpublish`, { method: "POST" })).app;
-export const tryApp = (app: App, inputs: Record<string, unknown>) => api.request<TryResult>(`${appPath(app.id)}/test`, { method: "POST", body: { inputs } });
+/** Starts a try of the draft, which goes on by itself: its run's id, to follow with getRun. */
+export const tryApp = async (app: App, inputs: Record<string, unknown>) => (await api.request<{ runId: string }>(`${appPath(app.id)}/test`, { method: "POST", body: { inputs, background: true } })).runId;
 export const listRuns = async (appId: string) => (await api.request<{ runs?: AppRun[] }>(`${appPath(appId)}/runs`)).runs ?? [];
 export const getRun = async (appId: string, runId: string) => (await api.request<{ run: AppRun }>(`${appPath(appId)}/runs/${encodeURIComponent(runId)}`)).run;
 export const listKeys = async (appId: string) => (await api.request<{ keys?: AppKey[] }>(`${appPath(appId)}/keys`)).keys ?? [];
@@ -90,6 +106,10 @@ export interface AppPage {
   history: boolean;
   /** Other required inputs, which a chat can't fill. */
   missing: string[];
+  /** It takes more than a chat message, or works on Globus, so its page is a form. */
+  form: boolean;
+  globus: boolean;
+  inputs: Field[];
   /** Set for the project's owner, for a way back to the App tab. */
   projectId: string | null;
 }
@@ -103,6 +123,14 @@ export interface ChatReply {
   output: unknown;
   error: string | null;
 }
+export const myRunsKey = (id: string) => ["apps", "mine", id] as const;
+export const myRunKey = (id: string, run: string) => ["apps", "mine", id, run] as const;
+/** Starts a run of the published app from its page. It goes on without the page. */
+export const startRun = async (id: string, inputs: Record<string, unknown>) => (await api.request<{ runId: string }>(`${appPath(id)}/mine`, { method: "POST", body: { inputs } })).runId;
+export const listMyRuns = async (id: string) => (await api.request<{ runs?: AppRun[] }>(`${appPath(id)}/mine`)).runs ?? [];
+export const getMyRun = async (id: string, run: string) => (await api.request<{ run: AppRun }>(`${appPath(id)}/mine/${encodeURIComponent(run)}`)).run;
+/** Stops one of the person's runs, a try included, and cancels its transfers. */
+export const stopRun = (id: string, run: string) => api.request(`${appPath(id)}/mine/${encodeURIComponent(run)}/stop`, { method: "POST", timeout: 60_000 });
 export const appPageKey = (id: string) => ["apps", "page", id] as const;
 export const getAppPage = async (id: string) => (await api.request<{ app: AppPage }>(`${appPath(id)}/page`)).app;
 // The server lets a run go on for five minutes and finishes it even if the page stops

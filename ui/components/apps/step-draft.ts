@@ -1,7 +1,7 @@
 // The step editor's fields as text, and the step they describe, so a step reads
 // back the same.
 
-import { type Branch, type Choice, COMPARES, type Definition, type Field, type Kind, MAX_RULES, parseLoose, pretty, type Rule, type Step, type Test } from "./model";
+import { type Branch, type Choice, COMPARES, type Definition, type Field, isPlace, type Kind, MAX_RULES, parseLoose, type Place, type PlaceRef, pretty, type Rule, type Step, type Test } from "./model";
 
 export interface RuleDraft {
   value: string;
@@ -35,6 +35,15 @@ export interface StepDraft {
   headers: string;
   body: string;
   value: string;
+  from: PlaceRef;
+  to: PlaceRef;
+  into: string;
+  folder: PlaceRef;
+  ending: string;
+  file: PlaceRef;
+  name: string;
+  content: string;
+  overwrite: boolean;
 }
 
 const blankRule = (): RuleDraft => ({ value: "", test: "is_empty", to: "" });
@@ -71,6 +80,15 @@ export function toDraft(s: Step): StepDraft {
       .join("\n"),
     body: s.body == null ? "" : pretty(s.body),
     value: s.type === "response" ? pretty(s.value) : "",
+    from: s.from ?? "",
+    to: s.to ?? "",
+    into: s.into || "",
+    folder: s.folder ?? "",
+    ending: s.ending || "",
+    file: s.file ?? "",
+    name: s.name || "",
+    content: s.content || "",
+    overwrite: !!s.overwrite,
   };
 }
 
@@ -120,6 +138,10 @@ export function fromDraft(d: StepDraft, old: Step): Step {
     );
     Object.assign(s, { method: d.method, url: d.url.trim(), headers, body: d.body.trim() ? parseLoose(d.body) : null });
   }
+  if (s.type === "copy_files") Object.assign(s, { from: d.from, to: d.to, into: d.into.trim() });
+  if (s.type === "list_folder") Object.assign(s, { folder: d.folder, ending: d.ending.trim() });
+  if (s.type === "read_file") s.file = d.file;
+  if (s.type === "write_file") Object.assign(s, { folder: d.folder, name: d.name.trim(), content: d.content, overwrite: d.overwrite });
   if (s.type === "response") s.value = parseLoose(d.value);
   return s;
 }
@@ -128,19 +150,28 @@ export interface InputDraft {
   name: string;
   type: Kind;
   required: boolean;
+  /** What the app's page asks for. */
+  description?: string;
 }
-export const toInputDrafts = (inputs: Field[]): InputDraft[] => inputs.map((f) => ({ name: f.name, type: f.type || "text", required: !!f.required }));
+export const toInputDrafts = (inputs: Field[]): InputDraft[] => inputs.map((f) => ({ name: f.name, type: f.type || "text", required: !!f.required, description: f.description || "" }));
 /** The inputs the rows describe; a row without a name is dropped. */
 export const fromInputDrafts = (rows: InputDraft[]): Field[] =>
-  rows.map((f) => ({ name: f.name.trim(), type: f.type, required: f.required, description: "" })).filter((f) => f.name);
+  rows.map((f) => ({ name: f.name.trim(), type: f.type, required: f.required, description: (f.description || "").trim() })).filter((f) => f.name);
+
+/** What the fields of a try or of the app's page hold. */
+export type InputValues = Record<string, string | boolean | Place | undefined>;
 
 /** What a try sends: each field read by its type; empty ones are left out. Throws on bad JSON. */
-export function readTryInputs(inputs: Definition["inputs"], values: Record<string, string | boolean>): Record<string, unknown> {
+export function readTryInputs(inputs: Definition["inputs"], values: InputValues): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const f of inputs) {
     const raw = values[f.name];
     if (f.type === "boolean") {
       out[f.name] = !!raw;
+      continue;
+    }
+    if (f.type === "file" || f.type === "folder") {
+      if (isPlace(raw)) out[f.name] = raw;
       continue;
     }
     const text = typeof raw === "string" ? raw : "";
@@ -159,6 +190,6 @@ export function readTryInputs(inputs: Definition["inputs"], values: Record<strin
 
 /** The curl example of the API card. */
 export function curlExample(origin: string, endpoint: string, inputs: Field[]): string {
-  const example = inputs.reduce<Record<string, unknown>>((o, f) => ({ ...o, [f.name]: f.type === "number" ? 1 : f.type === "boolean" ? true : f.type === "json" ? [] : "…" }), {});
+  const example = inputs.reduce<Record<string, unknown>>((o, f) => ({ ...o, [f.name]: f.type === "number" ? 1 : f.type === "boolean" ? true : f.type === "json" ? [] : f.type === "file" || f.type === "folder" ? { collection: "…", path: f.type === "folder" ? "/…/" : "/…" } : "…" }), {});
   return `curl ${origin}${endpoint} \\\n  -H "Authorization: Bearer $APP_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(example)}'`;
 }

@@ -48,6 +48,10 @@ async fn session(pool: &PgPool, role: &str) -> Session {
     }
 }
 async fn fixture(pool: &PgPool) -> Router {
+    let state = state(pool).await;
+    apps::router(state.clone()).merge(projects::router(state))
+}
+async fn state(pool: &PgPool) -> AppState {
     let auth = Auth::new(
         pool.clone(),
         AuthConfig {
@@ -62,8 +66,7 @@ async fn fixture(pool: &PgPool) -> Router {
     )
     .await
     .unwrap();
-    let state = AppState::new(auth, pool.clone(), None, 4);
-    apps::router(state.clone()).merge(projects::router(state))
+    AppState::new(auth, pool.clone(), None, 4)
 }
 async fn send(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
     let result = app.clone().oneshot(request).await.unwrap();
@@ -780,4 +783,212 @@ async fn a_response_in_a_branch_ends_its_item(pool: PgPool) {
         .filter(|s| s["id"] == "late")
         .count();
     assert_eq!(late, 1, "{tried}");
+}
+
+// ---- Runs that last ----
+
+/// A published app of this administrator's: its id.
+async fn published(app: &Router, pool: &PgPool, admin: &Session, definition: Value) -> String {
+    let project = project(pool, admin.id).await;
+    let path = format!("/api/projects/{project}/app");
+    let (status, made) = call(app, admin, "POST", &path, json!({"definition": definition})).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let id = made["app"]["id"].as_str().unwrap().to_owned();
+    let path = format!("/api/apps/{id}/publish");
+    let (status, _) = call(app, admin, "POST", &path, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    id
+}
+async fn ended(app: &Router, user: &Session, id: &str, run: &str) -> Value {
+    for _ in 0..200 {
+        let path = format!("/api/apps/{id}/mine/{run}");
+        let (status, found) = call(app, user, "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        if found["run"]["status"] != "running" {
+            return found["run"].clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the run did not end");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_form_run_goes_on_by_itself_and_is_the_persons_own(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let (admin, other, member) = (
+        session(&pool, "admin").await,
+        session(&pool, "admin").await,
+        session(&pool, "user").await,
+    );
+    let id = published(&app, &pool, &admin, json!({
+        "inputs": [{"name": "energy", "type": "number", "required": true, "description": "Beam energy in keV"}],
+        "steps": [{"type": "code", "id": "double", "code": "return inputs.energy * 2;"}]
+    })).await;
+    let (_, page) = call(
+        &app,
+        &admin,
+        "GET",
+        &format!("/api/apps/{id}/page"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(page["app"]["form"], true);
+    assert_eq!(page["app"]["globus"], false);
+    assert_eq!(
+        page["app"]["inputs"][0]["description"],
+        "Beam energy in keV"
+    );
+    let mine = format!("/api/apps/{id}/mine");
+    let (status, _) = call(&app, &member, "POST", &mine, json!({"inputs": {}})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(&app, &admin, "POST", &mine, json!({"inputs": {}})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, started) = call(
+        &app,
+        &admin,
+        "POST",
+        &mine,
+        json!({"inputs": {"energy": 12}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let run = started["runId"].as_str().unwrap();
+    let done = ended(&app, &admin, &id, run).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["output"].as_f64(), Some(24.0));
+    assert!(done["trace"][0]["output"].is_null());
+    // Another administrator neither lists nor opens it; the app's owner sees the trace.
+    let (_, theirs) = call(&app, &other, "GET", &mine, Value::Null).await;
+    assert_eq!(theirs["runs"], json!([]));
+    let (status, _) = call(&app, &other, "GET", &format!("{mine}/{run}"), Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, runs) = call(&app, &admin, "GET", &mine, Value::Null).await;
+    assert_eq!(runs["runs"][0]["inputs"]["energy"], 12);
+    let path = format!("/api/apps/{id}/runs/{run}");
+    let (_, seen) = call(&app, &admin, "GET", &path, Value::Null).await;
+    assert_eq!(seen["run"]["trigger"], "form");
+    assert_eq!(seen["run"]["trace"][0]["output"], "24");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_run_taken_up_again_keeps_what_it_had_finished(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let state = state(&pool).await;
+    let admin = session(&pool, "admin").await;
+    let definition = json!({
+        "inputs": [{"name": "n", "type": "number"}],
+        "steps": [
+            {"type": "code", "id": "first", "code": "return 'ran again';"},
+            {"type": "if", "id": "which", "paths": [{"when": [{"code": "false"}], "steps": [
+                {"type": "for_each", "id": "each", "items": "{{steps.list}}", "steps": [
+                    {"type": "code", "id": "one", "code": "return 'ran ' + index;"}
+                ]}
+            ]}], "otherwise": [{"type": "code", "id": "no", "code": "return 'wrong path';"}]},
+            {"type": "response", "id": "out", "value": {"first": "{{steps.first}}", "each": "{{steps.each}}", "list": "{{steps.list}}"}}
+        ]
+    });
+    // The list the loop goes through, ahead of it.
+    let mut definition = definition;
+    definition["steps"].as_array_mut().unwrap().insert(
+        1,
+        json!({"type": "code", "id": "list", "code": "return [7, 8, 9];"}),
+    );
+    let id = published(&app, &pool, &admin, definition.clone()).await;
+    let run = Uuid::new_v4();
+    sqlx::query("INSERT INTO app_runs(id,app_id,version,trigger,actor_id,inputs,definition,claim,claimed_until) VALUES($1,$2,1,'form',$3,'{\"n\":1}',$4,gen_random_uuid(),NOW()-INTERVAL '1 minute')")
+        .bind(run).bind(&id).bind(admin.id).bind(&definition).execute(&pool).await.unwrap();
+    for (place, output, entry) in [
+        (
+            "first",
+            json!({"value": "kept"}),
+            json!({"id": "first", "type": "code", "title": "", "ms": 5, "ok": true, "output": "kept"}),
+        ),
+        ("which#path", json!({"value": 0}), Value::Null),
+        (
+            "each[1]/one",
+            json!({"value": null}),
+            json!({"id": "one", "type": "code", "title": "", "ms": 5, "ok": true, "output": "null"}),
+        ),
+    ] {
+        sqlx::query("INSERT INTO app_run_steps(run_id,place,output,entry) VALUES($1,$2,$3,NULLIF($4,'null'::jsonb))")
+            .bind(run).bind(place).bind(output).bind(entry).execute(&pool).await.unwrap();
+    }
+    assert_eq!(apps::lasting::sweep(&state).await.unwrap(), 1);
+    // Held now, so nobody else takes it.
+    assert_eq!(apps::lasting::sweep(&state).await.unwrap(), 0);
+    let done = ended(&app, &admin, &id, &run.to_string()).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    // The step that had finished, the path taken and the item done, even one that gave
+    // nothing, stay; the rest runs.
+    assert_eq!(
+        done["output"],
+        json!({"first": "kept", "each": ["ran 0", null, "ran 2"], "list": [7, 8, 9]})
+    );
+    let ids: Vec<&str> = done["trace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.iter().filter(|i| **i == "first").count(), 1);
+    assert_eq!(ids.iter().filter(|i| **i == "one").count(), 3);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_person_stops_a_run_and_has_only_so_many_going(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let admin = session(&pool, "admin").await;
+    let id = published(&app, &pool, &admin, json!({
+        "inputs": [{"name": "n", "type": "number"}],
+        "steps": [{"type": "code", "id": "quick", "code": "return 1;"}, {"type": "code", "id": "slow", "code": "while (true) {}"}]
+    })).await;
+    let mine = format!("/api/apps/{id}/mine");
+    let mut runs = vec![];
+    for _ in 0..5 {
+        let (status, started) = call(&app, &admin, "POST", &mine, json!({})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        runs.push(started["runId"].as_str().unwrap().to_owned());
+    }
+    let (status, _) = call(&app, &admin, "POST", &mine, json!({})).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let stop = format!("{mine}/{}/stop", runs[0]);
+    let (status, _) = call(&app, &admin, "POST", &stop, json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let stopped = ended(&app, &admin, &id, &runs[0]).await;
+    assert_eq!(stopped["error"], "Stopped");
+    // The others end by themselves, and the stopped one stays stopped.
+    let failed = ended(&app, &admin, &id, &runs[1]).await;
+    assert_eq!(failed["status"], "failed");
+    assert_ne!(failed["error"], "Stopped");
+    assert_eq!(failed["trace"][0]["id"], "quick");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let still = ended(&app, &admin, &id, &runs[0]).await;
+    assert_eq!(still["error"], "Stopped");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_try_can_go_on_in_the_background(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let admin = session(&pool, "admin").await;
+    let id = published(
+        &app,
+        &pool,
+        &admin,
+        json!({"inputs": [], "steps": [{"type": "code", "id": "one", "code": "return 1;"}]}),
+    )
+    .await;
+    let path = format!("/api/apps/{id}/test");
+    let (status, started) = call(&app, &admin, "POST", &path, json!({"background": true})).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let path = format!("/api/apps/{id}/runs/{}", started["runId"].as_str().unwrap());
+    for _ in 0..100 {
+        let (_, found) = call(&app, &admin, "GET", &path, Value::Null).await;
+        if found["run"]["status"] == "completed" {
+            assert_eq!(found["run"]["version"], 0);
+            assert_eq!(found["run"]["trace"][0]["output"], "1");
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the try did not end");
 }

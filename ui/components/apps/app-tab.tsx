@@ -16,7 +16,6 @@ import { Textarea } from "@/components/ui/textarea";
 import { copyText } from "@/lib/clipboard";
 import { when } from "@/lib/format";
 import { keys, useModels } from "@/lib/queries";
-import { cn } from "@/lib/utils";
 import {
   type App,
   appKeys,
@@ -32,13 +31,15 @@ import {
   publishApp,
   revokeKey,
   saveApp,
+  stopRun,
   tryApp,
   type TryResult,
   unpublishApp,
 } from "./api";
 import { DRAG_TYPE, FlowCanvas, type Selection } from "./flow-canvas";
 import { traceByStep } from "./layout";
-import { blank, type Definition, freshId, insertStep, isInside, listAt, moveStep, moveStepTo, pathOf, removeStep, replaceStep, splitPath, staysPut, type Step, stepAt, type StepType, TYPE_HELP, TYPES } from "./model";
+import { blank, type Definition, usesGlobus, freshId, insertStep, isInside, listAt, moveStep, moveStepTo, pathOf, removeStep, replaceStep, splitPath, staysPut, type Step, stepAt, type StepType, TYPE_HELP, TYPES } from "./model";
+import { took } from "./run-parts";
 import { curlExample } from "./step-draft";
 import { StepIcon } from "./step-icon";
 import { InputsEditor, StepEditor } from "./step-editor";
@@ -100,6 +101,14 @@ function AppEditor({ app, projectId }: { app: App; projectId: string }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [dialog, setDialog] = useState<"" | "json" | "details">("");
+
+  const here = useRef(true);
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+    };
+  }, []);
 
   const setApp = useCallback((next: App | null) => client.setQueryData(appKeys.project(projectId), next), [client, projectId]);
   // The newest app, for saves started from a toast after later changes.
@@ -227,7 +236,16 @@ function AppEditor({ app, projectId }: { app: App; projectId: string }) {
     }
   }
   async function run(inputs: Record<string, unknown>) {
-    setResult(await tryApp(app, inputs));
+    setResult(null);
+    const id = await tryApp(app, inputs);
+    // Followed until it ends or the tab is left; it goes on either way.
+    for (let wait = 300; here.current; wait = Math.min(wait * 1.5, 5000)) {
+      const r = await getRun(app.id, id);
+      if (!here.current) return;
+      setResult({ runId: id, status: r.status, output: r.output, error: r.error, trace: r.trace ?? [], ms: r.ms, now: r.now });
+      if (r.status !== "running") break;
+      await new Promise((done) => setTimeout(done, wait));
+    }
     client.invalidateQueries({ queryKey: appKeys.runs(app.id) });
   }
 
@@ -336,7 +354,7 @@ function AppEditor({ app, projectId }: { app: App; projectId: string }) {
               )}
             </TabsContent>
             <TabsContent value="try" className="px-4 py-4">
-              <TryPanel inputs={app.definition.inputs} result={result} onRun={run} onClear={() => setResult(null)} />
+              <TryPanel inputs={app.definition.inputs} result={result} onRun={run} onStop={() => result && stopRun(app.id, result.runId).catch((e) => toast(messageOf(e)))} onClear={() => setResult(null)} />
             </TabsContent>
           </Tabs>
         </aside>
@@ -418,18 +436,20 @@ function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) 
 }
 
 function runLabel(r: AppRun, long = false) {
+  if (r.trigger === "form") return `${long ? "Run from the page" : "Page"} · v${r.version}`;
   return r.trigger === "test" ? "Test" : `${r.trigger === "chat" ? (long ? "Chat message" : "Chat") : long ? "API call" : "API"} · v${r.version}`;
 }
 
-/** What keeps the steps from working well on a chat page, if anything. Mirrors chat_fields in api/src/apps/mod.rs. */
-export function chatPageHints(inputs: Definition["inputs"]): { blocked: string; tip: string } {
+/** Whether the app's page is a form, and what helps a chat page. Mirrors page in api/src/apps/mod.rs. */
+export function pageHints({ inputs, steps }: Definition): { form: boolean; tip: string } {
   const isHistory = (f: Definition["inputs"][number]) => f.name === "history" && f.type === "json";
   const message = inputs.find((f) => (f.type ?? "text") === "text" && f.name !== "history");
   const missing = inputs.filter((f) => f.required && f !== message && !isHistory(f)).map((f) => f.name);
-  if (!message) return { blocked: "Add a text input: a chat message goes into the first one.", tip: "" };
-  if (missing.length) return { blocked: `A chat fills only ${message.name}. Make ${missing.join(", ")} optional, or the page can’t send.`, tip: "" };
+  if (usesGlobus(steps)) return { form: true, tip: "It is a form, because the app works on Globus. A run goes on after the page is closed." };
+  if (!message) return { form: true, tip: "It is a form. With a text input it would be a chat." };
+  if (missing.length) return { form: true, tip: `It is a form, because a chat fills only ${message.name}. Make ${missing.join(", ")} optional for a chat.` };
   return {
-    blocked: "",
+    form: false,
     tip: inputs.some(isHistory)
       ? `Messages go into ${message.name}; earlier turns into history.`
       : `Messages go into ${message.name}. Add a JSON input named history to give the app the earlier turns.`,
@@ -439,11 +459,11 @@ export function chatPageHints(inputs: Definition["inputs"]): { blocked: string; 
 function ChatPageCard({ app }: { app: App }) {
   const path = chatPagePath(app);
   const url = (typeof window === "undefined" ? "" : window.location.origin) + path;
-  const { blocked, tip } = chatPageHints(app.definition.inputs);
+  const { form, tip } = pageHints(app.definition);
   return (
     <section className="grid gap-3 rounded-lg border bg-card p-4">
       <div className="flex items-center justify-between gap-2">
-        <Eyebrow>Chat page</Eyebrow>
+        <Eyebrow>Page</Eyebrow>
         <div className="flex gap-1.5">
           <CopyButton text={url} label="Copy link" />
           {app.live && (
@@ -456,13 +476,13 @@ function ChatPageCard({ app }: { app: App }) {
         </div>
       </div>
       <p className="text-sm text-muted-foreground">
-        {app.live ? "People chat with the published version. Each message runs as the person chatting, with their access. Administrators only for now." : "Publish the app to turn its chat page on."}
+        {!app.live ? "Publish the app to turn its page on." : form ? "People fill in a form and start runs of the published version, as themselves. Administrators only for now." : "People chat with the published version. Each message runs as the person chatting, with their access. Administrators only for now."}
       </p>
       <div className="flex items-center gap-2 overflow-x-auto rounded-md bg-code p-3 font-mono text-xs">
         <MessageSquare className="size-3.5 shrink-0 text-muted-foreground" />
         <span className="whitespace-nowrap">{url}</span>
       </div>
-      {(blocked || tip) && <p className={cn("text-sm", blocked ? "text-destructive-foreground" : "text-muted-foreground")}>{blocked || tip}</p>}
+      {tip && <p className="text-sm text-muted-foreground">{tip}</p>}
     </section>
   );
 }
@@ -592,7 +612,7 @@ function RunsCard({ app, runs, onRefresh }: { app: App; runs: AppRun[]; onRefres
                 <RunStatus status={r.status} className="w-20 justify-center" />
                 <span className="grow">{runLabel(r)}</span>
                 <span className="text-xs text-faint">
-                  {r.ms == null ? "" : `${r.ms} ms · `}
+                  {r.ms == null ? "" : `${took(r.ms)} · `}
                   {when(r.startedAt)}
                 </span>
               </button>
@@ -610,7 +630,7 @@ function RunsCard({ app, runs, onRefresh }: { app: App; runs: AppRun[]; onRefres
         description={
           <span className="flex items-center gap-2">
             {open && <RunStatus status={open.status} />}
-            {open?.ms != null && <span>{open.ms} ms</span>}
+            {open?.ms != null && <span>{took(open.ms)}</span>}
           </span>
         }
         wide

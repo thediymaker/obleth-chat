@@ -2,11 +2,13 @@
 //! tries them on the draft, and publishes: the published version answers
 //! `POST /api/apps/{id}/run` for anyone holding one of the app's keys, as the person who
 //! made that key. The id is a fixed eight-character code, so apps never collide and a
-//! rename never breaks a caller. The published version also answers on a chat page,
-//! `/a/{id}/{slug}`, as the person chatting. For now only administrators make, run,
+//! rename never breaks a caller. The published version also has a page of its own,
+//! `/a/{id}/{slug}`: a chat, or a form when its inputs or steps take one, whose runs
+//! last as long as they need (lasting.rs). Both run as the person using it. For now only administrators make, run,
 //! call and chat with apps.
 mod code;
 pub mod engine;
+pub mod lasting;
 
 use crate::audit::{Action, Target};
 use crate::{
@@ -59,6 +61,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/apps/{id}/run", post(call))
         .route("/api/apps/{id}/page", get(page))
         .route("/api/apps/{id}/chat", post(chat))
+        .route("/api/apps/{id}/mine", get(mine).post(start))
+        .route("/api/apps/{id}/mine/{run}", get(mine_detail))
+        .route("/api/apps/{id}/mine/{run}/stop", post(mine_stop))
         .with_state(state)
 }
 
@@ -423,6 +428,7 @@ async fn execute(
                 collections,
                 trace: Mutex::new(vec![]),
                 taken: Default::default(),
+                hold: None,
             };
             let result = match tokio::time::timeout(RUN_TIMEOUT, run.go(&definition, inputs)).await
             {
@@ -469,6 +475,9 @@ async fn execute(
 struct TestInput {
     #[serde(default)]
     inputs: Value,
+    /// Answer with the run's id at once; its result is read from the app's runs.
+    #[serde(default)]
+    background: bool,
 }
 async fn test(
     State(state): State<AppState>,
@@ -479,6 +488,11 @@ async fn test(
     let (user, app) = editable(&state, &headers, &id, true).await?;
     let definition: Definition = serde_json::from_value(app.draft.clone())
         .map_err(|_| ApiError::bad("Save the steps again"))?;
+    if body.background {
+        definition.validate().map_err(ApiError::bad)?;
+        let run = lasting::begin(&state, &app, &definition, &body.inputs, &user, "test").await?;
+        return Ok(Json(json!({"runId": run, "status": "running"})));
+    }
     let outcome = execute(&state, &app, definition, &body.inputs, user, "test", None).await?;
     Ok(Json(outcome.view()))
 }
@@ -548,9 +562,9 @@ async fn runs(
     Ok(Json(json!({"runs": runs})))
 }
 /// A run as the page lists it. One still marked running long after its time ran out
-/// died with its replica.
+/// died with its replica, unless it is one that lasts and is taken up again.
 const RUN_FIELDS: &str = "'id', id, 'trigger', trigger, 'version', version, 'error', error, 'startedAt', started_at,
-    'status', CASE WHEN status = 'running' AND started_at < NOW() - INTERVAL '6 minutes' THEN 'failed' ELSE status END,
+    'status', CASE WHEN status = 'running' AND definition IS NULL AND started_at < NOW() - INTERVAL '6 minutes' THEN 'failed' ELSE status END,
     'ms', (EXTRACT(EPOCH FROM finished_at - started_at) * 1000)::BIGINT";
 
 async fn run_detail(
@@ -560,7 +574,9 @@ async fn run_detail(
 ) -> Result<Json<Value>, ApiError> {
     let (_, app) = editable(&state, &headers, &id, false).await?;
     let run: Value = sqlx::query_scalar(&format!(
-        "SELECT json_build_object({RUN_FIELDS}, 'inputs', inputs, 'output', output, 'trace', trace) FROM app_runs WHERE app_id = $1 AND id = $2"
+        "SELECT json_build_object({RUN_FIELDS}, 'inputs', inputs, 'output', output, 'now', now,
+             'trace', CASE WHEN status = 'running' THEN {} ELSE trace END) FROM app_runs r WHERE app_id = $1 AND id = $2",
+        lasting::KEPT_TRACE
     ))
     .bind(&app.id)
     .bind(run)
@@ -627,6 +643,9 @@ async fn page(
 ) -> Result<Json<Value>, ApiError> {
     let (user, app, definition) = live_app(&state, &headers, &id, false).await?;
     let fields = chat_fields(&definition);
+    // A chat fills one text; an app that takes more, or works on Globus, gets a form.
+    let globus = definition.uses_globus();
+    let form = fields.message.is_none() || !fields.missing.is_empty() || globus;
     let owner: bool = sqlx::query_scalar("SELECT owner_id = $2 FROM projects WHERE id = $1")
         .bind(app.project_id)
         .bind(user.id)
@@ -638,6 +657,7 @@ async fn page(
         "id": app.id, "name": app.name, "slug": app.slug, "description": app.description,
         "version": app.version, "publishedAt": app.published_at,
         "message": fields.message, "history": fields.history, "missing": fields.missing,
+        "form": form, "globus": globus, "inputs": definition.inputs,
         "projectId": if owner { Some(app.project_id) } else { None },
     }})))
 }
@@ -715,6 +735,89 @@ async fn chat(
     Ok(Json(
         json!({"runId": outcome.id, "status": outcome.status, "output": outcome.output, "error": outcome.error}),
     ))
+}
+
+// ---- Form page ----
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartInput {
+    #[serde(default)]
+    inputs: Value,
+}
+/// Starts a run of the published version as the person, who can leave: it goes on.
+async fn start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<StartInput>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (user, app, definition) = live_app(&state, &headers, &id, true).await?;
+    let run = lasting::begin(&state, &app, &definition, &body.inputs, &user, "form").await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"runId": run, "status": "running"})),
+    ))
+}
+
+/// The person's own runs from the form page, newest first. They stay listed for them
+/// when the app is published again.
+async fn mine(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (user, app, _) = live_app(&state, &headers, &id, false).await?;
+    let runs: Vec<Value> = sqlx::query_scalar(&format!(
+        "SELECT json_build_object({RUN_FIELDS}, 'inputs', inputs) FROM app_runs WHERE app_id = $1 AND actor_id = $2 AND trigger = 'form' ORDER BY started_at DESC LIMIT 25"
+    ))
+    .bind(&app.id)
+    .bind(user.id)
+    .fetch_all(&state.store.pool)
+    .await?;
+    Ok(Json(json!({"runs": runs})))
+}
+
+/// One of the person's runs: its steps without what passed between them, which is the
+/// owner's to see, the transfers it started, and what it answered.
+async fn mine_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, run)): Path<(String, Uuid)>,
+) -> Result<Json<Value>, ApiError> {
+    let (user, app, _) = live_app(&state, &headers, &id, false).await?;
+    let mut found: Value = sqlx::query_scalar(&format!(
+        "SELECT json_build_object({RUN_FIELDS}, 'inputs', inputs, 'output', output, 'now', now,
+             'trace', CASE WHEN status = 'running' THEN {} ELSE trace END)
+         FROM app_runs r WHERE app_id = $1 AND id = $2 AND actor_id = $3 AND trigger = 'form'",
+        lasting::KEPT_TRACE
+    ))
+    .bind(&app.id)
+    .bind(run)
+    .bind(user.id)
+    .fetch_optional(&state.store.pool)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    for step in found["trace"].as_array_mut().into_iter().flatten() {
+        if let Some(step) = step.as_object_mut() {
+            step.remove("output");
+        }
+    }
+    found["transfers"] = Value::Array(
+        crate::connections::globus::steps::cards(&state.store.pool, user.id, run).await?,
+    );
+    Ok(Json(json!({"run": found})))
+}
+
+async fn mine_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, run)): Path<(String, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    // By the app's id alone, so a run can be stopped after the app was unpublished.
+    let user = state.auth.require_admin(&headers, true).await?;
+    lasting::stop(&state, &id, run, user.id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---- Keys ----

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { blank, branches, freshId, ids, insertStep, isInside, listAt, moveStep, moveStepTo, pathOf, removeStep, replaceStep, staysPut, stepAt, summary, traceName, type Definition } from "./model";
+import { blank, branches, freshId, ids, insertStep, isInside, listAt, moveStep, moveStepTo, pathOf, removeStep, replaceStep, staysPut, stepAt, summary, traceName, type Definition, type Step } from "./model";
 import { curlExample, fromDraft, fromInputDrafts, newIfPath, readTryInputs, toDraft } from "./step-draft";
 import { layout, tookPath, traceByStep } from "./layout";
 
@@ -24,6 +24,24 @@ const definition: Definition = {
     { type: "agent", id: "agent", title: "Answer", model: "glm", instructions: "", prompt: "{{inputs.question}}", json: false },
   ],
 };
+
+describe("Globus steps and inputs", () => {
+  const place = { collection: "c1", path: "/data/run-7/", name: "Campus storage" };
+  it("read back the same through the editor, with a chosen place or a reference", () => {
+    const steps: Step[] = [
+      { type: "copy_files", id: "copy", title: "", from: "{{inputs.data}}", to: place, into: "{{inputs.sample}}" },
+      { type: "list_folder", id: "list", title: "", folder: "{{steps.copy}}", ending: ".csv" },
+      { type: "read_file", id: "read", title: "", file: "{{item}}" },
+      { type: "write_file", id: "write", title: "", folder: place, name: "a.md", content: "x", overwrite: true },
+    ];
+    for (const step of steps) expect(fromDraft(toDraft(step), step)).toEqual(step);
+    expect(summary(steps[0]!)).toBe("{{inputs.data}} to /data/run-7/ on Campus storage, into {{inputs.sample}}");
+  });
+  it("a file or folder is sent as it was chosen, and left out until then", () => {
+    const inputs = [{ name: "data", type: "folder" as const }, { name: "other", type: "file" as const }];
+    expect(readTryInputs(inputs, { data: place })).toEqual({ data: place });
+  });
+});
 
 describe("the step tree", () => {
   it("finds steps by their path, and new ids never repeat", () => {

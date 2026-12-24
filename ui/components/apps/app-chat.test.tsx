@@ -18,7 +18,8 @@ vi.mock("@/components/theme-toggle", () => ({ ThemeToggle: () => null }));
 vi.mock("@/components/chat/markdown-view", () => ({ Markdown: ({ text }: { text: string }) => <div data-testid="reply">{text}</div> }));
 import { api } from "@/lib/api";
 import { AppChatPage, replyText } from "./app-chat";
-import { chatPageHints } from "./app-tab";
+import type { Definition } from "./model";
+import { pageHints } from "./app-tab";
 
 const request = api.request as unknown as ReturnType<typeof vi.fn>;
 const page = { id: "k7f3q2xm", name: "Assay Lab", slug: "assay-lab", description: "Answers about samples", version: 3, publishedAt: null, message: "question", history: true, missing: [] as string[], projectId: null as string | null };
@@ -186,11 +187,13 @@ describe("AppChatPage", () => {
   });
 });
 
-describe("chatPageHints", () => {
-  it("matches what the server lets a chat fill", () => {
-    expect(chatPageHints([{ name: "limit", type: "number", required: true }]).blocked).toMatch(/Add a text input/);
-    expect(chatPageHints([{ name: "question", required: true }, { name: "limit", type: "number", required: true }]).blocked).toMatch(/Make limit optional/);
-    expect(chatPageHints([{ name: "question", required: true }]).tip).toMatch(/Add a JSON input named history/);
-    expect(chatPageHints([{ name: "question", required: true }, { name: "history", type: "json" }]).tip).toMatch(/earlier turns into history/);
+describe("pageHints", () => {
+  const hints = (inputs: Definition["inputs"], steps: Definition["steps"] = []) => pageHints({ inputs, steps });
+  it("says when the page is a form, and how to have a chat", () => {
+    expect(hints([{ name: "limit", type: "number", required: true }])).toEqual({ form: true, tip: expect.stringMatching(/With a text input/) });
+    expect(hints([{ name: "question", required: true }, { name: "limit", type: "number", required: true }]).tip).toMatch(/Make limit optional/);
+    expect(hints([{ name: "question", required: true }], [{ type: "for_each", id: "each", steps: [{ type: "read_file", id: "read", file: "{{item}}" }] }])).toEqual({ form: true, tip: expect.stringMatching(/works on Globus/) });
+    expect(hints([{ name: "question", required: true }])).toEqual({ form: false, tip: expect.stringMatching(/Add a JSON input named history/) });
+    expect(hints([{ name: "question", required: true }, { name: "history", type: "json" }]).tip).toMatch(/earlier turns into history/);
   });
 });

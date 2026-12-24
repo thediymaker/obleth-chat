@@ -14,6 +14,7 @@ import { useModels } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { type Field, KINDS, MAX_RULES, METHODS, type Step, TESTS, TYPE, COMPARES, type Test } from "./model";
 import { blankRule, fromDraft, fromInputDrafts, type IfPathDraft, type InputDraft, newIfPath, type StepDraft, toDraft, toInputDrafts } from "./step-draft";
+import { PlaceRefField } from "./place-field";
 import { StepIcon } from "./step-icon";
 
 const ID_PATTERN = "[a-z][a-z0-9_]*";
@@ -202,6 +203,54 @@ function TypeFields({ d, set }: { d: StepDraft & { type: string }; set: (patch: 
           <p className="text-xs text-muted-foreground">Reaches public addresses only.</p>
         </>
       );
+    case "copy_files":
+      return (
+        <>
+          <FormField id="app-step-from" label="Copy" help="An input, what an earlier step gave, or one chosen here.">
+            <PlaceRefField id="app-step-from" kind="either" value={d.from} onChange={(from) => set({ from })} />
+          </FormField>
+          <FormField id="app-step-to" label="To the folder">
+            <PlaceRefField id="app-step-to" kind="folder" value={d.to} onChange={(to) => set({ to })} />
+          </FormField>
+          <FormField id="app-step-into" label="In a folder below it (optional)" help="Such as {{inputs.sample}}. It is made when it is not there.">
+            <Input id="app-step-into" value={d.into} onChange={(e) => set({ into: e.target.value })} />
+          </FormField>
+          <p className="text-xs text-muted-foreground">Waits until everything is there, for as long as it takes. A file that is already there is replaced only by a newer one. For the next steps, <code className="font-mono">{`{{steps.${d.id || "copy"}}}`}</code> is the copy itself, and <code className="font-mono">{`{{steps.${d.id || "copy"}.folder}}`}</code> the folder it is in.</p>
+        </>
+      );
+    case "list_folder":
+      return (
+        <>
+          <FormField id="app-step-folder" label="Folder">
+            <PlaceRefField id="app-step-folder" kind="folder" value={d.folder} onChange={(folder) => set({ folder })} />
+          </FormField>
+          <FormField id="app-step-ending" label="Only files ending in (optional)">
+            <Input id="app-step-ending" value={d.ending} placeholder=".csv" onChange={(e) => set({ ending: e.target.value })} />
+          </FormField>
+          <p className="text-xs text-muted-foreground">Gives a list, up to 1,000 entries, for a For each step. Each has a name, path and size, and works as a file for the other Globus steps.</p>
+        </>
+      );
+    case "read_file":
+      return (
+        <FormField id="app-step-file" label="File" help="Text of up to 1 MB. Inside a For each over a folder’s files, use {{item}}.">
+          <PlaceRefField id="app-step-file" kind="file" value={d.file} placeholder="{{item}}" onChange={(file) => set({ file })} />
+        </FormField>
+      );
+    case "write_file":
+      return (
+        <>
+          <FormField id="app-step-write-folder" label="In the folder">
+            <PlaceRefField id="app-step-write-folder" kind="folder" value={d.folder} onChange={(folder) => set({ folder })} />
+          </FormField>
+          <FormField id="app-step-name" label="File name" help="References are filled in, such as {{inputs.sample}}.md.">
+            <Input id="app-step-name" value={d.name} onChange={(e) => set({ name: e.target.value })} />
+          </FormField>
+          <FormField id="app-step-content" label="Text">
+            <Textarea id="app-step-content" rows={5} value={d.content} onChange={(e) => set({ content: e.target.value })} />
+          </FormField>
+          <CheckField id="app-step-overwrite" checked={d.overwrite} onCheckedChange={(overwrite) => set({ overwrite })} label="Replace a file of that name" />
+        </>
+      );
     case "response":
       return (
         <FormField id="app-step-value" label="Answer with" help="JSON, with references. The app stops here.">
@@ -308,7 +357,7 @@ export function InputsEditor({ inputs, busy, error, onSave }: { inputs: Field[];
       <div>
         <h3 className="text-base font-semibold">Inputs</h3>
         <p className="text-xs text-muted-foreground">
-          What a call sends. Steps read them as <code className="font-mono">{"{{inputs.name}}"}</code>. Leave a name empty to remove it.
+          What the app asks for. Steps read them as <code className="font-mono">{"{{inputs.name}}"}</code>. Leave a name empty to remove it.
         </p>
       </div>
       <div className="grid gap-2">
@@ -343,6 +392,7 @@ export function InputsEditor({ inputs, busy, error, onSave }: { inputs: Field[];
               </Select>
               <CheckField id={`app-input-${i}-required`} checked={f.required} onCheckedChange={(required) => set(i, { required })} label="Required" />
             </div>
+            <Input aria-label={`Help ${i + 1}`} value={f.description || ""} placeholder="What to enter, for people (optional)" maxLength={300} onChange={(e) => set(i, { description: e.target.value })} />
           </div>
         ))}
         <Button type="button" variant="ghost" size="sm" className="justify-self-start" onClick={() => setRows((old) => [...old, { name: "", type: "text", required: false }])}>

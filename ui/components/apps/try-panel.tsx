@@ -3,17 +3,16 @@
 // Try the draft: a field per input, Run, then the answer and each step's trace.
 // The canvas shows the same trace on its cards.
 
-import { CircleAlert, CircleCheck, Play, X } from "lucide-react";
+import { CircleAlert, CircleCheck, Play, Square, X } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
-import { FormError, Field as FormField, messageOf, Pill, type Tone } from "@/components/manage/kit";
+import { FormError, messageOf, Pill, type Tone } from "@/components/manage/kit";
 import { cn } from "@/lib/utils";
+import { InputFields } from "./input-fields";
 import type { TraceEntry } from "./layout";
 import { type Field, pretty } from "./model";
-import { readTryInputs } from "./step-draft";
+import { RunNowLine, took } from "./run-parts";
+import { type InputValues, readTryInputs } from "./step-draft";
 import type { TryResult } from "./api";
 
 export function Json({ value, className }: { value: unknown; className?: string }) {
@@ -45,7 +44,7 @@ export function Trace({ trace, open = false }: { trace: TraceEntry[]; open?: boo
                 {t.title || t.id}
                 {t.path && <span className="text-muted-foreground"> → {t.path}</span>}
               </span>
-              <span className="shrink-0 text-xs text-faint">{t.ok ? `${t.ms} ms` : "failed"}</span>
+              <span className="shrink-0 text-xs text-faint">{t.ok ? took(t.ms) : "failed"}</span>
             </summary>
             <div className="px-3 pb-3">
               <Json value={t.ok ? t.output : t.error} />
@@ -57,11 +56,11 @@ export function Trace({ trace, open = false }: { trace: TraceEntry[]; open?: boo
   );
 }
 
-export function TryPanel({ inputs, result, onRun, onClear }: { inputs: Field[]; result: TryResult | null; onRun: (inputs: Record<string, unknown>) => Promise<void>; onClear: () => void }) {
-  const [values, setValues] = useState<Record<string, string | boolean>>({});
+export function TryPanel({ inputs, result, onRun, onStop, onClear }: { inputs: Field[]; result: TryResult | null; onRun: (inputs: Record<string, unknown>) => Promise<void>; onStop: () => void; onClear: () => void }) {
+  const [values, setValues] = useState<InputValues>({});
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const set = (name: string, value: string | boolean) => setValues((v) => ({ ...v, [name]: value }));
+  const set = (name: string, value: InputValues[string]) => setValues((v) => ({ ...v, [name]: value }));
   return (
     <div className="grid gap-4">
       <form
@@ -84,34 +83,18 @@ export function TryPanel({ inputs, result, onRun, onClear }: { inputs: Field[]; 
           <h3 className="text-base font-semibold">Try the draft</h3>
           <p className="text-xs text-muted-foreground">Runs the steps as they are now, published or not. Each card shows how its step went.</p>
         </div>
-        {inputs.map((f) => {
-          const id = `app-try-${f.name}`;
-          const label = `${f.name}${f.required ? "" : " (optional)"}`;
-          if (f.type === "boolean")
-            return (
-              <label key={f.name} htmlFor={id} className="flex items-center gap-2.5 text-md">
-                <Checkbox id={id} checked={!!values[f.name]} onCheckedChange={(v) => set(f.name, !!v)} />
-                <strong className="font-medium">{f.name}</strong>
-              </label>
-            );
-          if (f.type === "json")
-            return (
-              <FormField key={f.name} id={id} label={label}>
-                <Textarea id={id} rows={3} className="font-mono text-sm" placeholder='["a", "b"]' value={String(values[f.name] ?? "")} onChange={(e) => set(f.name, e.target.value)} />
-              </FormField>
-            );
-          return (
-            <FormField key={f.name} id={id} label={label}>
-              <Input id={id} type={f.type === "number" ? "number" : "text"} step={f.type === "number" ? "any" : undefined} value={String(values[f.name] ?? "")} onChange={(e) => set(f.name, e.target.value)} />
-            </FormField>
-          );
-        })}
+        <InputFields inputs={inputs} values={values} onChange={set} names prefix="app-try" />
         <FormError message={error} />
         <div className="flex items-center gap-2">
           <Button type="submit" size="sm" disabled={busy}>
             <Play /> {busy ? "Running…" : "Run"}
           </Button>
-          {result && (
+          {busy && result?.status === "running" && (
+            <Button type="button" size="sm" variant="outline" onClick={onStop}>
+              <Square /> Stop
+            </Button>
+          )}
+          {result && !busy && (
             <Button type="button" size="sm" variant="ghost" onClick={onClear}>
               <X /> Clear
             </Button>
@@ -122,9 +105,9 @@ export function TryPanel({ inputs, result, onRun, onClear }: { inputs: Field[]; 
         <div className="grid gap-3" aria-live="polite">
           <div className="flex items-center justify-between">
             <RunStatus status={result.status} />
-            <span className="text-xs text-faint">{result.ms} ms</span>
+            <span className="text-xs text-faint">{took(result.ms)}</span>
           </div>
-          {result.error ? <p className="text-sm text-destructive-foreground">{result.error}</p> : <Json value={result.output} />}
+          {result.status === "running" ? <RunNowLine now={result.now} /> : result.error ? <p className="text-sm text-destructive-foreground">{result.error}</p> : <Json value={result.output} />}
           <Trace trace={result.trace ?? []} open />
         </div>
       )}

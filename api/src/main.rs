@@ -208,6 +208,11 @@ async fn main() -> Result<()> {
         state.clone(),
         state.shutdown.clone(),
     ));
+    // Runs of apps whose replica went away go on here.
+    tokio::spawn(obleth_chat::apps::lasting::worker(
+        state.clone(),
+        state.shutdown.clone(),
+    ));
     // Guides for new documents in projects, while a Notebook model is named.
     tokio::spawn(obleth_chat::notebook::worker(
         state.clone(),

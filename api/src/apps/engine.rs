@@ -3,10 +3,15 @@
 //! its steps once per item. A step reads the run through `{{...}}` references: a
 //! string that is only a reference takes the value itself, anything else gets it as
 //! text. Every step runs inside Chat: models through the gateway as the run's person,
-//! knowledge through its search, HTTP through the public-only client, and code in
-//! QuickJS (code.rs).
-use super::code;
-use crate::{auth::Identity, AppState};
+//! knowledge through its search, HTTP through the public-only client, Globus as the
+//! run's person, and code in QuickJS (code.rs). A run that lasts (lasting.rs) keeps what
+//! each step gave, so it can be taken up again where it was.
+use super::{code, lasting::Hold};
+use crate::{
+    auth::Identity,
+    connections::globus::steps::{self as globus, Copied, Copy, Spot, Trouble},
+    AppState,
+};
 use futures_util::{future::BoxFuture, stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -35,6 +40,13 @@ const PREVIEW_BYTES: usize = 2000;
 const MAX_RUN_STEPS: usize = 20_000;
 /// How many steps the trace keeps: the first ones, and a failure after them.
 const MAX_TRACE: usize = 1000;
+/// How long a run that lasts waits for the person to give Globus what it needs.
+const NEED_WAIT: Duration = Duration::from_secs(60 * 60);
+/// How long such a run puts up with Globus not answering.
+const PASSING_WAIT: Duration = Duration::from_secs(30 * 60);
+/// Between looks at a transfer: soon at first, then once a minute.
+const LOOK_FIRST: Duration = Duration::from_secs(5);
+const LOOK_LONGEST: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +77,10 @@ pub enum Kind {
     Number,
     Boolean,
     Json,
+    /// A file on Globus, as `{"collection": id, "path": "/…"}`.
+    File,
+    /// A folder on Globus, the same way; its path ends in a slash.
+    Folder,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -142,6 +158,44 @@ pub enum Step {
         title: String,
         code: String,
     },
+    /// Copies files or folders between Globus collections and waits until they are there.
+    CopyFiles {
+        id: String,
+        #[serde(default)]
+        title: String,
+        /// A file or folder, or a list of them: a reference such as "{{inputs.data}}".
+        from: Value,
+        /// The folder they go to.
+        to: Value,
+        /// A folder below it, made when it is not there.
+        #[serde(default)]
+        into: String,
+    },
+    ListFolder {
+        id: String,
+        #[serde(default)]
+        title: String,
+        folder: Value,
+        /// Only files whose name ends in this, such as ".csv".
+        #[serde(default)]
+        ending: String,
+    },
+    ReadFile {
+        id: String,
+        #[serde(default)]
+        title: String,
+        file: Value,
+    },
+    WriteFile {
+        id: String,
+        #[serde(default)]
+        title: String,
+        folder: Value,
+        name: String,
+        content: String,
+        #[serde(default)]
+        overwrite: bool,
+    },
     Response {
         id: String,
         #[serde(default)]
@@ -209,6 +263,10 @@ impl Step {
             | Step::Search { id, .. }
             | Step::Http { id, .. }
             | Step::Code { id, .. }
+            | Step::CopyFiles { id, .. }
+            | Step::ListFolder { id, .. }
+            | Step::ReadFile { id, .. }
+            | Step::WriteFile { id, .. }
             | Step::Response { id, .. } => id,
         }
     }
@@ -221,6 +279,10 @@ impl Step {
             | Step::Search { title, .. }
             | Step::Http { title, .. }
             | Step::Code { title, .. }
+            | Step::CopyFiles { title, .. }
+            | Step::ListFolder { title, .. }
+            | Step::ReadFile { title, .. }
+            | Step::WriteFile { title, .. }
             | Step::Response { title, .. } => title,
         }
     }
@@ -233,8 +295,29 @@ impl Step {
             Step::Search { .. } => "search",
             Step::Http { .. } => "http",
             Step::Code { .. } => "code",
+            Step::CopyFiles { .. } => "copy_files",
+            Step::ListFolder { .. } => "list_folder",
+            Step::ReadFile { .. } => "read_file",
+            Step::WriteFile { .. } => "write_file",
             Step::Response { .. } => "response",
         }
+    }
+    /// Whether the step works on Globus as the run's person.
+    fn globus(&self) -> bool {
+        matches!(
+            self,
+            Step::CopyFiles { .. }
+                | Step::ListFolder { .. }
+                | Step::ReadFile { .. }
+                | Step::WriteFile { .. }
+        )
+    }
+    /// Whether the step only leads to others: what it gave is theirs.
+    fn leads(&self) -> bool {
+        matches!(
+            self,
+            Step::Decide { .. } | Step::If { .. } | Step::ForEach { .. }
+        )
     }
     /// The step lists this step holds.
     fn children(&self) -> Vec<&[Step]> {
@@ -288,7 +371,33 @@ impl Definition {
         let mut count = 0;
         check(&self.steps, 0, &mut ids, &mut count)
     }
+
+    /// Whether any of its steps works on Globus.
+    pub fn uses_globus(&self) -> bool {
+        fn any(steps: &[Step]) -> bool {
+            steps
+                .iter()
+                .any(|s| s.globus() || s.children().into_iter().any(any))
+        }
+        any(&self.steps)
+    }
 }
+
+/// Whether a field naming a place on Globus is filled in: a reference, or the place.
+fn names_a_place(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains("{{"),
+        Value::Object(place) => ["collection", "path"].iter().all(|key| {
+            place
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.trim().is_empty())
+        }),
+        Value::Array(list) => !list.is_empty() && list.iter().all(names_a_place),
+        _ => false,
+    }
+}
+
 fn check<'a>(
     steps: &'a [Step],
     depth: usize,
@@ -393,6 +502,32 @@ fn check<'a>(
                     return Err(at("write up to 20,000 characters of code"));
                 }
             }
+            Step::CopyFiles { from, to, .. } => {
+                if !names_a_place(from) {
+                    return Err(at("say what it copies"));
+                }
+                if !names_a_place(to) {
+                    return Err(at("choose the folder it copies to"));
+                }
+            }
+            Step::ListFolder { folder, .. } => {
+                if !names_a_place(folder) {
+                    return Err(at("choose the folder it lists"));
+                }
+            }
+            Step::ReadFile { file, .. } => {
+                if !names_a_place(file) {
+                    return Err(at("choose the file it reads"));
+                }
+            }
+            Step::WriteFile { folder, name, .. } => {
+                if !names_a_place(folder) {
+                    return Err(at("choose the folder it writes to"));
+                }
+                if name.trim().is_empty() {
+                    return Err(at("give the file a name"));
+                }
+            }
             Step::Response { .. } => {}
         }
         for list in step.children() {
@@ -424,12 +559,32 @@ pub fn inputs(definition: &Definition, given: &Value) -> Result<Value, String> {
             None | Some(Value::Null) => {
                 out.insert(f.name.clone(), Value::Null);
             }
+            Some(v) if matches!(f.kind, Kind::File | Kind::Folder) => {
+                let folder = f.kind == Kind::Folder;
+                let spot = if folder {
+                    Spot::folder(v)
+                } else {
+                    Spot::read(v)
+                }
+                .map_err(|e| format!("The input “{}”: {e}", f.name))?;
+                if !folder && spot.path.ends_with('/') {
+                    return Err(format!(
+                        "The input “{}” must be a file, not a folder",
+                        f.name
+                    ));
+                }
+                let mut value = spot.json();
+                if let Some(name) = v["name"].as_str() {
+                    value["name"] = json!(name.chars().take(256).collect::<String>());
+                }
+                out.insert(f.name.clone(), value);
+            }
             Some(v) => {
                 let ok = match f.kind {
                     Kind::Text => v.is_string(),
                     Kind::Number => v.is_number(),
                     Kind::Boolean => v.is_boolean(),
-                    Kind::Json => true,
+                    Kind::Json | Kind::File | Kind::Folder => true,
                 };
                 if !ok {
                     return Err(format!(
@@ -439,7 +594,7 @@ pub fn inputs(definition: &Definition, given: &Value) -> Result<Value, String> {
                             Kind::Text => "text",
                             Kind::Number => "a number",
                             Kind::Boolean => "true or false",
-                            Kind::Json => "JSON",
+                            Kind::Json | Kind::File | Kind::Folder => "JSON",
                         }
                     ));
                 }
@@ -572,6 +727,8 @@ struct Scope {
     steps: Map<String, Value>,
     item: Value,
     index: Value,
+    /// Where in the run these steps are, such as "each[3]/", ahead of a step's id.
+    at: String,
 }
 impl Scope {
     fn view(&self) -> Value {
@@ -592,6 +749,8 @@ pub struct Run<'a> {
     pub trace: Mutex<Vec<Value>>,
     /// Steps taken so far.
     pub taken: AtomicUsize,
+    /// Set for a run that lasts: where it keeps what its steps gave.
+    pub hold: Option<Hold>,
 }
 
 impl Run<'_> {
@@ -602,6 +761,7 @@ impl Run<'_> {
             steps: Map::new(),
             item: Value::Null,
             index: Value::Null,
+            at: String::new(),
         };
         match self.steps(&definition.steps, &mut scope).await? {
             Flow::Next(v) | Flow::Respond(v) => Ok(v),
@@ -622,13 +782,20 @@ impl Run<'_> {
                 if self.taken.fetch_add(1, Ordering::Relaxed) >= MAX_RUN_STEPS {
                     return Err(format!("The run took more than {MAX_RUN_STEPS} steps"));
                 }
+                let place = format!("{}{}", scope.at, step.id());
+                // Finished before the run was taken up again.
+                if let Some(value) = self.hold.as_ref().and_then(|h| h.output(&place)) {
+                    scope.steps.insert(step.id().to_owned(), value.clone());
+                    last = value;
+                    continue;
+                }
                 let started = Instant::now();
                 let outcome = self.step(step, scope).await;
                 let ms = started.elapsed().as_millis() as u64;
                 let (flow, path) = match outcome {
                     Ok(done) => done,
                     Err(e) => {
-                        self.note(step, ms, Err(&e), None);
+                        self.note(step, &place, ms, Err(&e), None);
                         let name = if step.title().is_empty() {
                             step.id()
                         } else {
@@ -640,7 +807,12 @@ impl Run<'_> {
                 let value = match &flow {
                     Flow::Next(v) | Flow::Respond(v) => v.clone(),
                 };
-                self.note(step, ms, Ok(&value), path);
+                let entry = self.note(step, &place, ms, Ok(&value), path);
+                if let Some(hold) = &self.hold {
+                    // A Response ends its list anyway, and works out the same again.
+                    let output = (!step.leads() && matches!(flow, Flow::Next(_))).then_some(&value);
+                    hold.finished(&place, output, entry).await?;
+                }
                 scope.steps.insert(step.id().to_owned(), value.clone());
                 match flow {
                     Flow::Respond(v) => return Ok(Flow::Respond(v)),
@@ -651,7 +823,14 @@ impl Run<'_> {
         })
     }
 
-    fn note(&self, step: &Step, ms: u64, result: Result<&Value, &String>, path: Option<String>) {
+    fn note(
+        &self,
+        step: &Step,
+        place: &str,
+        ms: u64,
+        result: Result<&Value, &String>,
+        path: Option<String>,
+    ) -> Value {
         let mut entry =
             json!({"id": step.id(), "type": step.kind(), "title": step.title(), "ms": ms});
         match result {
@@ -676,11 +855,149 @@ impl Run<'_> {
         if let Some(path) = path {
             entry["path"] = json!(path);
         }
+        // A branch walked again after a restart has its line already.
+        if self.hold.as_ref().is_some_and(|h| h.noted(place)) {
+            return entry;
+        }
         if let Ok(mut trace) = self.trace.lock() {
             // A long run keeps its first steps, and the few that failed after them.
             if trace.len() < MAX_TRACE || (result.is_err() && trace.len() < MAX_TRACE + 20) {
-                trace.push(entry);
+                trace.push(entry.clone());
             }
+        }
+        entry
+    }
+
+    /// Says on a run that lasts which step it is on.
+    async fn on(&self, step: &Step, more: Value) {
+        if let Some(hold) = &self.hold {
+            let title = if step.title().is_empty() {
+                step.id()
+            } else {
+                step.title()
+            };
+            let mut now = json!({"id": step.id(), "type": step.kind(), "title": title});
+            for (key, value) in more.as_object().into_iter().flatten() {
+                now[key] = value.clone();
+            }
+            hold.on(now).await;
+        }
+    }
+
+    /// Which path a branch takes: the one it took before the run was taken up again,
+    /// or `choose`'s, kept.
+    async fn path<F>(&self, place: &str, choose: F) -> Result<Option<usize>, String>
+    where
+        F: std::future::Future<Output = Result<Option<usize>, String>> + Send,
+    {
+        let Some(hold) = &self.hold else {
+            return choose.await;
+        };
+        let place = format!("{place}#path");
+        if let Some(kept) = hold.output(&place) {
+            return Ok(kept.as_u64().map(|i| i as usize));
+        }
+        let chosen = choose.await?;
+        // A number, or false for Otherwise: null would read as nothing kept.
+        let kept = chosen.map_or(json!(false), |i| json!(i));
+        hold.finished(&place, Some(&kept), Value::Null).await?;
+        Ok(chosen)
+    }
+
+    /// Runs a Globus step. A run that lasts follows a copy for as long as it takes,
+    /// waits for the person when Globus needs them, and tries again while Globus does
+    /// not answer; any other run says at once what is in the way.
+    async fn globus(&self, step: &Step, place: &str, view: &Value) -> Result<Value, String> {
+        let connections = self
+            .state
+            .connections
+            .as_ref()
+            .ok_or("Globus is not set up on this server")?;
+        let copy = match step {
+            Step::CopyFiles { from, to, into, .. } => Some(Copy::read(
+                &fill_value(from, view),
+                &fill_value(to, view),
+                &fill_text(into, view),
+                step.title(),
+            )?),
+            _ => None,
+        };
+        let mut pause = LOOK_FIRST;
+        let mut needed: Option<Instant> = None;
+        let mut silent: Option<Instant> = None;
+        self.on(step, json!({})).await;
+        loop {
+            // A client of its own each time, so a sign-in renewed meanwhile is used.
+            let tried = match globus::client(connections, self.user.id).await {
+                Ok(mut client) => match (step, &copy) {
+                    (Step::CopyFiles { .. }, Some(copy)) => {
+                        let Some(hold) = &self.hold else {
+                            return Err("Copying files works in a run started from the app's page or its Try panel, which can wait for it".into());
+                        };
+                        match client.copy(hold.run, place, copy).await {
+                            Ok(Copied::Done(value)) => Ok(value),
+                            Ok(Copied::Going(task)) => {
+                                if needed.take().or(silent.take()).is_some() {
+                                    self.on(step, json!({})).await;
+                                }
+                                client.pause(&task, pause).await;
+                                pause = (pause * 2).min(LOOK_LONGEST);
+                                continue;
+                            }
+                            Err(trouble) => Err(trouble),
+                        }
+                    }
+                    (Step::ListFolder { folder, ending, .. }, _) => {
+                        let folder = Spot::folder(&fill_value(folder, view))?;
+                        client
+                            .entries(&folder, fill_text(ending, view).trim())
+                            .await
+                    }
+                    (Step::ReadFile { file, .. }, _) => {
+                        let file = Spot::read(&fill_value(file, view))?;
+                        client.contents(&file).await
+                    }
+                    (
+                        Step::WriteFile {
+                            folder,
+                            name,
+                            content,
+                            overwrite,
+                            ..
+                        },
+                        _,
+                    ) => {
+                        let folder = Spot::folder(&fill_value(folder, view))?;
+                        let (name, content) = (fill_text(name, view), fill_text(content, view));
+                        client.save(&folder, &name, &content, *overwrite).await
+                    }
+                    _ => return Err("This is not a Globus step".into()),
+                },
+                Err(trouble) => Err(trouble),
+            };
+            let Trouble {
+                text,
+                need,
+                passing,
+            } = match tried {
+                Ok(value) => return Ok(value),
+                Err(trouble) => trouble,
+            };
+            let waits = self.hold.is_some()
+                && match (&need, passing) {
+                    (Some(_), _) => needed.get_or_insert_with(Instant::now).elapsed() < NEED_WAIT,
+                    (None, true) => {
+                        silent.get_or_insert_with(Instant::now).elapsed() < PASSING_WAIT
+                    }
+                    (None, false) => false,
+                };
+            if !waits {
+                return Err(text);
+            }
+            let wait = if need.is_some() { LOOK_FIRST } else { pause };
+            self.on(step, json!({"need": need, "waiting": text})).await;
+            tokio::time::sleep(wait).await;
+            pause = (pause * 2).min(LOOK_LONGEST);
         }
     }
 
@@ -688,7 +1005,15 @@ impl Run<'_> {
     async fn step(&self, step: &Step, scope: &mut Scope) -> Result<(Flow, Option<String>), String> {
         let view = scope.view();
         let next = |v: Value| Ok((Flow::Next(v), None));
+        let place = format!("{}{}", scope.at, step.id());
+        if matches!(
+            step,
+            Step::Agent { .. } | Step::Search { .. } | Step::Http { .. }
+        ) {
+            self.on(step, json!({})).await;
+        }
         match step {
+            step if step.globus() => next(self.globus(step, &place, &view).await?),
             Step::Agent {
                 model,
                 instructions,
@@ -767,16 +1092,19 @@ impl Run<'_> {
                     .gateway
                     .as_ref()
                     .ok_or("No gateway is connected")?;
-                let answer = gateway
-                    .verdicts(&self.user, &body, MODEL_TIMEOUT)
-                    .await
-                    .map_err(|e| e.1)?;
-                let picked = answer["verdicts"]["path"]["value"]
-                    .as_str()
-                    .and_then(|v| v.strip_prefix('p'))
-                    .and_then(|i| i.parse::<usize>().ok())
-                    .and_then(|i| paths.get(i));
-                let (name, list) = match picked {
+                let picked = self
+                    .path(&place, async {
+                        let answer = gateway
+                            .verdicts(&self.user, &body, MODEL_TIMEOUT)
+                            .await
+                            .map_err(|e| e.1)?;
+                        Ok(answer["verdicts"]["path"]["value"]
+                            .as_str()
+                            .and_then(|v| v.strip_prefix('p'))
+                            .and_then(|i| i.parse::<usize>().ok()))
+                    })
+                    .await?;
+                let (name, list) = match picked.and_then(|i| paths.get(i)) {
                     Some(p) => (p.name.clone(), &p.steps),
                     None => ("Otherwise".to_owned(), otherwise),
                 };
@@ -786,28 +1114,35 @@ impl Run<'_> {
             Step::If {
                 paths, otherwise, ..
             } => {
-                let mut chosen = None;
-                'paths: for (i, p) in paths.iter().enumerate() {
-                    for rule in &p.when {
-                        let holds = match (&rule.code, &rule.value, rule.test) {
-                            (Some(code), _, _) => code::holds(code.clone(), view.clone()).await?,
-                            (None, Some(value), Some(t)) => test(
-                                &fill(value, &view),
-                                t,
-                                &fill_text(rule.to.as_deref().unwrap_or_default(), &view),
-                            ),
-                            _ => false,
-                        };
-                        if !holds {
-                            continue 'paths;
+                let chosen = self
+                    .path(&place, async {
+                        let mut chosen = None;
+                        'paths: for (i, p) in paths.iter().enumerate() {
+                            for rule in &p.when {
+                                let holds = match (&rule.code, &rule.value, rule.test) {
+                                    (Some(code), _, _) => {
+                                        code::holds(code.clone(), view.clone()).await?
+                                    }
+                                    (None, Some(value), Some(t)) => test(
+                                        &fill(value, &view),
+                                        t,
+                                        &fill_text(rule.to.as_deref().unwrap_or_default(), &view),
+                                    ),
+                                    _ => false,
+                                };
+                                if !holds {
+                                    continue 'paths;
+                                }
+                            }
+                            chosen = Some(i);
+                            break;
                         }
-                    }
-                    chosen = Some(i);
-                    break;
-                }
+                        Ok(chosen)
+                    })
+                    .await?;
                 let (name, list) = match chosen {
-                    Some(i) => (format!("Path {}", i + 1), &paths[i].steps),
-                    None => ("Otherwise".to_owned(), otherwise),
+                    Some(i) if i < paths.len() => (format!("Path {}", i + 1), &paths[i].steps),
+                    _ => ("Otherwise".to_owned(), otherwise),
                 };
                 let flow = self.steps(list, scope).await?;
                 Ok((flow, Some(name)))
@@ -836,6 +1171,7 @@ impl Run<'_> {
                         let mut each = base.clone();
                         each.item = item;
                         each.index = json!(i);
+                        each.at = format!("{place}[{i}]/");
                         async move {
                             match self.steps(steps, &mut each).await? {
                                 Flow::Next(v) | Flow::Respond(v) => Ok::<_, String>(v),
@@ -939,6 +1275,7 @@ impl Run<'_> {
             }
             Step::Code { code, .. } => next(code::run(code.clone(), view).await?),
             Step::Response { value, .. } => Ok((Flow::Respond(fill_value(value, &view)), None)),
+            _ => Err("This step cannot run".into()),
         }
     }
 }

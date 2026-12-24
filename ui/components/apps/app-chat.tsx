@@ -1,6 +1,7 @@
 "use client";
 
-// An app's own chat page (/a/<id>/<slug>): a plain conversation where each message
+// An app's own page (/a/<id>/<slug>). An app that takes more than a message is a form
+// (app-form.tsx); any other is a plain conversation where each message
 // runs the published app as the person chatting. The page keeps the conversation
 // (for this tab, in sessionStorage); Chat keeps only each run, under the app's Runs.
 
@@ -17,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { PersonAvatar } from "@/components/manage/kit";
 import { ApiError } from "@/lib/api";
 import { appChatStoragePrefix, useUser } from "@/lib/session";
+import { AppFormPage } from "./app-form";
 import { appPageKey, type AppPage, chatPagePath, type ChatTurn, chatWithApp, getAppPage } from "./api";
 
 interface Entry extends ChatTurn {
@@ -90,6 +92,8 @@ export function AppChatPage({ id, slug }: { id: string; slug?: string }) {
           title={(page.error as ApiError).status === 404 ? "This app isn’t available" : (page.error as ApiError).status === 403 ? "Apps are for administrators for now" : "Couldn’t open the app"}
           text={(page.error as ApiError).status === 404 ? "It may not be published, or the address may be wrong. Ask the person who shared it." : (page.error as Error).message}
         />
+      ) : app!.form ? (
+        <AppFormPage key={app!.id} app={app!} />
       ) : (
         <Conversation app={app!} />
       )}

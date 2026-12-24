@@ -99,7 +99,7 @@ function Account({ view, confirm }: { view: GlobusView; confirm: ReturnType<type
 }
 
 /** Where an administrator sets Globus up for the server. */
-export const GLOBUS_SETUP = "/settings/admin/system#globus";
+export const GLOBUS_SETUP = "/settings/admin/system?show=globus";
 
 /** Globus on the Connections page: nothing until it is set up, except a pointer for administrators. */
 export function GlobusSection() {

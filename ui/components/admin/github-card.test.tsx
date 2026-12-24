@@ -70,3 +70,21 @@ test("once set up, the card names the app and can remove it; nobody's account is
   await waitFor(() => expect(calls.find((c) => c.method === "DELETE")?.path).toBe("/api/github/app"));
   expect(await screen.findByRole("button", { name: /Create the GitHub App/ })).toBeInTheDocument();
 });
+
+test("the address that names a card carries no hash, which Chat would read as an old-style address, and brings the card into view", async () => {
+  const { GITHUB_SETUP } = await import("@/lib/code/github");
+  const { GLOBUS_SETUP } = await import("@/components/connections/globus-section");
+  const { hashPath } = await import("@/lib/hash-links");
+  for (const address of [GITHUB_SETUP, GLOBUS_SETUP]) {
+    const url = new URL(address, "https://chat.example.edu");
+    expect(hashPath(url.hash)).toBeNull();
+    expect(url.pathname).toBe("/settings/admin/system");
+  }
+  const seen = vi.fn();
+  Element.prototype.scrollIntoView = seen;
+  vi.stubGlobal("location", { ...window.location, pathname: "/settings/admin/system", search: "?show=github", hash: "" });
+  mockApi(() => view({ setup }), { connections: true });
+  renderPage(<GithubSetupCard />);
+  await screen.findByRole("button", { name: /Create the GitHub App/ });
+  await waitFor(() => expect(seen).toHaveBeenCalled());
+});

@@ -61,8 +61,10 @@ export interface CodeLink {
   mine: boolean;
 }
 
-/** Where an administrator sets GitHub up for the server (Administration › System). */
-export const GITHUB_SETUP = "/settings/admin/system#github";
+/** Where an administrator sets GitHub up for the server (Administration › System).
+ *  The card is named in the query: a hash would be read as an old-style address
+ *  (see lib/hash-links.ts) and sent to a page that does not exist. */
+export const GITHUB_SETUP = "/settings/admin/system?show=github";
 
 export const githubKey = ["github"] as const;
 export const githubReposKey = ["github", "repositories"] as const;

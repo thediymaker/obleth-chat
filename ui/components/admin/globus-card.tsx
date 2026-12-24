@@ -90,7 +90,7 @@ export function GlobusSetupCard() {
       },
     });
   return (
-    <div ref={anchor} id="globus" className="scroll-mt-4">
+    <div ref={anchor} data-card="globus" className="scroll-mt-4">
       <Section title="Globus" description="Lets people move data between storage systems with Globus from their chats. Each person connects their own Globus account under Settings › Connections; everything runs as them.">
         {confirm.element}
         {!view.configured || changing ? (

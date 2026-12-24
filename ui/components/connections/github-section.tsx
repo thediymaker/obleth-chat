@@ -44,7 +44,7 @@ function Account({ view, confirm }: { view: GithubView; confirm: ReturnType<type
         const answer = await api.request<GithubView>("/api/github/account", { method: "DELETE" });
         queries.setQueryData(githubKey, answer);
         void queries.invalidateQueries({ queryKey: githubKey });
-        toast(answer.revoked === false ? "Disconnected. GitHub could not be reached to take back access; you can do that at GitHub under Settings › Applications." : "GitHub disconnected");
+        toast(answer.revoked === false ? "Disconnected. GitHub did not confirm that Chat’s access is gone; you can remove it at GitHub under Settings › Applications." : "GitHub disconnected");
       },
     });
   if (!view.app) return null;

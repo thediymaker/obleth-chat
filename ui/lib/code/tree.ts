@@ -20,6 +20,7 @@ export interface TreeNode {
 
 export function fileTree(files: TreeFile[]): TreeNode[] {
   const root: TreeNode = { name: "", path: "", children: [] };
+  const folders = new Map<string, TreeNode>();
   for (const file of files) {
     const parts = file.path.split("/");
     let at = root;
@@ -29,9 +30,10 @@ export function fileTree(files: TreeFile[]): TreeNode[] {
         at.children!.push({ name: part, path, file });
         return;
       }
-      let next = at.children!.find((n) => n.children && n.path === path);
+      let next = folders.get(path);
       if (!next) {
         next = { name: part, path, children: [] };
+        folders.set(path, next);
         at.children!.push(next);
       }
       at = next;

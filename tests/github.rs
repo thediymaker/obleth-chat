@@ -24,7 +24,7 @@ use obleth_chat::{
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -116,10 +116,16 @@ struct Hub {
 struct Seen {
     /// Repositories by id, as "owner/name".
     repos: HashMap<i64, String>,
+    /// The ones anybody can read.
+    public: HashSet<i64>,
     pulls: Vec<Value>,
     refreshed: usize,
+    /// How many renewals are being answered, and how many were at once at most.
+    renewing: (usize, usize),
     revoked: Vec<String>,
     traded: Vec<HashMap<String, String>>,
+    /// Tokens whose access was taken back.
+    refused: HashSet<String>,
 }
 
 impl Hub {
@@ -129,9 +135,9 @@ impl Hub {
     fn tip(&self, full: &str, branch: &str) -> String {
         git(&self.bare(full), &["rev-parse", branch])
     }
-    fn repo_json(&self, id: i64, full: &str) -> Value {
+    fn repo_json(&self, seen: &Seen, id: i64, full: &str) -> Value {
         json!({
-            "id": id, "full_name": full, "private": true, "default_branch": "main",
+            "id": id, "full_name": full, "private": !seen.public.contains(&id), "default_branch": "main",
             "html_url": format!("https://github.example/{full}"),
             "pushed_at": "2026-12-01T00:00:00Z", "permissions": {"push": true},
             "description": null,
@@ -142,10 +148,21 @@ impl Hub {
         seen.repos
             .iter()
             .find(|(_, name)| name.eq_ignore_ascii_case(full))
-            .map(|(id, name)| self.repo_json(*id, name))
+            .map(|(id, name)| self.repo_json(&seen, *id, name))
     }
     /// A commit made on GitHub, by someone else.
     fn commit(&self, work: &Path, full: &str, file: &str, text: &str, message: &str) -> String {
+        self.commit_on(work, full, "main", file, text, message)
+    }
+    fn commit_on(
+        &self,
+        work: &Path,
+        full: &str,
+        branch: &str,
+        file: &str,
+        text: &str,
+        message: &str,
+    ) -> String {
         let clone = work.join(Uuid::new_v4().to_string());
         git(
             work,
@@ -156,10 +173,13 @@ impl Hub {
                 clone.to_str().unwrap(),
             ],
         );
+        if branch != "main" {
+            git(&clone, &["checkout", "-q", branch]);
+        }
         std::fs::write(clone.join(file), text).unwrap();
         git(&clone, &["add", "-A"]);
         git(&clone, &["commit", "-q", "-m", message]);
-        git(&clone, &["push", "-q", "origin", "HEAD:main"]);
+        git(&clone, &["push", "-q", "origin", &format!("HEAD:{branch}")]);
         git(&clone, &["rev-parse", "HEAD"])
     }
     /// The repository moves to another name, as a rename on GitHub does.
@@ -190,6 +210,15 @@ async fn hub_token(
     State(hub): State<Hub>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Json<Value> {
+    if form.contains_key("refresh_token") {
+        {
+            let mut seen = hub.seen.lock().unwrap();
+            seen.renewing.0 += 1;
+            seen.renewing.1 = seen.renewing.1.max(seen.renewing.0);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        hub.seen.lock().unwrap().renewing.0 -= 1;
+    }
     let mut seen = hub.seen.lock().unwrap();
     seen.traded.push(form.clone());
     if form.get("client_id").map(String::as_str) != Some("Iv1.fixture")
@@ -248,22 +277,56 @@ async fn hub_user(headers: HeaderMap) -> (StatusCode, Json<Value>) {
     }
 }
 
-async fn hub_installations(headers: HeaderMap) -> Json<Value> {
-    let login = login_of(&headers).unwrap_or_default();
-    Json(json!({"total_count":1,"installations":[{
-        "id": 77, "account": {"login": login, "type": "User"}, "repository_selection": "selected",
-        "html_url": "https://github.example/settings/installations/77",
-    }]}))
+async fn hub_installations(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    let Some(login) = login_of(&headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({})));
+    };
+    let token = headers["authorization"].to_str().unwrap().to_owned();
+    if hub
+        .seen
+        .lock()
+        .unwrap()
+        .refused
+        .contains(token.trim_start_matches("Bearer "))
+    {
+        return (StatusCode::UNAUTHORIZED, Json(json!({})));
+    }
+    if login == "outage" {
+        return (StatusCode::BAD_GATEWAY, Json(json!({})));
+    }
+    (
+        StatusCode::OK,
+        Json(json!({"total_count":1,"installations":[{
+            "id": 77, "account": {"login": login, "type": "User"}, "repository_selection": "selected",
+            "html_url": "https://github.example/settings/installations/77",
+        }]})),
+    )
 }
 
-async fn hub_installed(State(hub): State<Hub>, headers: HeaderMap) -> Json<Value> {
+async fn hub_installed(
+    State(hub): State<Hub>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Json<Value> {
     let login = login_of(&headers).unwrap_or_default();
+    // "many" has 250 repositories, the newest of them on the last page.
+    if login == "many" {
+        let page: i64 = q["page"].parse().unwrap();
+        let last = (page * 100).min(250);
+        let repos: Vec<Value> = ((page - 1) * 100..last)
+            .map(|n| json!({"id": n, "full_name": format!("many/r{n}"), "pushed_at": format!("2026-{n:04}")}))
+            .collect();
+        return Json(json!({"total_count": 250, "repositories": repos}));
+    }
     let seen = hub.seen.lock().unwrap();
     let repos: Vec<Value> = seen
         .repos
         .iter()
         .filter(|(_, name)| name.starts_with(&format!("{login}/")))
-        .map(|(id, name)| hub.repo_json(*id, name))
+        .map(|(id, name)| hub.repo_json(&seen, *id, name))
         .collect();
     Json(json!({"total_count": repos.len(), "repositories": repos}))
 }
@@ -290,9 +353,9 @@ async fn hub_repo_by_id(
     if login_of(&headers).is_none() {
         return (StatusCode::UNAUTHORIZED, Json(json!({})));
     }
-    let name = hub.seen.lock().unwrap().repos.get(&id).cloned();
-    match name {
-        Some(name) => (StatusCode::OK, Json(hub.repo_json(id, &name))),
+    let seen = hub.seen.lock().unwrap();
+    match seen.repos.get(&id) {
+        Some(name) => (StatusCode::OK, Json(hub.repo_json(&seen, id, name))),
         None => (StatusCode::NOT_FOUND, Json(json!({}))),
     }
 }
@@ -315,7 +378,10 @@ async fn hub_create(
     let mut seen = hub.seen.lock().unwrap();
     let id = 500 + seen.repos.len() as i64;
     seen.repos.insert(id, full.clone());
-    (StatusCode::CREATED, Json(hub.repo_json(id, &full)))
+    if body["private"] == false {
+        seen.public.insert(id);
+    }
+    (StatusCode::CREATED, Json(hub.repo_json(&seen, id, &full)))
 }
 
 async fn hub_open_pull(
@@ -374,6 +440,13 @@ async fn hub_revoke(
     UrlPath((_, what)): UrlPath<(String, String)>,
     Json(body): Json<Value>,
 ) -> StatusCode {
+    // GitHub takes an authorization back only for a token that works.
+    if body["access_token"]
+        .as_str()
+        .is_some_and(|t| t.starts_with("ghu_stale"))
+    {
+        return StatusCode::NOT_FOUND;
+    }
     hub.seen.lock().unwrap().revoked.push(format!(
         "{what}:{}",
         body["access_token"].as_str().unwrap_or("")
@@ -760,7 +833,18 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
     let elsewhere = connect(&app, &jen, "short-jen", "https://evil.example/").await;
     assert_eq!(elsewhere, "/settings/mcp?github=connected");
 
-    // Her token was about to expire: the first use renews it.
+    // Her token was about to expire: the first use renews it, once, however many
+    // requests come at the same moment, and also when the first of them is gone.
+    let gone = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        call(&app, "GET", "/api/github/repositories", Value::Null, &jen),
+    )
+    .await;
+    assert!(gone.is_err());
+    let many = (0..30).map(|_| call(&app, "GET", "/api/github/repositories", Value::Null, &jen));
+    for (status, said) in futures_util::future::join_all(many).await {
+        assert_eq!(status, StatusCode::OK, "{said}");
+    }
     let (status, listed) = call(&app, "GET", "/api/github/repositories", Value::Null, &jen).await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     assert_eq!(listed["login"], "jen");
@@ -796,14 +880,7 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
     assert_eq!(linked["link"]["branch"], "main");
     assert_eq!(linked["link"]["toPush"], 0);
     assert_eq!(hub.tip("jen/gaudi", "main"), main_of(&pool, p).await);
-    let (_, listed) = call(
-        &app,
-        "GET",
-        "/api/github/repositories?q=GAU",
-        Value::Null,
-        &jen,
-    )
-    .await;
+    let (_, listed) = call(&app, "GET", "/api/github/repositories", Value::Null, &jen).await;
     assert_eq!(listed["repositories"][0]["fullName"], "jen/gaudi");
 
     // A member without a GitHub connection is told to connect.
@@ -1048,10 +1125,12 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{opened}");
-    assert_eq!(opened["branch"], "chat/gaudi-benchmarks");
+    let branch = format!("chat/gaudi-benchmarks-{}", &p.simple().to_string()[..8]);
+    assert_eq!(opened["branch"], branch);
     assert_eq!(opened["existing"], false);
+    assert!(opened["left"].is_null());
     assert_eq!(opened["url"], format!("{address}/jen/gaudi-bench/pull/1"));
-    assert_eq!(hub.tip("jen/gaudi-bench", "chat/gaudi-benchmarks"), before);
+    assert_eq!(hub.tip("jen/gaudi-bench", &branch), before);
     let (_, opened) = call(
         &app,
         "POST",
@@ -1062,6 +1141,37 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
     .await;
     assert_eq!(opened["existing"], true);
     assert_eq!(opened["url"], format!("{address}/jen/gaudi-bench/pull/1"));
+    // Someone settles the conflict on that branch. What they did stays: the next pull
+    // request comes from a branch of its own, and a new Sync goes to that one.
+    let settled = hub.commit_on(
+        dirs.path(),
+        "jen/gaudi-bench",
+        &branch,
+        "plot.py",
+        "a = 1\nb = 45\n",
+        "Settle b",
+    );
+    for existing in [false, true] {
+        let (status, opened) = call(
+            &app,
+            "POST",
+            &format!("{code_path}/pull-request"),
+            Value::Null,
+            &jen,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        assert_eq!(opened["branch"], format!("{branch}-2"));
+        assert_eq!(opened["left"], branch);
+        assert_eq!(opened["existing"], existing);
+        assert_eq!(hub.tip("jen/gaudi-bench", &branch), settled);
+        let main = main_of(&pool, p).await;
+        assert_eq!(hub.tip("jen/gaudi-bench", &format!("{branch}-2")), main);
+        work.write("more.txt", &format!("{existing}\n"));
+        code::sync_chat(&pool, &work, &jen.user, p, chat, Some("More"))
+            .await
+            .unwrap();
+    }
 
     // A repository with other history cannot be linked.
     let other = hub.bare("jen/other");
@@ -1104,7 +1214,7 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
-    // An empty project starts from a repository by linking it and pulling.
+    // An empty project starts from a repository by linking it: its code comes with it.
     let (_, made) = call(
         &app,
         "POST",
@@ -1123,9 +1233,10 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{linked}");
+    assert_eq!(linked["pulled"], 1);
     assert_eq!(
         (&linked["link"]["toPull"], &linked["link"]["toPush"]),
-        (&json!(1), &json!(0))
+        (&json!(0), &json!(0))
     );
     let (status, pulled) = call(
         &app,
@@ -1136,6 +1247,7 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{pulled}");
+    assert_eq!(pulled["pulled"], 0);
     assert_eq!(main_of(&pool, q).await, hub.tip("jen/other", "main"));
     let (_, view) = call(
         &app,
@@ -1207,6 +1319,129 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
         (&json!(false), &picked["project"]["id"])
     );
     assert_eq!(projects(pool.clone()).await, before + 1);
+    // A first import that was cut off left a linked project without code: picking the
+    // repository again brings the code in.
+    sqlx::query("DELETE FROM project_code WHERE project_id = $1")
+        .bind(r)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for table in ["project_code_bundles", "project_code_tips"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE project_id = $1"))
+            .bind(r)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let (status, again) = call(
+        &app,
+        "POST",
+        "/api/github/project",
+        json!({"repository":"jen/other"}),
+        &jen,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(
+        (&again["made"], &again["pulled"]),
+        (&json!(false), &json!(1))
+    );
+    assert_eq!(main_of(&pool, r).await, hub.tip("jen/other", "main"));
+
+    // Nothing is pushed to a public repository before someone agreed to it, once. One
+    // that becomes public is no longer pushed to by itself.
+    let link_path = format!("/api/projects/{r}/code/link");
+    let push_path = format!("/api/projects/{r}/code/push");
+    let auto = |public: bool| json!({"autoPush":true,"public":public});
+    let (_, on) = call(&app, "PATCH", &link_path, json!({"autoPush":true}), &jen).await;
+    assert_eq!(on["link"]["autoPush"], true, "{on}");
+    hub.seen.lock().unwrap().public.insert(900);
+    let check_path = format!("{link_path}/check");
+    let (_, seen) = call(&app, "POST", &check_path, Value::Null, &jen).await;
+    assert_eq!(
+        (&seen["link"]["private"], &seen["link"]["autoPush"]),
+        (&json!(false), &json!(false)),
+        "{seen}"
+    );
+    assert!(seen["link"]["pushError"]
+        .as_str()
+        .unwrap()
+        .contains("public now"));
+    for (method, path, body) in [
+        ("PATCH", &link_path, auto(false)),
+        ("POST", &push_path, Value::Null),
+        (
+            "POST",
+            &format!("/api/projects/{r}/code/pull-request"),
+            Value::Null,
+        ),
+    ] {
+        let (status, said) = call(&app, method, path, body, &jen).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(said["error"]["code"], "github_public", "{said}");
+    }
+    let agreed = format!("{push_path}?public=true");
+    let (status, said) = call(&app, "POST", &agreed, Value::Null, &jen).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    let (status, said) = call(&app, "POST", &push_path, Value::Null, &jen).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    let (_, on) = call(&app, "PATCH", &link_path, auto(false), &jen).await;
+    assert_eq!(on["link"]["autoPush"], true, "{on}");
+
+    // A Sync that changes what GitHub runs by itself waits for a person to push it;
+    // others go on.
+    let side = Local(dirs.path().join("side"));
+    let side_chat = Uuid::new_v4();
+    sqlx::query("INSERT INTO conversations (id, owner_id, title, model, project_id) VALUES ($1,$2,'Side','m',$3)")
+        .bind(side_chat)
+        .bind(jen.user.id)
+        .bind(r)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let sync = |file: &'static str| {
+        let (pool, side, jen, state) = (&pool, &side, &jen, &state);
+        async move {
+            code::sync_chat(pool, side, &jen.user, r, side_chat, None)
+                .await
+                .unwrap();
+            side.write(file, "x\n");
+            let synced = code::sync_chat(pool, side, &jen.user, r, side_chat, Some(file))
+                .await
+                .unwrap();
+            code::shared(state, &jen.user, r, &synced);
+        }
+    };
+    let settles = |want: &'static str| {
+        let (app, jen) = (&app, &jen);
+        async move {
+            let mut link = Value::Null;
+            for _ in 0..100 {
+                link = link_of(app, r, jen).await;
+                let error = link["pushError"].as_str().unwrap_or("");
+                if link["toPush"] == 0 || (!want.is_empty() && error.contains(want)) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            link
+        }
+    };
+    let gone_on = |tip: String| assert_eq!(hub.tip("jen/other", "main"), tip);
+    sync("plain.txt").await;
+    let link = settles("").await;
+    assert_eq!(link["toPush"], 0, "{link}");
+    let plain = main_of(&pool, r).await;
+    gone_on(plain.clone());
+    sync(".github/workflows/ci.yml").await;
+    let link = settles(".github").await;
+    assert_eq!(link["toPush"], 1, "{link}");
+    assert!(link["pushError"].as_str().unwrap().contains(".github"));
+    gone_on(plain);
+    let (status, said) = call(&app, "POST", &push_path, Value::Null, &jen).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert!(said["link"]["pushError"].is_null());
+    gone_on(main_of(&pool, r).await);
 
     // A new repository can be made from the chat as well.
     let (status, fresh) = call(
@@ -1271,6 +1506,40 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(said["error"]["code"], "github_connect");
+
+    // GitHub takes an authorization back only for a token that works: an expired one is
+    // renewed first, and when that fails the answer does not claim it is gone.
+    connect(&app, &jen, "dead-stale", "/settings/mcp").await;
+    let (_, gone) = call(&app, "DELETE", "/api/github/account", Value::Null, &jen).await;
+    assert_eq!(gone["revoked"], false, "{gone}");
+    connect(&app, &jen, "short-late", "/settings/mcp").await;
+    let (_, gone) = call(&app, "DELETE", "/api/github/account", Value::Null, &jen).await;
+    assert_eq!(gone["revoked"], true, "{gone}");
+    assert!(hub
+        .seen
+        .lock()
+        .unwrap()
+        .revoked
+        .iter()
+        .any(|r| r.starts_with("grant:ghu_late_r")));
+    // An outage at GitHub is not "no repositories", and all pages are listed.
+    connect(&app, &jen, "code-outage", "/settings/mcp").await;
+    let (status, _) = call(&app, "GET", "/api/github/repositories", Value::Null, &jen).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let (_, view) = call(&app, "GET", "/api/github", Value::Null, &jen).await;
+    assert_eq!(view["account"]["status"], "connected");
+    connect(&app, &jen, "code-many", "/settings/mcp").await;
+    let (_, listed) = call(&app, "GET", "/api/github/repositories", Value::Null, &jen).await;
+    assert_eq!(listed["repositories"].as_array().unwrap().len(), 250);
+    assert_eq!(listed["repositories"][0]["fullName"], "many/r249");
+    assert_eq!(listed["more"], false);
+    // Access taken back at GitHub ends the connection at the first refusal.
+    hub.seen.lock().unwrap().refused.insert("ghu_many_1".into());
+    let (status, said) = call(&app, "GET", "/api/github/repositories", Value::Null, &jen).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(said["error"]["code"], "github_connect");
+    let (_, view) = call(&app, "GET", "/api/github", Value::Null, &jen).await;
+    assert_eq!(view["account"]["status"], "reconnect");
 
     // A refresh token GitHub refuses ends the connection: connect again.
     connect(&app, &jen, "dead-jen", "/settings/mcp").await;
@@ -1347,6 +1616,7 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
     // Every trade with GitHub's token endpoint carried the app's own id and secret.
     let seen = hub.seen.lock().unwrap();
     assert!(seen.traded.len() >= 4);
+    assert_eq!(seen.renewing, (0, 1), "one renewal at a time per person");
     assert!(seen
         .traded
         .iter()

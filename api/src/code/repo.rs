@@ -6,7 +6,7 @@
 use super::workspace::Author;
 use crate::error::ApiError;
 use axum::http::StatusCode;
-use sqlx::{PgConnection, Row};
+use sqlx::{PgConnection, PgPool};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -50,6 +50,43 @@ impl Output {
         } else {
             Err(failed(what, &self.stderr))
         }
+    }
+}
+
+/// Where a project's bundles are read from.
+enum Source<'a> {
+    Held(&'a mut PgConnection),
+    Pool(&'a PgPool),
+}
+
+impl Source<'_> {
+    async fn chain(&mut self, project: Uuid) -> Result<Vec<(i32, String)>, ApiError> {
+        let query = sqlx::query_as(
+            "SELECT seq, tip FROM project_code_bundles WHERE project_id = $1 ORDER BY seq",
+        )
+        .bind(project);
+        Ok(match self {
+            Self::Held(db) => query.fetch_all(&mut **db).await?,
+            Self::Pool(pool) => query.fetch_all(*pool).await?,
+        })
+    }
+
+    async fn bundle(
+        &mut self,
+        project: Uuid,
+        seq: i32,
+        tip: &str,
+    ) -> Result<Option<Vec<u8>>, ApiError> {
+        let query = sqlx::query_scalar(
+            "SELECT data FROM project_code_bundles WHERE project_id = $1 AND seq = $2 AND tip = $3",
+        )
+        .bind(project)
+        .bind(seq)
+        .bind(tip);
+        Ok(match self {
+            Self::Held(db) => query.fetch_optional(&mut **db).await?,
+            Self::Pool(pool) => query.fetch_optional(*pool).await?,
+        })
     }
 }
 
@@ -263,21 +300,34 @@ impl Repo {
     }
 
     /// The project's code as it is now, or an empty repository before the first sync.
+    /// `db` is held until it is rebuilt; `open` holds no connection while git runs.
     pub async fn load(db: &mut PgConnection, project: Uuid) -> Result<Self, ApiError> {
-        let repo = Self::empty().await?;
-        let rows =
-            sqlx::query("SELECT data FROM project_code_bundles WHERE project_id = $1 ORDER BY seq")
-                .bind(project)
-                .fetch_all(&mut *db)
-                .await?;
-        for row in rows {
-            let data: Vec<u8> = row.get("data");
-            repo.fetch(&data, "+refs/heads/main:refs/heads/main")
-                .await?;
+        Self::rebuilt(Source::Held(db), project).await
+    }
+
+    /// As `load`, taking a connection from the pool for each read only.
+    pub async fn open(pool: &PgPool, project: Uuid) -> Result<Self, ApiError> {
+        Self::rebuilt(Source::Pool(pool), project).await
+    }
+
+    /// Reads the bundles one at a time, so that only one is in memory. The chain may
+    /// be folded into one bundle meanwhile, and then it starts over.
+    async fn rebuilt(mut source: Source<'_>, project: Uuid) -> Result<Self, ApiError> {
+        'chain: for _ in 0..3 {
+            let mut repo = Self::empty().await?;
+            for (seq, tip) in source.chain(project).await? {
+                let Some(data) = source.bundle(project, seq, &tip).await? else {
+                    continue 'chain;
+                };
+                repo.fetch(&data, "+refs/heads/main:refs/heads/main")
+                    .await?;
+            }
+            repo.main = repo.resolve("refs/heads/main").await?;
+            return Ok(repo);
         }
-        let mut repo = repo;
-        repo.main = repo.resolve("refs/heads/main").await?;
-        Ok(repo)
+        Err(ApiError::unavailable(
+            "The project's code is changing. Try again in a moment",
+        ))
     }
 
     pub async fn resolve(&self, rev: &str) -> Result<Option<String>, ApiError> {

@@ -7,11 +7,14 @@
 //!
 //! A person's tokens are sealed with the installation's secret key, bound to them. An
 //! access token of the app lasts eight hours and is renewed with its refresh token,
-//! one replica at a time (the row is locked while GitHub answers). When GitHub
-//! refuses the refresh token the person is asked to connect again.
+//! once per person at a time (in memory on this replica, and with the row locked while
+//! GitHub answers for the others). When GitHub refuses the refresh token, or an access
+//! token that should still work, the person is asked to connect again.
 
 use crate::audit::{self, Action, Target};
-use crate::{auth::Identity, connections::Connections, error, error::ApiError, AppState};
+use crate::{
+    auth::Identity, connections::Connections, error, error::ApiError, sandbox::Turns, AppState,
+};
 use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, HeaderValue},
@@ -23,12 +26,17 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
 };
+use futures_util::{stream, StreamExt, TryStreamExt};
 use openidconnect::PkceCodeChallenge;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{sync::OnceLock, time::Duration};
+use std::{
+    sync::{LazyLock, OnceLock},
+    time::Duration,
+};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 /// How long a person has to come back from GitHub.
@@ -44,9 +52,22 @@ const MAX_ANSWER: usize = 4 * 1024 * 1024;
 const SETTINGS: &str = "/settings/mcp";
 /// Where an administrator sets GitHub up, and comes back to from making the app.
 const ADMIN: &str = "/settings/admin/system";
-/// The most installations and repositories listed for one person.
+/// The most installations and repositories listed for one person, and the most of the
+/// repositories of one installation, which GitHub hands out a hundred at a time.
 const MAX_INSTALLATIONS: usize = 10;
-const MAX_LISTED: usize = 300;
+const MAX_LISTED: usize = 1000;
+const MAX_PAGES: i64 = 10;
+/// How many requests of one listing run at once.
+const LISTING: usize = 4;
+
+/// One change of a person's connection at a time. Those who wait hold no database
+/// connection.
+static ACCOUNTS: LazyLock<Turns> = LazyLock::new(Turns::default);
+/// How many renewals run at once on this server: each holds a database connection
+/// while GitHub answers.
+static RENEWING: Semaphore = Semaphore::const_new(4);
+/// How long a renewal waits for room among the others.
+const RENEWAL_WAIT: Duration = Duration::from_secs(30);
 
 /// Where GitHub is. Chat uses GitHub's own addresses; an installation in front of
 /// GitHub Enterprise Server sets these, and tests point them at stand-ins.
@@ -139,12 +160,23 @@ async fn answer(response: reqwest::Response) -> Result<(u16, Value), ApiError> {
 #[derive(Clone)]
 pub(crate) struct Api {
     token: String,
+    /// Whose connection this is, once it is saved.
+    of: Option<(AppState, Uuid)>,
 }
 
 impl Api {
-    pub(crate) fn new(token: &str) -> Self {
+    /// With a token that is not saved as anyone's connection.
+    fn new(token: &str) -> Self {
         Self {
             token: token.to_owned(),
+            of: None,
+        }
+    }
+
+    fn of(s: &AppState, user: Uuid, token: &str) -> Self {
+        Self {
+            token: token.to_owned(),
+            of: Some((s.clone(), user)),
         }
     }
 
@@ -152,7 +184,8 @@ impl Api {
         &self.token
     }
 
-    /// One request: its status and JSON answer. `path` starts with a slash.
+    /// One request: its status and JSON answer. `path` starts with a slash. An answer
+    /// that refuses the token ends the person's connection, which holds it.
     pub(crate) async fn send(
         &self,
         method: reqwest::Method,
@@ -167,7 +200,13 @@ impl Api {
         if let Some(body) = body {
             request = request.json(body);
         }
-        answer(request.send().await.map_err(|_| unreachable())?).await
+        let said = answer(request.send().await.map_err(|_| unreachable())?).await?;
+        if said.0 == 401 {
+            if let Some((s, user)) = &self.of {
+                refused(s, *user, &self.token).await;
+            }
+        }
+        Ok(said)
     }
 
     pub(crate) async fn get(&self, path: &str) -> Result<(u16, Value), ApiError> {
@@ -219,6 +258,24 @@ pub(crate) async fn app(s: &AppState) -> Result<Option<App>, ApiError> {
             creates_repositories: creates,
         })
     }))
+}
+
+/// GitHub refused a person's access token before its time: they took the app's access
+/// back there. Their connection ends, unless it holds another token by now.
+async fn refused(s: &AppState, user: Uuid, token: &str) {
+    let Some((sealed, tokens)) = held(s, user).await else {
+        return;
+    };
+    if tokens.access != token {
+        return;
+    }
+    let _ = sqlx::query(
+        "UPDATE github_accounts SET status = 'reconnect', updated_at = NOW() WHERE owner_id = $1 AND tokens = $2",
+    )
+    .bind(user)
+    .bind(sealed)
+    .execute(&s.store.pool)
+    .await;
 }
 
 /// A person's tokens, as sealed. Times are Unix seconds.
@@ -287,50 +344,89 @@ async fn token_request(app: &App, form: &[(&str, &str)]) -> Result<(u16, Value),
     answer(response).await
 }
 
+/// The answer when a person's connection has ended.
+fn again() -> ApiError {
+    connect_first("Your GitHub connection has ended. Connect GitHub again")
+}
+
+type AccountRow = (String, Vec<u8>, String);
+const ACCOUNT: &str = "SELECT login, tokens, status FROM github_accounts WHERE owner_id = $1";
+
+/// A person's login and tokens from their row, when their connection stands.
+fn read_account(
+    connections: &Connections,
+    user: Uuid,
+    row: Option<AccountRow>,
+) -> Result<(String, Tokens), ApiError> {
+    let Some((login, sealed, status)) = row else {
+        return Err(connect_first("Connect your GitHub account first"));
+    };
+    let tokens = connections
+        .open_value(&account_aad(user), &sealed)
+        .and_then(|t| serde_json::from_str::<Tokens>(&t).ok())
+        .filter(|t| !t.access.is_empty());
+    match (tokens, status.as_str()) {
+        (Some(tokens), "connected") => Ok((login, tokens)),
+        _ => Err(again()),
+    }
+}
+
 /// The person's GitHub account with a token that works now, renewed when it has
 /// expired. Answers `github_connect` when they have none or have to connect again.
 pub(crate) async fn account(s: &AppState, user: Uuid) -> Result<Account, ApiError> {
+    // Most of the time the token works as it is, and nothing waits.
+    if let Some(account) = working(s, user).await? {
+        return Ok(account);
+    }
+    // GitHub takes a refresh token once, so the renewal and its save run to their end
+    // even when the person's request is gone.
+    let s = s.clone();
+    tokio::spawn(async move {
+        let _turn = ACCOUNTS.take(&user.to_string()).await;
+        renewed(&s, user).await
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
+}
+
+/// The person's account when its token still works.
+async fn working(s: &AppState, user: Uuid) -> Result<Option<Account>, ApiError> {
     let connections = connections(s)?;
-    let again = || connect_first("Your GitHub connection has ended. Connect GitHub again");
-    type Row = (String, Vec<u8>, String);
-    let read = |row: Option<Row>| -> Result<(String, Tokens), ApiError> {
-        let Some((login, sealed, status)) = row else {
-            return Err(connect_first("Connect your GitHub account first"));
-        };
-        let tokens = connections
-            .open_value(&account_aad(user), &sealed)
-            .and_then(|t| serde_json::from_str::<Tokens>(&t).ok())
-            .filter(|t| !t.access.is_empty());
-        match (tokens, status.as_str()) {
-            (Some(tokens), "connected") => Ok((login, tokens)),
-            _ => Err(again()),
-        }
-    };
-    const READ: &str = "SELECT login, tokens, status FROM github_accounts WHERE owner_id = $1";
-    // Most of the time the token works as it is, and nothing is locked.
-    let row: Option<Row> = sqlx::query_as(READ)
+    let row: Option<AccountRow> = sqlx::query_as(ACCOUNT)
         .bind(user)
         .fetch_optional(&s.store.pool)
         .await?;
-    let (login, tokens) = read(row)?;
-    if tokens.fresh() {
-        return Ok(Account {
-            login,
-            api: Api::new(&tokens.access),
-        });
+    let (login, tokens) = read_account(&connections, user, row)?;
+    Ok(tokens.fresh().then(|| Account {
+        login,
+        api: Api::of(s, user, &tokens.access),
+    }))
+}
+
+/// As `account`, for a caller that has the person's turn.
+async fn renewed(s: &AppState, user: Uuid) -> Result<Account, ApiError> {
+    if let Some(account) = working(s, user).await? {
+        return Ok(account);
     }
-    // To renew, the row is locked and read again: another request, or another
-    // replica, may have renewed it meanwhile, and a refresh token works once.
+    let connections = connections(s)?;
+    let app = app(s).await?;
+    let _room = tokio::time::timeout(RENEWAL_WAIT, RENEWING.acquire())
+        .await
+        .map_err(|_| ApiError::unavailable("GitHub is slow to answer. Try again shortly"))?
+        .map_err(|_| ApiError::internal())?;
+    // To renew, the row is locked and read again: another replica may have renewed it
+    // meanwhile, and a refresh token works once.
     let mut tx = s.store.pool.begin().await?;
-    let row: Option<Row> = sqlx::query_as(&format!("{READ} FOR UPDATE"))
+    let row: Option<AccountRow> = sqlx::query_as(&format!("{ACCOUNT} FOR UPDATE"))
         .bind(user)
         .fetch_optional(&mut *tx)
         .await?;
-    let (login, tokens) = read(row)?;
+    let sealed = row.as_ref().map(|(_, sealed, _)| sealed.clone());
+    let (login, tokens) = read_account(&connections, user, row)?;
     if tokens.fresh() {
         return Ok(Account {
             login,
-            api: Api::new(&tokens.access),
+            api: Api::of(s, user, &tokens.access),
         });
     }
     let ended = |tx: sqlx::Transaction<'static, sqlx::Postgres>| async move {
@@ -343,7 +439,7 @@ pub(crate) async fn account(s: &AppState, user: Uuid) -> Result<Account, ApiErro
         .await;
         let _ = tx.commit().await;
     };
-    let (Some(refresh), Some(app)) = (tokens.refresh.clone(), app(s).await?) else {
+    let (Some(refresh), Some(app)) = (tokens.refresh.clone(), app) else {
         ended(tx).await;
         return Err(again());
     };
@@ -369,15 +465,44 @@ pub(crate) async fn account(s: &AppState, user: Uuid) -> Result<Account, ApiErro
         ));
     };
     let saved = serde_json::to_string(&new).map_err(|_| ApiError::internal())?;
-    sqlx::query("UPDATE github_accounts SET tokens = $2, updated_at = NOW() WHERE owner_id = $1")
-        .bind(user)
-        .bind(connections.seal_value(&account_aad(user), &saved))
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
+    let saved = connections.seal_value(&account_aad(user), &saved);
+    const SAVE: &str = "UPDATE github_accounts SET tokens = $2, updated_at = NOW() WHERE owner_id = $1 AND tokens = $3";
+    let first = async {
+        sqlx::query(SAVE)
+            .bind(user)
+            .bind(&saved)
+            .bind(&sealed)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await
+    };
+    if let Err(mut error) = first.await {
+        // The old refresh token is spent, so the new one is worth a few more tries.
+        let mut kept = false;
+        for pause in [200, 1000, 3000] {
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+            let again = sqlx::query(SAVE)
+                .bind(user)
+                .bind(&saved)
+                .bind(&sealed)
+                .execute(&s.store.pool)
+                .await;
+            match again {
+                Ok(_) => {
+                    kept = true;
+                    break;
+                }
+                Err(e) => error = e,
+            }
+        }
+        if !kept {
+            tracing::error!(%error, "a renewed GitHub token could not be saved");
+            return Err(error.into());
+        }
+    }
     Ok(Account {
         login,
-        api: Api::new(&new.access),
+        api: Api::of(s, user, &new.access),
     })
 }
 
@@ -826,22 +951,49 @@ async fn end_everyone(
     let (Some(app), Some(connections)) = (old.cloned(), s.connections.clone()) else {
         return Ok(());
     };
-    let held: Vec<String> = rows
+    let held: Vec<Tokens> = rows
         .iter()
         .filter_map(|(user, sealed)| {
-            let tokens: Tokens =
-                serde_json::from_str(&connections.open_value(&account_aad(*user), sealed)?).ok()?;
-            Some(tokens.access).filter(|a| !a.is_empty())
+            serde_json::from_str(&connections.open_value(&account_aad(*user), sealed)?).ok()
         })
+        .filter(|tokens: &Tokens| !tokens.access.is_empty())
         .collect();
     if !held.is_empty() {
         tokio::spawn(async move {
-            for access in held {
-                revoke(&app, &access, true).await;
+            let (all, mut left) = (held.len(), 0);
+            for tokens in held {
+                if !take_back(&app, tokens).await {
+                    left += 1;
+                }
+            }
+            if left > 0 {
+                tracing::warn!(left, all, "GitHub kept some people's authorizations of the app that was replaced or removed; deleting the app at GitHub ends them");
             }
         });
     }
     Ok(())
+}
+
+/// Takes a person's authorization back with the tokens Chat held for them, renewed
+/// first when they had expired.
+async fn take_back(app: &App, tokens: Tokens) -> bool {
+    if tokens.fresh() {
+        return revoke(app, &tokens.access, true, true).await;
+    }
+    let renewed = match &tokens.refresh {
+        Some(refresh) => token_request(
+            app,
+            &[("grant_type", "refresh_token"), ("refresh_token", refresh)],
+        )
+        .await
+        .ok()
+        .and_then(|(_, said)| Tokens::granted(&said)),
+        None => None,
+    };
+    match renewed {
+        Some(new) => revoke(app, &new.access, true, true).await,
+        None => revoke(app, &tokens.access, true, false).await,
+    }
 }
 
 fn short(value: &Value, max: usize) -> Option<String> {
@@ -1091,8 +1243,8 @@ async fn save_account(
     Ok(())
 }
 
-/// The token a person holds now, to take it back at GitHub when it is replaced.
-async fn held(s: &AppState, user: Uuid) -> Option<String> {
+/// The tokens a person holds now, with the sealed value they came from.
+async fn held(s: &AppState, user: Uuid) -> Option<(Vec<u8>, Tokens)> {
     let connections = s.connections.as_ref()?;
     let (sealed,): (Vec<u8>,) =
         sqlx::query_as("SELECT tokens FROM github_accounts WHERE owner_id = $1")
@@ -1103,12 +1255,15 @@ async fn held(s: &AppState, user: Uuid) -> Option<String> {
             .flatten()?;
     let tokens: Tokens =
         serde_json::from_str(&connections.open_value(&account_aad(user), &sealed)?).ok()?;
-    Some(tokens.access).filter(|access| !access.is_empty())
+    (!tokens.access.is_empty()).then_some((sealed, tokens))
 }
 
 /// Takes a token of the app back at GitHub: the one token, or with `grant` the
-/// person's whole authorization of the app. Says whether GitHub did.
-async fn revoke(app: &App, access: &str, grant: bool) -> bool {
+/// person's whole authorization of the app. Says whether it is gone. `works` says
+/// whether the token still works: GitHub answers 404 or 422 for a token it does not
+/// know, which means the job is done already for one that worked, and says nothing
+/// about the authorization behind one that had expired.
+async fn revoke(app: &App, access: &str, grant: bool, works: bool) -> bool {
     let what = if grant { "grant" } else { "token" };
     let basic = STANDARD.encode(format!("{}:{}", app.client_id, app.secret));
     let sent = direct()
@@ -1118,8 +1273,11 @@ async fn revoke(app: &App, access: &str, grant: bool) -> bool {
         .json(&json!({"access_token": access}))
         .send()
         .await;
-    // 404 and 422: GitHub no longer knows the token, which is what was wanted.
-    sent.is_ok_and(|r| matches!(r.status().as_u16(), 204 | 404 | 422))
+    sent.is_ok_and(|r| match r.status().as_u16() {
+        204 => true,
+        404 | 422 => works,
+        _ => false,
+    })
 }
 
 /// The person is back from GitHub: the code is traded for their tokens, which are
@@ -1172,23 +1330,28 @@ async fn callback(
     let Ok(Some(who)) = whoami(&Api::new(&tokens.access)).await else {
         return back(&to, "failed");
     };
-    let before = held(&s, user.id).await;
-    if let Err(error) = save_account(&s, user.id, &who, &tokens).await {
+    // A renewal under way would answer with the tokens this trip replaces.
+    let turn = ACCOUNTS.take(&user.id.to_string()).await;
+    let before = held(&s, user.id).await.map(|(_, tokens)| tokens.access);
+    let saved = save_account(&s, user.id, &who, &tokens).await;
+    drop(turn);
+    if let Err(error) = saved {
         tracing::warn!("could not save a GitHub connection: {}", error.1);
         let access = tokens.access.clone();
-        tokio::spawn(async move { revoke(&app, &access, false).await });
+        tokio::spawn(async move { revoke(&app, &access, false, true).await });
         return back(&to, "failed");
     }
     // The token this trip replaced is of no more use.
     if let Some(old) = before.filter(|old| *old != tokens.access) {
-        tokio::spawn(async move { revoke(&app, &old, false).await });
+        tokio::spawn(async move { revoke(&app, &old, false, true).await });
     }
     back(&to, "connected")
 }
 
 /// Disconnects the person's GitHub account: Chat's authorization is taken back at
-/// GitHub and the tokens are deleted. They are deleted even when GitHub cannot be
-/// reached; the answer says whether GitHub took it.
+/// GitHub and the tokens are deleted. An expired token is renewed first, since GitHub
+/// takes an authorization back only for one that works. The tokens are deleted even
+/// when GitHub cannot be reached; the answer says whether GitHub took it.
 async fn disconnect(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -1198,9 +1361,9 @@ async fn disconnect(
         .bind(user.id)
         .execute(&s.store.pool)
         .await?;
-    let before = held(&s, user.id).await;
-    let revoked = match (before, app(&s).await?) {
-        (Some(access), Some(app)) => revoke(&app, &access, true).await,
+    let _turn = ACCOUNTS.take(&user.id.to_string()).await;
+    let revoked = match (held(&s, user.id).await, app(&s).await?) {
+        (Some((_, tokens)), Some(app)) => take_back(&app, tokens).await,
         _ => true,
     };
     sqlx::query("DELETE FROM github_accounts WHERE owner_id = $1")
@@ -1230,17 +1393,21 @@ pub(crate) fn repository_json(r: &Value) -> Option<Value> {
     }))
 }
 
-#[derive(Deserialize)]
-struct ListQuery {
-    q: Option<String>,
+/// Whether GitHub gave a list, or why it did not: an outage never reads as "nothing".
+fn listed(status: u16) -> Result<(), ApiError> {
+    match status {
+        200 => Ok(()),
+        401 => Err(again()),
+        _ => Err(ApiError::upstream(
+            "GitHub could not list your repositories just now. Try again shortly",
+        )),
+    }
 }
 
 /// The accounts the app was added to, as the person may see them.
 pub(crate) async fn installations(api: &Api) -> Result<Vec<Value>, ApiError> {
     let (status, said) = api.get("/user/installations?per_page=100").await?;
-    if status != 200 {
-        return Ok(Vec::new());
-    }
+    listed(status)?;
     Ok(said["installations"]
         .as_array()
         .map(|list| {
@@ -1259,49 +1426,66 @@ pub(crate) async fn installations(api: &Api) -> Result<Vec<Value>, ApiError> {
         .unwrap_or_default())
 }
 
-/// The repositories the person can link: with the app, the ones it was given on each
-/// account; with a saved token, the ones the token reaches. The most recently pushed
-/// come first.
+/// The repositories one installation of the app was given that the person can see, and
+/// whether there are more than are listed. None come from an installation GitHub keeps
+/// from this person, such as one of an organization that asks for its own sign-in.
+async fn installed(api: &Api, id: i64) -> Result<(Vec<Value>, bool), ApiError> {
+    let page = |n: i64| async move {
+        api.get(&format!(
+            "/user/installations/{id}/repositories?per_page=100&page={n}"
+        ))
+        .await
+    };
+    let (status, said) = page(1).await?;
+    if matches!(status, 403 | 404) {
+        return Ok((Vec::new(), true));
+    }
+    listed(status)?;
+    let total = said["total_count"].as_i64().unwrap_or(0);
+    let pages = (total + 99) / 100;
+    let rest: Vec<(u16, Value)> = stream::iter(2..=pages.min(MAX_PAGES))
+        .map(page)
+        .buffer_unordered(LISTING)
+        .try_collect()
+        .await?;
+    let mut found = Vec::new();
+    for (status, said) in std::iter::once((status, said)).chain(rest) {
+        listed(status)?;
+        let list = said["repositories"].as_array();
+        found.extend(list.into_iter().flatten().filter_map(repository_json));
+    }
+    Ok((found, pages > MAX_PAGES))
+}
+
+/// The repositories the person can link: the ones the app was given on each account.
+/// The most recently pushed come first.
 async fn repositories(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Query(q): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let user = s.auth.require(&headers, false).await?;
     let account = account(&s, user.id).await?;
-    let mut found: Vec<Value> = Vec::new();
-    let accounts = installations(&account.api).await?;
-    let mut partial = accounts.len() > MAX_INSTALLATIONS;
-    for installation in accounts.iter().take(MAX_INSTALLATIONS) {
-        let id = installation["id"].as_i64().unwrap_or(0);
-        let (status, said) = account
-            .api
-            .get(&format!(
-                "/user/installations/{id}/repositories?per_page=100"
-            ))
-            .await?;
-        if status != 200 {
-            continue;
-        }
-        let list = said["repositories"].as_array().cloned().unwrap_or_default();
-        partial |= said["total_count"].as_i64().unwrap_or(0) > list.len() as i64;
-        found.extend(list.iter().filter_map(repository_json));
-    }
-    let more = partial;
-    let needle = q.q.as_deref().map(str::trim).unwrap_or("").to_lowercase();
-    if !needle.is_empty() {
-        found.retain(|r| {
-            r["fullName"]
-                .as_str()
-                .is_some_and(|n| n.to_lowercase().contains(&needle))
-        });
-    }
+    let api = &account.api;
+    let accounts = installations(api).await?;
+    let ids: Vec<i64> = accounts
+        .iter()
+        .filter_map(|i| i["id"].as_i64())
+        .take(MAX_INSTALLATIONS)
+        .collect();
+    let each: Vec<(Vec<Value>, bool)> = stream::iter(ids)
+        .map(|id| installed(api, id))
+        .buffer_unordered(LISTING)
+        .try_collect()
+        .await?;
+    let mut more = accounts.len() > MAX_INSTALLATIONS || each.iter().any(|(_, more)| *more);
+    let mut found: Vec<Value> = each.into_iter().flat_map(|(list, _)| list).collect();
     found.sort_by(|a, b| {
         b["pushedAt"]
             .as_str()
             .unwrap_or("")
             .cmp(a["pushedAt"].as_str().unwrap_or(""))
     });
+    more |= found.len() > MAX_LISTED;
     found.truncate(MAX_LISTED);
     Ok(Json(json!({
         "login": account.login,

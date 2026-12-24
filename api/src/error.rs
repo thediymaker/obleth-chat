@@ -34,6 +34,8 @@ pub mod code {
     pub const GITHUB_PROTECTED: &str = "github_protected";
     /// GitHub and the project changed the same lines (409).
     pub const GITHUB_CONFLICT: &str = "github_conflict";
+    /// The linked repository is public, and nobody agreed yet to push there (409).
+    pub const GITHUB_PUBLIC: &str = "github_public";
 }
 
 impl ApiError {

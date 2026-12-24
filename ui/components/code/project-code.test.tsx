@@ -158,4 +158,15 @@ describe("the project's Code tab", () => {
     expect(screen.queryByRole("link", { name: /app\.py/ })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: /README\.md/ })).toBeInTheDocument();
   });
+
+  it("closes a joined top-level folder with the first click", async () => {
+    path = "/projects/p1/code/files";
+    mockApi((p) => (p.includes("/files") ? { files: [{ path: "src/lib/util.py", size: 30 }, { path: "src/lib/app.py", size: 30 }] } : overview), { code: true });
+    renderPage(<ProjectCode projectId="p1" />);
+    const folder = await screen.findByRole("button", { name: /src\/lib/ });
+    expect(folder).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(folder);
+    expect(folder).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("link", { name: /app\.py/ })).not.toBeInTheDocument();
+  });
 });

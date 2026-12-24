@@ -3,18 +3,28 @@
 //! when both moved. Each person acts on GitHub as themselves, with the account they
 //! connected (see `github`); the project's owner makes and removes the link.
 //!
-//! Chat never forces the linked branch. When GitHub has commits the project lacks,
-//! Push asks for a Pull first; when the branch takes changes only through pull
-//! requests, or the two sides changed the same lines, the project's code goes to a
-//! branch of its own and a pull request is opened, to be settled on GitHub.
+//! Chat never forces a branch. When GitHub has commits the project lacks, Push asks for
+//! a Pull first; when the branch takes changes only through pull requests, or the two
+//! sides changed the same lines, the project's code goes to a branch of its own and a
+//! pull request is opened, to be settled on GitHub. A branch that got commits there
+//! stays as it is, and the next pull request takes a new one.
+//!
+//! A person and a project each have one exchange with GitHub at a time, and only the
+//! ones that move commits rebuild the project's repository.
 
 use super::github::{self, Account};
 use super::history::visible;
 use super::repo::{self, Repo, MAX_TRANSFER};
 use super::{author, export};
-use crate::{auth::Identity, error, error::ApiError, AppState};
+use crate::{
+    auth::Identity,
+    error,
+    error::ApiError,
+    sandbox::{Turn, Turns},
+    AppState,
+};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     routing::{post, put},
     Json, Router,
@@ -23,7 +33,12 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use tokio::sync::Semaphore;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{LazyLock, Mutex},
+    time::Duration,
+};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 /// Where the linked branch is kept in the temporary repository after a fetch.
@@ -33,6 +48,43 @@ const MAX_FETCH: usize = 3 * MAX_TRANSFER;
 /// How many exchanges with GitHub run at once on this server: each rebuilds the
 /// project's repository in the temporary folder.
 static RUNNING: Semaphore = Semaphore::const_new(4);
+/// One exchange at a time per person and per project, on this server.
+static TURNS: LazyLock<Turns> = LazyLock::new(Turns::default);
+/// How long a person's request waits for its turn, and a push after a Sync.
+const WAIT: Duration = Duration::from_secs(30);
+const WAIT_BEHIND: Duration = Duration::from_secs(10 * 60);
+/// How often a push starts over because the project or the branch moved meanwhile.
+const PUSH_TRIES: usize = 3;
+/// The most branches Chat makes for one project's pull requests.
+const PULL_BRANCHES: usize = 20;
+
+fn busy() -> ApiError {
+    ApiError::unavailable(
+        "Chat is still busy with GitHub for you or this project. Try again in a moment",
+    )
+}
+
+/// The person's turn, then the project's: always in this order.
+async fn turns(
+    user: Uuid,
+    project: Uuid,
+    wait: Duration,
+) -> Result<(Turn<'static>, Turn<'static>), ApiError> {
+    tokio::time::timeout(wait, async {
+        let person = TURNS.take(&format!("person:{user}")).await;
+        (person, TURNS.take(&format!("project:{project}")).await)
+    })
+    .await
+    .map_err(|_| busy())
+}
+
+/// Room to rebuild a project's repository.
+async fn room() -> Result<SemaphorePermit<'static>, ApiError> {
+    tokio::time::timeout(WAIT, RUNNING.acquire())
+        .await
+        .map_err(|_| busy())?
+        .map_err(|_| ApiError::internal())
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -54,11 +106,16 @@ pub(crate) struct Link {
     name: String,
     branch: String,
     auto_push: bool,
+    url: String,
+    private: bool,
+    /// Someone agreed to push to this public repository.
+    public_ok: bool,
 }
 
 pub(crate) async fn load(pool: &PgPool, project: Uuid) -> Result<Option<Link>, ApiError> {
     Ok(sqlx::query_as(
-        "SELECT repo_id, owner, name, branch, auto_push FROM project_code_links WHERE project_id = $1",
+        "SELECT repo_id, owner, name, branch, auto_push, url, private, public_confirmed_at IS NOT NULL AS public_ok
+         FROM project_code_links WHERE project_id = $1",
     )
     .bind(project)
     .fetch_optional(pool)
@@ -279,9 +336,64 @@ fn refused(said: &str) -> bool {
     .any(|sign| said.contains(sign))
 }
 
-/// Fetches the linked branch into `repo`. None when GitHub has no such branch yet,
-/// as in a repository that is still empty.
+/// The branches on GitHub that match `pattern`, by name, with their tips. `at` is any
+/// repository to run git in; nothing is fetched.
+async fn branches(
+    at: &Repo,
+    remote: &Remote,
+    link: &Link,
+    pattern: &str,
+) -> Result<HashMap<String, String>, ApiError> {
+    let pattern = format!("refs/heads/{pattern}");
+    let out = remote
+        .git(at, &["ls-remote", "-q", &remote.address, &pattern], None)
+        .await?;
+    if !out.ok {
+        return Err(unread(&remote.clean(&out.stderr), link));
+    }
+    Ok(out
+        .text()
+        .lines()
+        .filter_map(|line| {
+            let (sha, name) = line.split_once('\t')?;
+            let name = name.trim().strip_prefix("refs/heads/")?;
+            (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| (name.to_owned(), sha.to_owned()))
+        })
+        .collect())
+}
+
+/// The linked branch's tip on GitHub, or None when GitHub has no such branch yet, as
+/// in a repository that is still empty.
+async fn remote_tip(at: &Repo, remote: &Remote, link: &Link) -> Result<Option<String>, ApiError> {
+    Ok(branches(at, remote, link, &link.branch)
+        .await?
+        .remove(&link.branch))
+}
+
+/// Why the repository on GitHub could not be read, from what git said.
+fn unread(said: &str, link: &Link) -> ApiError {
+    tracing::info!(repository = %format!("{}/{}", link.owner, link.name), said = %said.trim(), "could not read from GitHub");
+    if refused(said) {
+        ApiError::bad(format!(
+            "GitHub would not let you read {}/{}. {}",
+            link.owner, link.name, REACH_HINT
+        ))
+    } else {
+        ApiError::upstream("Could not reach the repository on GitHub")
+    }
+}
+
+/// Puts the linked branch as it is on GitHub at `TIP` in `repo`, fetching only what
+/// the project does not have. None when GitHub has no such branch.
 async fn fetch_tip(repo: &Repo, remote: &Remote, link: &Link) -> Result<Option<String>, ApiError> {
+    let Some(tip) = remote_tip(repo, remote, link).await? else {
+        return Ok(None);
+    };
+    if repo.resolve(&tip).await?.is_some() {
+        repo.git(&["update-ref", TIP, &tip]).await?.check("read")?;
+        return Ok(Some(tip));
+    }
     let refspec = format!("+refs/heads/{}:{TIP}", link.branch);
     let out = remote
         .git(
@@ -312,15 +424,7 @@ async fn fetch_tip(repo: &Repo, remote: &Remote, link: &Link) -> Result<Option<S
     if said.to_lowercase().contains("couldn't find remote ref") {
         return Ok(None);
     }
-    tracing::info!(repository = %format!("{}/{}", link.owner, link.name), said = %said.trim(), "could not fetch from GitHub");
-    Err(if refused(&said) {
-        ApiError::bad(format!(
-            "GitHub would not let you read {}/{}. {}",
-            link.owner, link.name, REACH_HINT
-        ))
-    } else {
-        ApiError::upstream("Could not reach the repository on GitHub")
-    })
+    Err(unread(&said, link))
 }
 
 const REACH_HINT: &str = "Check that your GitHub account can use it, and that this server's GitHub App was given the repository";
@@ -376,13 +480,18 @@ fn other_history() -> ApiError {
     )
 }
 
+/// Keeps what a look at GitHub found, unless the project's main moved on since: whoever
+/// moved it looks again. With nothing left to send or bring in, an earlier push that
+/// failed no longer matters.
 async fn record(
     pool: &PgPool,
     project: Uuid,
     main: Option<&str>,
     seen: &Seen,
 ) -> Result<(), ApiError> {
-    sqlx::query("UPDATE project_code_links SET remote_tip = $2, checked_main = $3, ahead = $4, behind = $5, checked_at = NOW() WHERE project_id = $1")
+    sqlx::query("UPDATE project_code_links SET remote_tip = $2, checked_main = $3, ahead = $4, behind = $5, checked_at = NOW(),
+            push_error = CASE WHEN $4 = 0 AND $5 = 0 THEN NULL ELSE push_error END
+        WHERE project_id = $1 AND (SELECT main FROM project_code WHERE project_id = $1) IS NOT DISTINCT FROM $3")
         .bind(project)
         .bind(&seen.tip)
         .bind(main)
@@ -393,8 +502,56 @@ async fn record(
     Ok(())
 }
 
+/// The project's main as stored.
+async fn main_now(pool: &PgPool, project: Uuid) -> Result<Option<String>, ApiError> {
+    let row: Option<Option<String>> =
+        sqlx::query_scalar("SELECT main FROM project_code WHERE project_id = $1")
+            .bind(project)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.flatten())
+}
+
+/// Someone agreed that this public repository gets the project's code.
+async fn agree(pool: &PgPool, project: Uuid) -> Result<(), ApiError> {
+    sqlx::query("UPDATE project_code_links SET public_confirmed_at = NOW() WHERE project_id = $1 AND NOT private")
+        .bind(project)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Before the first push to a public repository someone agrees to it, once.
+async fn may_publish(
+    pool: &PgPool,
+    project: Uuid,
+    link: &Link,
+    agreed: bool,
+) -> Result<(), ApiError> {
+    if link.private || link.public_ok {
+        return Ok(());
+    }
+    if !agreed {
+        return Err(ApiError::conflict(format!(
+            "{}/{} is public: everyone can read the code pushed there, and its whole history",
+            link.owner, link.name
+        ))
+        .with_code(error::code::GITHUB_PUBLIC));
+    }
+    agree(pool, project).await
+}
+
+/// What a request that sends code to GitHub may carry.
+#[derive(Deserialize, Default)]
+struct Agreed {
+    /// The person knows that the repository is public.
+    #[serde(default)]
+    public: bool,
+}
+
 /// The linked repository as it is on GitHub now. A repository that was renamed or
-/// moved is followed by its id, and the link takes its new name.
+/// moved is followed by its id, and the link takes its new name. One that became public
+/// is no longer pushed to after every Sync until its owner says so again.
 async fn current(
     pool: &PgPool,
     project: Uuid,
@@ -425,17 +582,31 @@ async fn current(
         }
     }
     let now = info(&said).ok_or_else(|| ApiError::upstream("GitHub sent an unexpected answer"))?;
-    if now.owner != link.owner || now.name != link.name {
-        sqlx::query("UPDATE project_code_links SET owner = $2, name = $3, url = $4, private = $5 WHERE project_id = $1")
+    if now.owner != link.owner
+        || now.name != link.name
+        || now.url != link.url
+        || now.private != link.private
+    {
+        let opened = link.private && !now.private;
+        sqlx::query("UPDATE project_code_links SET owner = $2, name = $3, url = $4, private = $5,
+                auto_push = auto_push AND NOT $6,
+                push_error = CASE WHEN auto_push AND $6 THEN 'The repository is public now, so pushing after every Sync was turned off. Turn it on again if you want that' ELSE push_error END,
+                public_confirmed_at = CASE WHEN $5 OR $6 THEN NULL ELSE public_confirmed_at END
+            WHERE project_id = $1")
             .bind(project)
             .bind(&now.owner)
             .bind(&now.name)
             .bind(&now.url)
             .bind(now.private)
+            .bind(opened)
             .execute(pool)
             .await?;
         link.owner = now.owner;
         link.name = now.name;
+        link.url = now.url;
+        link.auto_push &= !opened;
+        link.public_ok &= !opened;
+        link.private = now.private;
     }
     Ok(())
 }
@@ -538,10 +709,12 @@ async fn create(
         }
         _ => return Err(ApiError::upstream("GitHub could not create the repository")),
     };
-    if find(account, &made.owner, &made.name).await?.is_none() {
+    if !matches!(find(account, &made.owner, &made.name).await, Ok(Some(_))) {
         // The installation covers chosen repositories: add this one to them.
+        // The repository exists whatever GitHub says here, so nothing fails from now on.
         let installation = github::installations(&account.api)
-            .await?
+            .await
+            .unwrap_or_default()
             .into_iter()
             .find(|i| {
                 i["login"]
@@ -601,7 +774,8 @@ async fn resolve(
 }
 
 /// Ties the project to the repository after a look at how the two stand. A new
-/// repository gets the project's code at once. Answers what waits on each side.
+/// repository gets the project's code at once, and a project without code takes the
+/// repository's. Answers how many commits it took. The caller has the turns.
 async fn attach(
     s: &AppState,
     user: &Identity,
@@ -610,7 +784,7 @@ async fn attach(
     found: &Info,
     branch: Option<&str>,
     created: bool,
-) -> Result<(Link, Seen), ApiError> {
+) -> Result<i64, ApiError> {
     let pool = &s.store.pool;
     let mut link = Link {
         repo_id: found.id,
@@ -621,9 +795,13 @@ async fn attach(
             .unwrap_or(&found.default_branch)
             .to_owned(),
         auto_push: false,
+        url: found.url.clone(),
+        private: found.private,
+        // Making a public repository for the project says so already.
+        public_ok: created && !found.private,
     };
-    let turn = RUNNING.acquire().await.map_err(|_| ApiError::internal())?;
-    let repo = Repo::load(&mut *pool.acquire().await?, id).await?;
+    let room = room().await?;
+    let repo = Repo::open(pool, id).await?;
     let remote = Remote::new(&link.owner, &link.name, account.api.token());
     let tip = match created {
         true => None,
@@ -634,9 +812,11 @@ async fn attach(
         return Err(other_history());
     }
     // A link to another repository starts over; the same one keeps its settings.
-    sqlx::query("INSERT INTO project_code_links(project_id,repo_id,owner,name,branch,url,private,linked_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+    sqlx::query("INSERT INTO project_code_links(project_id,repo_id,owner,name,branch,url,private,linked_by,public_confirmed_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,CASE WHEN $9 THEN NOW() END)
         ON CONFLICT (project_id) DO UPDATE SET repo_id=$2, owner=$3, name=$4, branch=$5, url=$6, private=$7, linked_by=$8, linked_at=NOW(),
-            auto_push = project_code_links.auto_push AND project_code_links.repo_id = $2, push_error=NULL, pushed_at=NULL, pulled_at=NULL")
+            auto_push = project_code_links.auto_push AND project_code_links.repo_id = $2 AND ($7 OR project_code_links.public_confirmed_at IS NOT NULL),
+            public_confirmed_at = CASE WHEN $9 THEN NOW() WHEN project_code_links.repo_id = $2 AND NOT $7 THEN project_code_links.public_confirmed_at END,
+            push_error=NULL, pushed_at=NULL, pulled_at=NULL")
         .bind(id)
         .bind(found.id)
         .bind(&found.owner)
@@ -645,15 +825,26 @@ async fn attach(
         .bind(&found.url)
         .bind(found.private)
         .bind(user.id)
+        .bind(link.public_ok)
         .execute(pool)
         .await?;
     record(pool, id, repo.main.as_deref(), &seen).await?;
-    drop(repo);
-    drop(turn);
     if created && seen.ahead > 0 {
-        push_now(s, user, id, &mut link, account).await?;
+        drop((repo, room));
+        push_now(s, user, id, &mut link, account, false).await?;
+    } else if repo.main.is_none() && seen.behind > 0 {
+        let pulled = bring_in(s, user, id, &link, repo, seen).await?;
+        return Ok(pulled["pulled"].as_i64().unwrap_or(0));
     }
-    Ok((link, seen))
+    Ok(0)
+}
+
+/// Runs work a person asked for to its end, also when their request is gone: a first
+/// import takes minutes, and one cut off halfway would leave a project without code.
+async fn finish<T: Send + 'static>(
+    work: impl std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::spawn(work).await.map_err(|_| ApiError::internal())?
 }
 
 /// Links the project to a repository, new or existing.
@@ -664,23 +855,18 @@ async fn link(
     Json(body): Json<LinkInput>,
 ) -> Result<Json<Value>, ApiError> {
     let user = s.auth.require(&headers, true).await?;
-    let pool = &s.store.pool;
-    let project_name = owned(pool, user.id, id).await?;
-    let account = github::account(&s, user.id).await?;
-    let (found, created) = resolve(&s, &account, &body, &project_name).await?;
-    attach(
-        &s,
-        &user,
-        id,
-        &account,
-        &found,
-        body.branch.as_deref(),
-        created,
-    )
-    .await?;
-    Ok(Json(
-        json!({"link": view(pool, id, user.id).await?, "created": created}),
-    ))
+    let project_name = owned(&s.store.pool, user.id, id).await?;
+    finish(async move {
+        let account = github::account(&s, user.id).await?;
+        let _turns = turns(user.id, id, WAIT).await?;
+        let (found, created) = resolve(&s, &account, &body, &project_name).await?;
+        let branch = body.branch.as_deref();
+        let pulled = attach(&s, &user, id, &account, &found, branch, created).await?;
+        Ok(Json(
+            json!({"link": view(&s.store.pool, id, user.id).await?, "created": created, "pulled": pulled}),
+        ))
+    })
+    .await
 }
 
 /// The project a chat works on a repository in: the person's project that is linked
@@ -692,6 +878,14 @@ async fn for_repository(
     Json(body): Json<LinkInput>,
 ) -> Result<Json<Value>, ApiError> {
     let user = s.auth.require(&headers, true).await?;
+    finish(project_for(s, user, body)).await
+}
+
+async fn project_for(
+    s: AppState,
+    user: Identity,
+    body: LinkInput,
+) -> Result<Json<Value>, ApiError> {
     let pool = &s.store.pool;
     let account = github::account(&s, user.id).await?;
     let (found, created) = resolve(&s, &account, &body, "").await?;
@@ -710,10 +904,23 @@ async fn for_repository(
     .await?;
     if let Some(id) = existing {
         let name = visible(pool, user.id, id).await?;
+        // A first import that was cut off left the project without its code.
+        let mut pulled = 0;
+        if main_now(pool, id).await?.is_none() {
+            let _turns = turns(user.id, id, WAIT).await?;
+            if let Some(link) = load(pool, id).await? {
+                match pull_now(&s, &user, id, &link, &account).await {
+                    Ok(done) => pulled = done["pulled"].as_i64().unwrap_or(0),
+                    // Another import got there first.
+                    Err(_) if main_now(pool, id).await?.is_some() => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         return Ok(Json(json!({
             "project": {"id": id, "name": name},
             "link": view(pool, id, user.id).await?,
-            "made": false, "created": false, "pulled": 0,
+            "made": false, "created": false, "pulled": pulled,
         })));
     }
     let id = crate::projects::start(
@@ -724,11 +931,8 @@ async fn for_repository(
     )
     .await?;
     let filled = async {
-        let (link, seen) = attach(&s, &user, id, &account, &found, branch, created).await?;
-        match seen.behind > 0 {
-            true => pull_now(&s, &user, id, &link, &account).await,
-            false => Ok(json!({"pulled": 0})),
-        }
+        let _turns = turns(user.id, id, WAIT).await?;
+        attach(&s, &user, id, &account, &found, branch, created).await
     }
     .await;
     let pulled = match filled {
@@ -746,7 +950,7 @@ async fn for_repository(
     Ok(Json(json!({
         "project": {"id": id, "name": found.name},
         "link": view(pool, id, user.id).await?,
-        "made": true, "created": created, "pulled": pulled["pulled"],
+        "made": true, "created": created, "pulled": pulled,
     })))
 }
 
@@ -754,6 +958,9 @@ async fn for_repository(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ChangeInput {
     auto_push: bool,
+    /// The person knows that the repository is public.
+    #[serde(default)]
+    public: bool,
 }
 
 /// Turns pushing after every Sync on or off.
@@ -766,6 +973,10 @@ async fn change(
     let user = s.auth.require(&headers, true).await?;
     let pool = &s.store.pool;
     owned(pool, user.id, id).await?;
+    let link = load(pool, id).await?.ok_or_else(ApiError::not_found)?;
+    if body.auto_push {
+        may_publish(pool, id, &link, body.public).await?;
+    }
     let done = sqlx::query(
         "UPDATE project_code_links SET auto_push = $2, push_error = NULL WHERE project_id = $1",
     )
@@ -813,7 +1024,8 @@ async fn begin(
     Ok((user, name, link, account))
 }
 
-/// Looks at GitHub again: how many commits wait to be pushed and pulled.
+/// Looks at GitHub again: how many commits wait to be pushed and pulled. When neither
+/// side moved since the last look, the project's repository is not needed.
 async fn check(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -821,37 +1033,99 @@ async fn check(
 ) -> Result<Json<Value>, ApiError> {
     let (user, _, link, account) = begin(&s, &headers, id).await?;
     let pool = &s.store.pool;
-    let _turn = RUNNING.acquire().await.map_err(|_| ApiError::internal())?;
-    let repo = Repo::load(&mut *pool.acquire().await?, id).await?;
+    let _turns = turns(user.id, id, WAIT).await?;
     let remote = Remote::new(&link.owner, &link.name, account.api.token());
-    let tip = fetch_tip(&repo, &remote, &link).await?;
-    let seen = compare(&repo, tip).await?;
-    record(pool, id, repo.main.as_deref(), &seen).await?;
-    Ok(Json(
-        json!({"link": view(pool, id, user.id).await?, "related": seen.related}),
-    ))
+    let tip = remote_tip(&Repo::empty().await?, &remote, &link).await?;
+    let same = sqlx::query(
+        "UPDATE project_code_links SET checked_at = NOW() WHERE project_id = $1 AND checked_at IS NOT NULL
+            AND remote_tip IS NOT DISTINCT FROM $2
+            AND checked_main IS NOT DISTINCT FROM (SELECT main FROM project_code WHERE project_id = $1)",
+    )
+    .bind(id)
+    .bind(&tip)
+    .execute(pool)
+    .await?;
+    if same.rows_affected() == 0 {
+        let _room = room().await?;
+        let repo = Repo::open(pool, id).await?;
+        let tip = fetch_tip(&repo, &remote, &link).await?;
+        let seen = compare(&repo, tip).await?;
+        record(pool, id, repo.main.as_deref(), &seen).await?;
+    }
+    Ok(Json(json!({"link": view(pool, id, user.id).await?})))
 }
 
-/// What a refused push means, from what git said.
-fn push_refusal(said: &str, link: &Link) -> ApiError {
+/// What GitHub's own messages in a refused push say, one per line, without the
+/// decoration git and GitHub put around them.
+fn remarks(said: &str) -> impl Iterator<Item = &str> {
+    said.lines()
+        .filter_map(|line| line.trim().strip_prefix("remote:"))
+        .map(|line| line.trim().trim_start_matches("- ").trim())
+}
+
+/// Where GitHub found a secret: "README.md:4 in commit 8728dbe", at most three.
+fn secrets_at(said: &str) -> Vec<String> {
+    let clip = |text: &str, n: usize| -> String {
+        text.trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(n)
+            .collect()
+    };
+    let mut commit = String::new();
+    let mut found = Vec::new();
+    for line in remarks(said) {
+        if let Some(sha) = line.strip_prefix("commit:") {
+            commit = clip(sha, 7);
+        } else if let Some(path) = line.strip_prefix("path:") {
+            found.push(format!("{} in commit {commit}", clip(path, 60)));
+        }
+    }
+    found.truncate(3);
+    found
+}
+
+/// What a refused push to `branch` means, from what git said. A pull request is offered
+/// only where one would go through.
+fn push_refusal(said: &str, link: &Link, branch: &str) -> ApiError {
     let lower = said.to_lowercase();
     let at = format!("{}/{}", link.owner, link.name);
-    if lower.contains("workflow")
+    let ruled = lower.contains("gh013") || lower.contains("rule violations");
+    // First: the rest of this message can name workflows, permissions and rules too.
+    if lower.contains("push protection") || lower.contains("cannot contain secrets") {
+        let places = secrets_at(said);
+        let place = match places.is_empty() {
+            true => String::new(),
+            false => format!(" ({})", places.join(", ")),
+        };
+        ApiError::bad(format!(
+            "GitHub found a secret in the code and refused the push{place}. Revoke that key where it was made. It stays in the project's history, so GitHub refuses until it is allowed there"
+        ))
+    } else if lower.contains("workflow")
         && (lower.contains("refusing to allow") || lower.contains("permission"))
     {
         ApiError::bad(
             "GitHub refused the push because it changes files under .github/workflows, and this server's GitHub App may not change workflows",
         )
-    } else if lower.contains("protected branch")
-        || lower.contains("gh006")
-        || lower.contains("gh013")
-        || lower.contains("rule violations")
+    } else if branch == link.branch
+        && (lower.contains("through a pull request")
+            || (!ruled && (lower.contains("protected branch") || lower.contains("gh006"))))
     {
         ApiError::conflict(format!(
-            "GitHub takes changes to {} only through pull requests. Open a pull request instead",
-            link.branch
+            "GitHub takes changes to {branch} only through pull requests. Open a pull request instead"
         ))
         .with_code(error::code::GITHUB_PROTECTED)
+    } else if ruled || lower.contains("protected branch") || lower.contains("gh006") {
+        let why = remarks(said)
+            .skip_while(|line| !line.to_lowercase().contains("violations found"))
+            .skip(1)
+            .find(|line| line.len() > 8 && !line.starts_with("Review all") && !line.contains("://"))
+            .map(|line| {
+                let why: String = line.chars().filter(|c| !c.is_control()).take(120).collect();
+                format!(": {}", why.trim_end_matches('.'))
+            })
+            .unwrap_or_default();
+        ApiError::bad(format!("A rule of {at} refused the push to {branch}{why}"))
     } else if lower.contains("non-fast-forward")
         || lower.contains("fetch first")
         || lower.contains("rejected")
@@ -869,56 +1143,103 @@ fn push_refusal(said: &str, link: &Link) -> ApiError {
     }
 }
 
+/// Whether the push would change what GitHub runs by itself.
+async fn changes_actions(repo: &Repo, tip: Option<&str>) -> Result<bool, ApiError> {
+    let out = match tip {
+        Some(tip) => {
+            repo.git(&["diff", "--name-only", tip, "main", "--", ".github"])
+                .await?
+        }
+        None => {
+            repo.git(&["ls-tree", "-r", "--name-only", "main", "--", ".github"])
+                .await?
+        }
+    };
+    Ok(!out.check("read")?.text().trim().is_empty())
+}
+
+fn no_code() -> ApiError {
+    ApiError::bad("There is no code to push yet. Sync from a chat first")
+}
+
 /// Sends the project's main to the linked branch, when GitHub has nothing the
-/// project lacks. Answers how many commits went.
+/// project lacks. Answers how many commits went. `auto` is a push nobody pressed: it
+/// does not send changes to what GitHub runs by itself. The caller has the turns; when
+/// the project or the branch moves meanwhile (another server's Sync or push), it looks
+/// again.
 async fn push_now(
     s: &AppState,
     user: &Identity,
     project: Uuid,
     link: &mut Link,
     account: &Account,
+    auto: bool,
 ) -> Result<Value, ApiError> {
     let pool = &s.store.pool;
-    let _turn = RUNNING.acquire().await.map_err(|_| ApiError::internal())?;
-    let repo = Repo::load(&mut *pool.acquire().await?, project).await?;
-    let Some(main) = repo.main.clone() else {
-        return Err(ApiError::bad(
-            "There is no code to push yet. Sync from a chat first",
-        ));
-    };
     let remote = Remote::new(&link.owner, &link.name, account.api.token());
-    let tip = fetch_tip(&repo, &remote, link).await?;
-    let seen = compare(&repo, tip).await?;
-    if !seen.related {
-        return Err(other_history());
-    }
-    record(pool, project, Some(&main), &seen).await?;
-    if seen.behind > 0 {
-        return Err(ApiError::conflict(format!(
-            "GitHub has {} this project does not have. Pull {} first",
-            plural(seen.behind, "commit"),
-            if seen.behind == 1 { "it" } else { "them" }
-        ))
-        .with_code(error::code::GITHUB_BEHIND));
-    }
-    if seen.ahead > 0 {
-        let refspec = format!("refs/heads/main:refs/heads/{}", link.branch);
-        let out = remote
-            .git(&repo, &["push", "--quiet", &remote.address, &refspec], None)
+    let done = |main: String, sent: i64| async move {
+        sqlx::query("UPDATE project_code_links SET remote_tip = $2, checked_main = $2, ahead = 0, behind = 0, checked_at = NOW(), pushed_at = NOW(), pushed_by = $3, push_error = NULL WHERE project_id = $1")
+            .bind(project)
+            .bind(&main)
+            .bind(user.id)
+            .execute(pool)
             .await?;
-        if !out.ok {
-            let said = remote.clean(&out.stderr);
-            tracing::info!(repository = %format!("{}/{}", link.owner, link.name), said = %said.trim(), "push to GitHub failed");
-            return Err(push_refusal(&said, link));
+        Ok(json!({"pushed": sent, "sha": main}))
+    };
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let main = main_now(pool, project).await?.ok_or_else(no_code)?;
+        if remote_tip(&Repo::empty().await?, &remote, link)
+            .await?
+            .as_ref()
+            == Some(&main)
+        {
+            return done(main, 0).await;
         }
+        let _room = room().await?;
+        let repo = Repo::open(pool, project).await?;
+        let main = repo.main.clone().ok_or_else(no_code)?;
+        let tip = fetch_tip(&repo, &remote, link).await?;
+        let seen = compare(&repo, tip).await?;
+        if !seen.related {
+            return Err(other_history());
+        }
+        record(pool, project, Some(&main), &seen).await?;
+        if seen.behind > 0 {
+            if tries < PUSH_TRIES && main_now(pool, project).await?.as_ref() != Some(&main) {
+                continue;
+            }
+            return Err(ApiError::conflict(format!(
+                "GitHub has {} this project does not have. Pull {} first",
+                plural(seen.behind, "commit"),
+                if seen.behind == 1 { "it" } else { "them" }
+            ))
+            .with_code(error::code::GITHUB_BEHIND));
+        }
+        if seen.ahead > 0 {
+            if auto && changes_actions(&repo, seen.tip.as_deref()).await? {
+                return Err(ApiError::conflict(
+                    "it changes files under .github, which decide what GitHub runs by itself. Look at them, then press Push",
+                ));
+            }
+            let refspec = format!("refs/heads/main:refs/heads/{}", link.branch);
+            let out = remote
+                .git(&repo, &["push", "--quiet", &remote.address, &refspec], None)
+                .await?;
+            if !out.ok {
+                let said = remote.clean(&out.stderr);
+                tracing::info!(repository = %format!("{}/{}", link.owner, link.name), said = %said.trim(), "push to GitHub failed");
+                let why = push_refusal(&said, link, &link.branch);
+                // Someone else pushed between the look and the push.
+                if why.code() == Some(error::code::GITHUB_BEHIND) && tries < PUSH_TRIES {
+                    continue;
+                }
+                return Err(why);
+            }
+        }
+        return done(main, seen.ahead).await;
     }
-    sqlx::query("UPDATE project_code_links SET remote_tip = $2, checked_main = $2, ahead = 0, behind = 0, checked_at = NOW(), pushed_at = NOW(), pushed_by = $3, push_error = NULL WHERE project_id = $1")
-        .bind(project)
-        .bind(&main)
-        .bind(user.id)
-        .execute(pool)
-        .await?;
-    Ok(json!({"pushed": seen.ahead, "sha": main}))
 }
 
 fn plural(n: i64, noun: &str) -> String {
@@ -929,20 +1250,32 @@ async fn push(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    Query(agreed): Query<Agreed>,
 ) -> Result<Json<Value>, ApiError> {
     let (user, _, mut link, account) = begin(&s, &headers, id).await?;
-    let mut out = push_now(&s, &user, id, &mut link, &account).await?;
+    may_publish(&s.store.pool, id, &link, agreed.public).await?;
+    let _turns = turns(user.id, id, WAIT).await?;
+    let mut out = push_now(&s, &user, id, &mut link, &account, false).await?;
     out["link"] = json!(view(&s.store.pool, id, user.id).await?);
     Ok(Json(out))
 }
 
 /// After a Sync moved the project's main: pushes it to the linked repository when
 /// the link says so and the person who synced has connected GitHub. It runs on its
-/// own; why it did not go through is kept on the link until a push does.
+/// own; why it did not go through is kept on the link until a push does. Syncs that
+/// follow while one waits its turn go with it.
 pub fn after_sync(s: &AppState, user: &Identity, project: Uuid) {
+    static NEXT: LazyLock<Mutex<HashSet<(Uuid, Uuid)>>> = LazyLock::new(Mutex::default);
+    let key = (project, user.id);
+    if !NEXT.lock().unwrap().insert(key) {
+        return;
+    }
     let (s, user) = (s.clone(), user.clone());
     tokio::spawn(async move {
         let pool = &s.store.pool;
+        let turns = turns(user.id, project, WAIT_BEHIND).await;
+        // From here on another Sync needs a push of its own.
+        NEXT.lock().unwrap().remove(&key);
         let Ok(Some(mut link)) = load(pool, project).await else {
             return;
         };
@@ -950,9 +1283,15 @@ pub fn after_sync(s: &AppState, user: &Identity, project: Uuid) {
             return;
         }
         let pushed = async {
+            let _turns = turns?;
             let account = github::account(&s, user.id).await?;
             current(pool, project, &mut link, &account).await?;
-            push_now(&s, &user, project, &mut link, &account).await
+            if !link.auto_push {
+                // It became public, and the link says so now.
+                return Ok(Value::Null);
+            }
+            may_publish(pool, project, &link, false).await?;
+            push_now(&s, &user, project, &mut link, &account, true).await
         }
         .await;
         if let Err(error) = pushed {
@@ -976,9 +1315,14 @@ async fn pull(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let (user, _, link, account) = begin(&s, &headers, id).await?;
-    Ok(Json(pull_now(&s, &user, id, &link, &account).await?))
+    finish(async move {
+        let _turns = turns(user.id, id, WAIT).await?;
+        Ok(Json(pull_now(&s, &user, id, &link, &account).await?))
+    })
+    .await
 }
 
+/// As `pull`, for a caller that has the turns.
 async fn pull_now(
     s: &AppState,
     user: &Identity,
@@ -986,17 +1330,30 @@ async fn pull_now(
     link: &Link,
     account: &Account,
 ) -> Result<Value, ApiError> {
-    let pool = &s.store.pool;
-    let turn = RUNNING.acquire().await.map_err(|_| ApiError::internal())?;
-    let repo = Repo::load(&mut *pool.acquire().await?, id).await?;
+    let _room = room().await?;
+    let repo = Repo::open(&s.store.pool, id).await?;
     let remote = Remote::new(&link.owner, &link.name, account.api.token());
     let tip = fetch_tip(&repo, &remote, link).await?;
-    let seen = compare(&repo, tip.clone()).await?;
+    let seen = compare(&repo, tip).await?;
     if !seen.related {
         return Err(other_history());
     }
+    bring_in(s, user, id, link, repo, seen).await
+}
+
+/// Moves the project's main to what `repo` holds of both sides: the project's code and,
+/// at `TIP`, the linked branch.
+async fn bring_in(
+    s: &AppState,
+    user: &Identity,
+    id: Uuid,
+    link: &Link,
+    repo: Repo,
+    seen: Seen,
+) -> Result<Value, ApiError> {
+    let pool = &s.store.pool;
     let old = repo.main.clone();
-    let Some(tip) = tip.filter(|_| seen.behind > 0) else {
+    let Some(tip) = seen.tip.clone().filter(|_| seen.behind > 0) else {
         record(pool, id, old.as_deref(), &seen).await?;
         return Ok(json!({"pulled": 0, "link": view(pool, id, user.id).await?}));
     };
@@ -1084,7 +1441,6 @@ async fn pull_now(
             )
         })?;
     drop(repo);
-    drop(turn);
     let (main, commits) = match repo::advance(pool, id, user.id, old.as_deref(), &bundle).await? {
         repo::Advance::Moved { main, commits } => (main, commits),
         repo::Advance::Stale { .. } => {
@@ -1120,38 +1476,71 @@ async fn pull_now(
 }
 
 /// The project's code on a branch of its own on GitHub, with a pull request into
-/// the linked branch: for a branch that takes changes only that way, and for
-/// changes to the same lines on both sides. The branch is Chat's to overwrite.
+/// the linked branch: for a branch that takes changes only that way, and for changes to
+/// the same lines on both sides. Chat only ever adds to such a branch. One that holds
+/// commits the project lacks (a conflict settled there, someone's fixes) stays as it
+/// is, and the project's code goes to a new one.
 async fn pull_request(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    Query(agreed): Query<Agreed>,
 ) -> Result<Json<Value>, ApiError> {
-    let (_, project_name, link, account) = begin(&s, &headers, id).await?;
+    let (user, project_name, link, account) = begin(&s, &headers, id).await?;
     let pool = &s.store.pool;
-    let turn = RUNNING.acquire().await.map_err(|_| ApiError::internal())?;
-    let repo = Repo::load(&mut *pool.acquire().await?, id).await?;
+    may_publish(pool, id, &link, agreed.public).await?;
+    let _turns = turns(user.id, id, WAIT).await?;
+    let room = room().await?;
+    let repo = Repo::open(pool, id).await?;
     if repo.main.is_none() {
-        return Err(ApiError::bad(
-            "There is no code to push yet. Sync from a chat first",
-        ));
-    }
-    let mut head = format!("chat/{}", export::slug(&project_name));
-    if head == link.branch {
-        head.push_str("-changes");
+        return Err(no_code());
     }
     let remote = Remote::new(&link.owner, &link.name, account.api.token());
-    let refspec = format!("+refs/heads/main:refs/heads/{head}");
+    // Two projects of the same name have a branch each.
+    let base = format!(
+        "chat/{}-{}",
+        export::slug(&project_name),
+        &id.simple().to_string()[..8]
+    );
+    let there = branches(&repo, &remote, &link, &format!("{base}*")).await?;
+    let (mut head, mut left) = (None, None);
+    for n in 1..=PULL_BRANCHES {
+        let name = match n {
+            1 => base.clone(),
+            n => format!("{base}-{n}"),
+        };
+        let free = match there.get(&name) {
+            None => true,
+            Some(tip) => repo.on_main(tip).await?,
+        };
+        if name != link.branch && free {
+            head = Some(name);
+            break;
+        }
+        left = Some(name);
+    }
+    let head = head.ok_or_else(|| {
+        ApiError::conflict(format!(
+            "This project has {PULL_BRANCHES} branches on GitHub with commits of their own. Merge or delete some there first"
+        ))
+    })?;
+    // Without a +, GitHub refuses the push when the branch got commits meanwhile.
+    let refspec = format!("refs/heads/main:refs/heads/{head}");
     let out = remote
         .git(&repo, &["push", "--quiet", &remote.address, &refspec], None)
         .await?;
     if !out.ok {
         let said = remote.clean(&out.stderr);
         tracing::info!(said = %said.trim(), "push of a pull request's branch failed");
-        return Err(push_refusal(&said, &link));
+        let why = push_refusal(&said, &link, &head);
+        if why.code() == Some(error::code::GITHUB_BEHIND) {
+            return Err(ApiError::conflict(format!(
+                "Someone committed to {head} on GitHub at the same moment. Try again"
+            )));
+        }
+        return Err(why);
     }
-    drop(repo);
-    drop(turn);
+    drop((repo, room));
     let pulls = format!("/repos/{}/{}/pulls", link.owner, link.name);
     let body = json!({
         "title": project_name,
@@ -1213,7 +1602,7 @@ async fn pull_request(
     };
     let url = url.ok_or_else(|| ApiError::upstream("GitHub sent an unexpected answer"))?;
     Ok(Json(
-        json!({"url": url, "branch": head, "existing": existing}),
+        json!({"url": url, "branch": head, "existing": existing, "left": left}),
     ))
 }
 
@@ -1259,20 +1648,50 @@ mod tests {
             name: "gaudi".into(),
             branch: "main".into(),
             auto_push: false,
+            url: "https://github.com/jen/gaudi".into(),
+            private: true,
+            public_ok: false,
         };
-        let protected = push_refusal(
-            "remote: error: GH006: Protected branch update failed for refs/heads/main.",
-            &link,
-        );
+        let to_main = |said: &str| push_refusal(said, &link, "main");
+        let protected =
+            to_main("remote: error: GH006: Protected branch update failed for refs/heads/main.");
         assert_eq!(protected.code(), Some(error::code::GITHUB_PROTECTED));
-        let behind = push_refusal(" ! [rejected] main -> main (fetch first)", &link);
+        let ruled = "remote: error: GH013: Repository rule violations found for refs/heads/main.\nremote: Review all repository rules at https://github.com/jen/gaudi/rules\nremote: \nremote: - Changes must be made through a pull request.\nremote: \n ! [remote rejected] main -> main (push declined due to repository rule violations)";
+        assert_eq!(to_main(ruled).code(), Some(error::code::GITHUB_PROTECTED));
+        // Another rule is named, and no pull request is offered where it would not help.
+        let signed = ruled.replace(
+            "Changes must be made through a pull request",
+            "Commits must have verified signatures",
+        );
+        let signed = to_main(&signed);
+        assert_eq!(signed.code(), None);
+        assert!(
+            signed
+                .1
+                .ends_with("main: Commits must have verified signatures"),
+            "{}",
+            signed.1
+        );
+        let own = push_refusal(ruled, &link, "chat/x");
+        assert_eq!(own.code(), None);
+        // A secret is said to be one, with where it is, whatever else the message names.
+        let secret = to_main("remote: error: GH013: Repository rule violations found for refs/heads/main.\nremote: \nremote: - GITHUB PUSH PROTECTION\nremote:   \u{2014}\u{2014}\u{2014}\nremote:     Resolve the following violations before pushing again\nremote: \nremote:     - Push cannot contain secrets\nremote: \nremote:       \u{2014}\u{2014} GitHub Personal Access Token \u{2014}\u{2014}\nremote:        locations:\nremote:          - commit: 8728dbe67aaa\nremote:            path: .github/workflows/ci.yml:4\nremote: \nremote:        (?) To push, remove secret from commit(s) or follow this URL to allow the secret.\nremote:        https://github.com/jen/gaudi/security/secret-scanning/unblock-secret/abc\n ! [remote rejected] main -> main (push declined due to repository rule violations)");
+        assert_eq!(secret.code(), None);
+        assert!(
+            secret
+                .1
+                .contains("a secret in the code and refused the push (.github/workflows/ci.yml:4 in commit 8728dbe)"),
+            "{}",
+            secret.1
+        );
+        assert!(!secret.1.contains("unblock") && secret.1.len() <= 300);
+        let behind = to_main(" ! [rejected] main -> main (fetch first)");
         assert_eq!(behind.code(), Some(error::code::GITHUB_BEHIND));
-        let workflow = push_refusal(
+        let workflow = to_main(
             "refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission",
-            &link,
         );
         assert!(workflow.1.contains(".github/workflows"), "{}", workflow.1);
-        let denied = push_refusal("remote: Permission to jen/gaudi.git denied to kim.\nfatal: unable to access: The requested URL returned error: 403", &link);
+        let denied = to_main("remote: Permission to jen/gaudi.git denied to kim.\nfatal: unable to access: The requested URL returned error: 403");
         assert!(denied.1.contains("write access"), "{}", denied.1);
         assert_eq!(denied.code(), None);
     }

@@ -81,6 +81,31 @@ test("a branch that takes only pull requests gets one", async () => {
   expect(calls.find((c) => c.path.endsWith("/pull-request"))?.method).toBe("POST");
 });
 
+test("a branch that got commits on GitHub is said to stay as it is", async () => {
+  mockApi(
+    (path) =>
+      path === "/api/github" ? connected : path.endsWith("/pull") ? new ApiError("GitHub and this project both changed plot.py", 409, "github_conflict") : path.endsWith("/pull-request") ? { url: "https://github.com/jen/gaudi/pull/4", branch: "chat/gaudi-1-2", existing: false, left: "chat/gaudi-1" } : {},
+    { connections: true },
+  );
+  renderPage(<GithubCard projectId="p1" name="Gaudi" overview={overview({ link: link({ toPull: 1 }) })} mine />);
+  await userEvent.click(await screen.findByRole("button", { name: "Pull 1" }));
+  await userEvent.click(await screen.findByRole("button", { name: "Open a pull request" }));
+  expect(await screen.findByText(/chat\/gaudi-1 has commits this project does not have, so it stays as it is/)).toBeInTheDocument();
+});
+
+test("a public repository is said to be public, and the first push asks", async () => {
+  const calls = mockApi((path) => (path === "/api/github" ? connected : path.endsWith("/push") ? new ApiError("jen/gaudi is public: everyone can read the code pushed there, and its whole history", 409, "github_public") : path.endsWith("/push?public=true") ? { pushed: 2 } : {}), { connections: true });
+  renderPage(<GithubCard projectId="p1" name="Gaudi" overview={overview({ link: link({ private: false }) })} mine />);
+  expect(await screen.findByText("Public")).toBeInTheDocument();
+  await userEvent.click(await screen.findByRole("button", { name: "Push 2" }));
+  const dialog = await screen.findByRole("alertdialog");
+  expect(within(dialog).getByText(/2 commits would go there now/)).toBeInTheDocument();
+  expect(toast).not.toHaveBeenCalled();
+  await userEvent.click(within(dialog).getByRole("button", { name: "Push" }));
+  await waitFor(() => expect(toast).toHaveBeenCalledWith("Pushed 2 commits to GitHub"));
+  expect(calls.filter((c) => c.path.includes("/push")).map((c) => c.path)).toEqual(["/api/projects/p1/code/push", "/api/projects/p1/code/push?public=true"]);
+});
+
 test("someone who has not connected is asked to, not for a token", async () => {
   mockApi((path) => (path === "/api/github" ? { available: true, app, account: null } : {}), { connections: true });
   renderPage(<GithubCard projectId="p1" name="Gaudi" overview={overview({ link: link({ mine: false }) })} mine={false} />);
@@ -119,7 +144,7 @@ test("a new repository is created under the chosen owner and gets the code", asy
 
 test("an empty project takes the linked repository's code", async () => {
   const calls = mockApi(
-    (path, options) => (path === "/api/github" ? connected : path === "/api/github/repositories" ? repos : options.method === "PUT" ? { link: link({ toPush: 0, toPull: 12 }), created: false } : path.endsWith("/pull") ? { pulled: 12 } : {}),
+    (path, options) => (path === "/api/github" ? connected : path === "/api/github/repositories" ? repos : options.method === "PUT" ? { link: link({ toPush: 0 }), created: false, pulled: 12 } : {}),
     { connections: true },
   );
   renderPage(<GithubCard projectId="p1" name="Gaudi" overview={overview({ main: null })} mine />);
@@ -127,6 +152,7 @@ test("an empty project takes the linked repository's code", async () => {
   const dialog = await screen.findByRole("dialog");
   await userEvent.click(await within(dialog).findByRole("radio", { name: /jen\/gaudi/ }));
   await userEvent.click(within(dialog).getByRole("button", { name: "Link and copy its code" }));
-  await waitFor(() => expect(calls.find((c) => c.path.endsWith("/pull"))?.method).toBe("POST"));
   await waitFor(() => expect(toast).toHaveBeenCalledWith("Linked to jen/gaudi and copied 12 commits"));
+  // The server copies the code as it links.
+  expect(calls.some((c) => c.path.endsWith("/pull"))).toBe(false);
 });

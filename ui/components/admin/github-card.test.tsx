@@ -38,10 +38,11 @@ test("an administrator makes the GitHub App with one button: Chat's own page tak
   vi.stubGlobal("location", { ...window.location, pathname: "/settings/admin/system", search: "", assign });
   renderPage(<GithubSetupCard />);
   await userEvent.type(await screen.findByLabelText(/Organization that owns the app/), "example-lab");
-  expect(screen.getByLabelText("Let Chat create repositories")).toBeChecked();
+  // The permission that also allows deleting repositories is asked for only when ticked.
+  expect(screen.getByLabelText("Let Chat create repositories")).not.toBeChecked();
   await userEvent.click(screen.getByRole("button", { name: "Create the GitHub App" }));
   await waitFor(() => expect(assign).toHaveBeenCalledWith("/api/github/app/start?state=s1"));
-  expect(calls.find((c) => c.path === "/api/github/app/manifest")?.body).toEqual({ organization: "example-lab", createRepositories: true });
+  expect(calls.find((c) => c.path === "/api/github/app/manifest")?.body).toEqual({ organization: "example-lab", createRepositories: false });
 });
 
 test("an app made by hand is entered with the addresses to register shown", async () => {
@@ -62,6 +63,7 @@ test("once set up, the card names the app and can remove it; nobody's account is
   renderPage(<GithubSetupCard />);
   expect(await screen.findByRole("link", { name: "Example Chat Git" })).toHaveAttribute("href", app.url);
   expect(screen.getByText(/may create repositories/)).toBeInTheDocument();
+  expect(screen.getByText(/also allows deleting the repositories/)).toBeInTheDocument();
   expect(screen.queryByText("ana")).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Remove the app" }));
   await userEvent.click(await screen.findByRole("button", { name: "Remove" }));

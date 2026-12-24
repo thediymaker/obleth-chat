@@ -41,7 +41,7 @@ function More({ label, children }: { label: string; children: React.ReactNode })
 /** The administrator's side: making the server's GitHub App, or entering one. */
 function AppSetup({ view }: { view: GithubView }) {
   const queries = useQueryClient();
-  const [creates, setCreates] = useState(true);
+  const [creates, setCreates] = useState(false);
   const create = useSubmit(async (form) => {
     await createGithubApp(String(form.get("github-org") || "").trim(), creates);
   });
@@ -70,7 +70,7 @@ function AppSetup({ view }: { view: GithubView }) {
           checked={creates}
           onCheckedChange={setCreates}
           label="Let Chat create repositories"
-          description="Asks for GitHub’s Administration permission on the repositories people choose. Without it, people create a repository on GitHub first and then pick it here."
+          description="Asks for GitHub’s Administration permission on the repositories people choose, which also allows deleting them and changing their settings and who may use them. Without it, people create a repository on GitHub first and then pick it here."
         />
         <FormError message={create.error} />
         <div>
@@ -136,6 +136,7 @@ export function GithubSetupCard() {
               </a>{" "}
               · {view.app.createsRepositories ? "may create repositories" : "may not create repositories"}
             </Note>
+            {view.app.createsRepositories && <Note>For that it has GitHub’s Administration permission, which also allows deleting the repositories people chose. To take it back, set Administration to “No access” in the app’s permissions at GitHub.</Note>}
             <Note>The registration gives administrators no access to anyone’s GitHub. Chat acts only as the person who connected, on the repositories they chose.</Note>
             <div>
               <DangerButton size="xs" onClick={remove}>

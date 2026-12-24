@@ -6,7 +6,7 @@
 // reach, or makes a new one. Nobody types a token here.
 
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowDownToLine, ArrowRight, ArrowUpFromLine, ExternalLink, FolderGit2, GitPullRequest, Lock, RefreshCw, Search, TriangleAlert } from "lucide-react";
+import { ArrowDownToLine, ArrowRight, ArrowUpFromLine, ExternalLink, FolderGit2, GitPullRequest, Globe, Lock, RefreshCw, Search, TriangleAlert } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -101,14 +101,24 @@ export function GithubCard({ projectId, name, overview, mine, plain }: { project
 
   if (!view?.available) return null;
 
-  async function run<T>(what: string, request: () => Promise<T>, done: (answer: T) => void) {
+  // `agreed` goes with a request that sends code to GitHub, once the person has said
+  // that a public repository may have it.
+  async function run<T>(what: string, request: (agreed: string) => Promise<T>, done: (answer: T) => void, agreed = "") {
     if (busy) return;
     setBusy(what);
     setOffer(null);
     try {
-      done(await request());
+      done(await request(agreed));
     } catch (e) {
       if (needsGithub(e)) setLost(true);
+      else if (e instanceof ApiError && e.code === "github_public")
+        confirm.ask({
+          title: "Push to a public repository?",
+          text: `${e.message}.${link?.toPush ? ` ${count(link.toPush, "commit")} would go there now.` : ""} You are asked this once.`,
+          label: what === "auto" ? "Push after every Sync" : "Push",
+          cancel: "Not now",
+          action: () => run(what, request, done, "?public=true"),
+        });
       else if (e instanceof ApiError && (e.code === "github_protected" || e.code === "github_conflict")) setOffer({ message: e.message });
       else toast((e as Error).message);
     } finally {
@@ -119,7 +129,7 @@ export function GithubCard({ projectId, name, overview, mine, plain }: { project
   const push = () =>
     run(
       "push",
-      () => api.request<{ pushed: number }>(`${base}/push`, { method: "POST" }),
+      (agreed) => api.request<{ pushed: number }>(`${base}/push${agreed}`, { method: "POST" }),
       (r) => toast(r.pushed ? `Pushed ${count(r.pushed, "commit")} to GitHub` : "GitHub already has everything"),
     );
   const pull = () =>
@@ -132,13 +142,16 @@ export function GithubCard({ projectId, name, overview, mine, plain }: { project
   const openPull = () =>
     run(
       "pr",
-      () => api.request<{ url: string; branch: string; existing: boolean }>(`${base}/pull-request`, { method: "POST" }),
-      (r) => setOffer({ message: r.existing ? `The pull request from ${r.branch} now has the project’s latest code.` : `The project’s code is on the branch ${r.branch}, with a pull request open.`, pull: r.url }),
+      (agreed) => api.request<{ url: string; branch: string; existing: boolean; left?: string | null }>(`${base}/pull-request${agreed}`, { method: "POST" }),
+      (r) => {
+        const said = r.existing ? `The pull request from ${r.branch} now has the project’s latest code.` : `The project’s code is on the branch ${r.branch}, with a pull request open.`;
+        setOffer({ message: r.left ? `${said} ${r.left} has commits this project does not have, so it stays as it is.` : said, pull: r.url });
+      },
     );
   const setAuto = (on: boolean) =>
     run(
       "auto",
-      () => api.request<LinkAnswer>(`${base}/link`, { method: "PATCH", body: { autoPush: on } }),
+      (agreed) => api.request<LinkAnswer>(`${base}/link`, { method: "PATCH", body: { autoPush: on, ...(agreed ? { public: true } : {}) } }),
       () => toast(on ? "Every Sync now goes on to GitHub" : "Syncs stay in the project until you push"),
     );
   const unlink = () =>
@@ -201,11 +214,9 @@ export function GithubCard({ projectId, name, overview, mine, plain }: { project
           <Pill>
             <code className="font-mono">{link.branch}</code>
           </Pill>
-          {link.private && (
-            <Pill>
-              <Lock className="mr-1 size-3" /> Private
-            </Pill>
-          )}
+          <Pill>
+            {link.private ? <Lock className="mr-1 size-3" /> : <Globe className="mr-1 size-3" />} {link.private ? "Private" : "Public"}
+          </Pill>
         </p>
       </div>
       <p className="text-md">
@@ -251,7 +262,7 @@ export function GithubCard({ projectId, name, overview, mine, plain }: { project
       )}
       {link.mine && (
         <div className="grid gap-2 border-t pt-3">
-          <SwitchField id="code-auto-push" label="Push after every Sync" description="Each Sync in a chat goes on to GitHub, as the person who synced." checked={link.autoPush} onCheckedChange={setAuto} disabled={!!busy} />
+          <SwitchField id="code-auto-push" label="Push after every Sync" description="Each Sync in a chat goes on to GitHub, as the person who synced, also one the model makes. The repository’s own checks then run on that code. A Sync that changes files under .github waits until you press Push." checked={link.autoPush} onCheckedChange={setAuto} disabled={!!busy} />
           <div className="flex flex-wrap gap-3">
             <Button variant="link" size="xs" className="h-auto px-0 text-muted-foreground" onClick={() => setLinking(true)} disabled={!ready}>
               Link another repository
@@ -276,7 +287,7 @@ function RepositoryRow({ repo, selected, onPick }: { repo: GithubRepository; sel
           <span className="block truncate text-md">{repo.fullName}</span>
           {repo.description && <small className="block truncate text-xs text-muted-foreground">{repo.description}</small>}
         </span>
-        {repo.private && <Lock className="size-3 shrink-0 text-muted-foreground" aria-label="Private" />}
+        {repo.private ? <Lock className="size-3 shrink-0 text-muted-foreground" aria-label="Private" /> : <Pill>Public</Pill>}
         {!repo.canPush && <Pill>Read only</Pill>}
         {repo.pushedAt && <small className="shrink-0 text-xs text-faint">{ago(repo.pushedAt)}</small>}
       </button>
@@ -343,13 +354,9 @@ export function LinkDialog({
       return;
     }
     const base = projectCodePath(projectId);
-    const answer = await api.request<{ link: CodeLink; created: boolean }>(`${base}/link`, { method: "PUT", body });
-    let said = answer.created ? (hasCode ? `Created ${answer.link.repository} and pushed the project’s code` : `Created ${answer.link.repository}`) : `Linked to ${answer.link.repository}`;
+    const answer = await api.request<{ link: CodeLink; created: boolean; pulled?: number }>(`${base}/link`, { method: "PUT", body });
     // A project without code starts from the repository's.
-    if (!hasCode && answer.link.toPull > 0) {
-      const pulled = await api.request<{ pulled: number }>(`${base}/pull`, { method: "POST" });
-      said = `Linked to ${answer.link.repository} and copied ${count(pulled.pulled, "commit")}`;
-    }
+    const said = answer.created ? (hasCode ? `Created ${answer.link.repository} and pushed the project’s code` : `Created ${answer.link.repository}`) : answer.pulled ? `Linked to ${answer.link.repository} and copied ${count(answer.pulled, "commit")}` : `Linked to ${answer.link.repository}`;
     await queries.invalidateQueries({ queryKey: codeKeys.all(projectId) });
     toast(said);
     onOpenChange(false);
@@ -408,7 +415,7 @@ export function LinkDialog({
               </ul>
             )}
             <Note>
-              {repos.data?.more && "Only the most recent are listed; type owner/name for another. "}
+              {repos.data?.more && "There are more than are listed here; type owner/name for another. "}
               {view.app && (
                 <>
                   Missing one?{" "}

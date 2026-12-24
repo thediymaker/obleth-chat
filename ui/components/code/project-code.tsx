@@ -12,7 +12,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeftRight, ChevronDown, ChevronRight, Download, File as FileIcon, Folder, FolderGit2, FolderOpen, GitBranch, GitCompare, Plus, Undo2, Upload, X } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState, ErrorBox, Eyebrow, Loading } from "@/components/app-shell/page";
 import { type SectionTab, SectionTabs } from "@/components/app-shell/section-tabs";
@@ -586,11 +586,11 @@ function Blame({ projectId, path }: { projectId: string; path: string }) {
 }
 
 /** One row of the file tree: a folder that opens, or a file that shows who changed its lines. */
-const TreeRow = memo(function TreeRow({ projectId, node, depth, open, selected, onToggle }: { projectId: string; node: TreeNode; depth: number; open: boolean; selected: boolean; onToggle: (path: string) => void }) {
+const TreeRow = memo(function TreeRow({ projectId, node, depth, open, selected, onToggle }: { projectId: string; node: TreeNode; depth: number; open: boolean; selected: boolean; onToggle: (path: string, open: boolean) => void }) {
   const pad = { paddingLeft: `${0.5 + depth * 0.875}rem` };
   if (node.children)
     return (
-      <button type="button" aria-expanded={open} onClick={() => onToggle(node.path)} style={pad} className="flex w-full items-center gap-1.5 rounded-md py-1 pr-2 text-left hover:bg-accent">
+      <button type="button" aria-expanded={open} onClick={() => onToggle(node.path, !open)} style={pad} className="flex w-full items-center gap-1.5 rounded-md py-1 pr-2 text-left hover:bg-accent">
         <ChevronRight className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")} />
         {open ? <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" /> : <Folder className="size-3.5 shrink-0 text-muted-foreground" />}
         <span className="min-w-0 flex-1 truncate font-mono text-xs">{node.name}</span>
@@ -616,7 +616,8 @@ function Files({ projectId, path }: { projectId: string; path: string }) {
   const around = useMemo(() => new Set(foldersOf(tree, path)), [tree, path]);
   const few = (q.data?.files.length ?? 0) <= 40;
   const isOpen = (node: TreeNode, depth: number) => toggled[node.path] ?? (around.has(node.path) || (few && depth === 0));
-  const toggle = (folder: string) => setToggled((t) => ({ ...t, [folder]: !(t[folder] ?? (around.has(folder) || (few && !folder.includes("/")))) }));
+  // Stable, so a click redraws only the rows it changes.
+  const toggle = useCallback((folder: string, open: boolean) => setToggled((t) => ({ ...t, [folder]: open })), []);
   if (!q.data) return q.error ? <ErrorBox error={q.error} onRetry={() => q.refetch()} /> : <p className="text-sm text-muted-foreground">Loading files…</p>;
   const rows: React.ReactNode[] = [];
   const walk = (nodes: TreeNode[], depth: number) => {

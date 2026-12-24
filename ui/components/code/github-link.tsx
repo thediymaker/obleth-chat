@@ -17,7 +17,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { ApiError, api } from "@/lib/api";
-import { type CodeLink, type GithubRepository, type GithubView, connectGithub, githubReady, linkSays, needsGithub, useGithub, useGithubRepositories } from "@/lib/code/github";
+import { GITHUB_SETUP, type CodeLink, type GithubRepository, type GithubView, connectGithub, githubReady, linkSays, needsGithub, useGithub, useGithubRepositories } from "@/lib/code/github";
 import { type CodeOverview, projectCodePath, slug } from "@/lib/code/model";
 import { ago, count } from "@/lib/format";
 import { useSession } from "@/lib/session";
@@ -39,8 +39,8 @@ export function ConnectPrompt({ view, again }: { view: GithubView; again?: boole
       <Note>
         GitHub is not set up on this server yet.{" "}
         {isAdmin ? (
-          <Link href="/settings/mcp" className="underline underline-offset-2">
-            Set it up once in Settings › Connections
+          <Link href={GITHUB_SETUP} className="underline underline-offset-2">
+            Set it up once in Administration › System
           </Link>
         ) : (
           "An administrator sets it up once"

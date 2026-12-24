@@ -85,3 +85,25 @@ test("the guide for connections names Globus among what it sets up", async () =>
   renderPage(<SystemTab />);
   expect(await screen.findByText("MCP servers, Slurm, Kubernetes and Globus")).toBeInTheDocument();
 });
+
+test("GitHub and Globus are set up on the system tab, where this server keeps connections", async () => {
+  const answers = (path: string) =>
+    path === "/api/admin/retention"
+      ? { conversationDays: null, unusedFileDays: null, auditDays: null }
+      : path === "/api/github"
+        ? { available: true, app: null, account: null }
+        : path === "/api/globus"
+          ? { configured: false, redirectUri: "https://chat.example.edu/api/globus/callback", redirectAllowed: true }
+          : {};
+  mockApi(answers, { connections: true });
+  const on = renderPage(<SystemTab />);
+  expect(await screen.findByRole("button", { name: /Create the GitHub App/ })).toBeInTheDocument();
+  expect(await screen.findByRole("button", { name: "Set up Globus" })).toBeInTheDocument();
+  on.unmount();
+  // Without connections neither service is asked about, and neither card shows.
+  const calls = mockApi(answers);
+  renderPage(<SystemTab />);
+  expect(await screen.findByRole("button", { name: "Save retention" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /Create the GitHub App/ })).toBeNull();
+  expect(calls.some((c) => c.path === "/api/github" || c.path === "/api/globus")).toBe(false);
+});

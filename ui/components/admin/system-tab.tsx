@@ -17,6 +17,8 @@ import { when } from "@/lib/format";
 import { useFeature } from "@/lib/queries";
 import { useSession, type Banner } from "@/lib/session";
 import { CompareCard, type CompareSettings } from "./compare-card";
+import { GithubSetupCard } from "./github-card";
+import { GlobusSetupCard } from "./globus-card";
 import { LogCard, type LogSettings } from "./log-card";
 import { MemoryCard, type MemorySettings } from "./memory-card";
 import { NotebookCard, type NotebookSettings } from "./notebook-card";
@@ -736,6 +738,8 @@ export function SystemTab() {
             ))}
         </div>
         <div className="grid min-w-0 gap-4">
+          <GithubSetupCard />
+          <GlobusSetupCard />
           {knowledge &&
             e &&
             (e.error ? (

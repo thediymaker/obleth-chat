@@ -26,31 +26,6 @@ test("nothing shows where the server cannot keep connections", async () => {
   expect(container.textContent).toBe("");
 });
 
-test("an administrator makes the GitHub App with one button: Chat's own page takes them to GitHub", async () => {
-  const calls = mockApi((path) => (path === "/api/github/app/manifest" ? { url: "/api/github/app/start?state=s1" } : view({ setup })), { connections: true });
-  const assign = vi.fn();
-  vi.stubGlobal("location", { ...window.location, pathname: "/settings/mcp", search: "", assign });
-  renderPage(<GithubSection />, { user: { role: "admin" } });
-  await userEvent.type(await screen.findByLabelText(/Organization that owns the app/), "example-lab");
-  expect(screen.getByLabelText("Let Chat create repositories")).toBeChecked();
-  await userEvent.click(screen.getByRole("button", { name: "Create the GitHub App" }));
-  await waitFor(() => expect(assign).toHaveBeenCalledWith("/api/github/app/start?state=s1"));
-  expect(calls.find((c) => c.path === "/api/github/app/manifest")?.body).toEqual({ organization: "example-lab", createRepositories: true });
-});
-
-test("an app made by hand is entered with the addresses to register shown", async () => {
-  const calls = mockApi((_path, options) => (options.method === "PUT" ? view({ app, setup }) : view({ setup })), { connections: true });
-  renderPage(<GithubSection />, { user: { role: "admin" } });
-  await userEvent.click(await screen.findByText("Already registered an app at GitHub yourself? Enter it"));
-  expect(await screen.findByLabelText("Callback URL")).toHaveValue("https://chat.example.edu/api/github/callback");
-  await userEvent.type(screen.getByLabelText("The app’s address or short name"), "https://github.com/apps/hand-made");
-  await userEvent.type(screen.getByLabelText("Client ID"), "Iv1.abc");
-  await userEvent.type(screen.getByLabelText("Client secret"), "s3cret");
-  await userEvent.click(screen.getByRole("button", { name: "Save app" }));
-  await waitFor(() => expect(calls.find((c) => c.method === "PUT")).toEqual({ path: "/api/github/app", method: "PUT", body: { slug: "https://github.com/apps/hand-made", clientId: "Iv1.abc", clientSecret: "s3cret" } }));
-  expect(await screen.findByRole("link", { name: "Example Chat Git" })).toHaveAttribute("href", app.url);
-});
-
 test("a person connects with one button and comes back to the page they were on", async () => {
   const calls = mockApi((path) => (path === "/api/github/connect" ? { url: "https://github.com/login/oauth/authorize?state=s" } : view({ app })), { connections: true });
   const assign = vi.fn();
@@ -59,8 +34,8 @@ test("a person connects with one button and comes back to the page they were on"
   await userEvent.click(await screen.findByRole("button", { name: "Connect GitHub" }));
   await waitFor(() => expect(assign).toHaveBeenCalledWith("https://github.com/login/oauth/authorize?state=s"));
   expect(calls.find((c) => c.path === "/api/github/connect")?.body).toEqual({ next: "/settings/mcp" });
-  // People never see the app's setup.
-  expect(screen.queryByText("GitHub App")).not.toBeInTheDocument();
+  // The app's setup is not on this page.
+  expect(screen.queryByRole("button", { name: /Create the GitHub App/ })).toBeNull();
 });
 
 test("someone connected sees who they are, chooses repositories on GitHub, and can disconnect", async () => {
@@ -75,15 +50,24 @@ test("someone connected sees who they are, chooses repositories on GitHub, and c
   await waitFor(() => expect(toast).toHaveBeenCalledWith("GitHub disconnected"));
 });
 
-test("until the server is registered, only an administrator sees the section, and nobody is asked for a token", async () => {
+test("until the server is registered, people see nothing and an administrator is pointed to the admin page", async () => {
   mockApi(() => view({ setup }), { connections: true });
   const person = renderPage(<GithubSection />, { user: { role: "user" } });
   await waitFor(() => expect(person.container).toBeEmptyDOMElement());
   person.unmount();
   renderPage(<GithubSection />, { user: { role: "admin" } });
-  expect(await screen.findByRole("heading", { name: "Set up once for this server" })).toBeInTheDocument();
-  expect(screen.getByText(/no access to anyone’s GitHub/)).toBeInTheDocument();
+  expect(await screen.findByRole("link", { name: "Set it up once in Administration › System" })).toHaveAttribute("href", "/settings/admin/system#github");
+  // The setup itself is not on this page, and nobody is asked for a token.
+  expect(screen.queryByRole("button", { name: /Create the GitHub App/ })).toBeNull();
   expect(screen.queryByLabelText("Personal access token")).toBeNull();
+});
+
+test("an administrator sees only their own account here once the server is registered", async () => {
+  mockApi(() => view({ app, setup, account: { login: "ana", status: "connected" } }), { connections: true });
+  renderPage(<GithubSection />, { user: { role: "admin" } });
+  expect(await screen.findByText("ana")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Remove the app" })).toBeNull();
+  expect(screen.queryByRole("link", { name: /Administration › System/ })).toBeNull();
 });
 
 test("a connection that ended asks to connect again", async () => {

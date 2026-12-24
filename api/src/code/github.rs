@@ -42,6 +42,8 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_ANSWER: usize = 4 * 1024 * 1024;
 /// Where a person lands after GitHub when nothing else is asked.
 const SETTINGS: &str = "/settings/mcp";
+/// Where an administrator sets GitHub up, and comes back to from making the app.
+const ADMIN: &str = "/settings/admin/system";
 /// The most installations and repositories listed for one person.
 const MAX_INSTALLATIONS: usize = 10;
 const MAX_LISTED: usize = 300;
@@ -644,7 +646,7 @@ async fn manifest(
         "app",
         None,
         json!({"createRepositories": body.create_repositories, "organization": organization, "site": site}),
-        None,
+        Some(ADMIN),
     )
     .await?;
     Ok(Json(
@@ -683,7 +685,7 @@ async fn start(
     }
     .await;
     let Some((state, options)) = found else {
-        return back(SETTINGS, "expired");
+        return back(ADMIN, "expired");
     };
     let web = web();
     let Some(to) = url::Url::parse(&web)
@@ -691,7 +693,7 @@ async fn start(
         .map(|u| u.origin().ascii_serialization())
         .filter(|o| o.starts_with("http"))
     else {
-        return back(SETTINGS, "failed");
+        return back(ADMIN, "failed");
     };
     let action = match options["organization"].as_str().filter(|o| valid_login(o)) {
         Some(org) => format!("{web}/organizations/{org}/settings/apps/new?state={state}"),
@@ -857,7 +859,7 @@ async fn created(
     Query(input): Query<Back>,
 ) -> Response {
     let Some((user, trip)) = take_trip(&s, &headers, "app", input.state, true).await else {
-        return back(SETTINGS, "expired");
+        return back(ADMIN, "expired");
     };
     let to = back_to(trip.return_to.as_deref());
     let Some(code) = input.code.filter(|c| {

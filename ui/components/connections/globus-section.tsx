@@ -2,20 +2,20 @@
 
 // Globus on Settings › Connections. A person connects their own Globus account here,
 // sees whom they are connected as, connects again when Globus ends the sign-in,
-// disconnects, and switches Globus off for their chats. An administrator also sets
-// up the installation's Globus app (a confidential web app registered with Globus)
-// and sees the redirect address to register. Until an administrator has, people see
-// nothing about Globus.
+// disconnects, and switches Globus off for their chats. An administrator sets up the
+// installation's Globus app under Administration › System (see
+// components/admin/globus-card.tsx). Until an administrator has, people see nothing
+// about Globus, and an administrator is pointed there.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeftRight, ArrowRight, Check, TriangleAlert } from "lucide-react";
+import Link from "next/link";
 import { useState } from "react";
 import { toast } from "sonner";
 import { continueToGlobus } from "@/components/chat/transfer-card";
-import { CopyField, DangerButton, FormActions, FormError, Note, Pill, Section, SwitchField, TextField, useConfirm, useSubmit } from "@/components/manage/kit";
+import { DangerButton, Note, Pill, Section, SwitchField, useConfirm } from "@/components/manage/kit";
 import { Button } from "@/components/ui/button";
 import { api, ApiError } from "@/lib/api";
-import { count } from "@/lib/format";
 import { useCapabilities } from "@/lib/queries";
 import { useSession } from "@/lib/session";
 
@@ -52,60 +52,6 @@ export function useGlobus() {
 }
 
 const ABOUT = "Move data between storage systems with Globus. In a chat, the model can find collections, look in folders and start transfers as your Globus account; starting or cancelling a transfer asks you first, unless the chat is in Auto mode or you allowed it for that chat. Globus moves the data: Chat holds none of it.";
-
-/** The administrator's form: the app's client ID and secret, and the address to register. */
-function AppForm({ view, onDone }: { view: GlobusView; onDone?: () => void }) {
-  const queries = useQueryClient();
-  const { busy, error, onSubmit } = useSubmit(async (form) => {
-    const secret = String(form.get("globus-secret") || "");
-    const answer = await api.request<GlobusView>("/api/globus/app", { method: "PUT", body: { clientId: String(form.get("globus-client") || "").trim(), ...(secret ? { clientSecret: secret } : {}) } });
-    queries.setQueryData(globusKey, answer);
-    if (answer.checked === false)
-      toast(`${view.configured ? "Globus app saved" : "Globus is set up"}, but the client ID and secret could not be checked with Globus. If connecting fails, check both at app.globus.org.`);
-    else toast(view.configured ? "Globus app saved" : "Globus is set up. People can connect their accounts now.");
-    onDone?.();
-  });
-  return (
-    <form onSubmit={onSubmit} className="grid gap-4">
-      <ol className="grid list-decimal gap-1 pl-5 text-sm text-muted-foreground">
-        <li>
-          At app.globus.org, under Settings › Developers, register an app that is a confidential web app, <strong className="font-medium text-foreground">not a native app</strong>.
-        </li>
-        <li>Give it the redirect address below, exactly as written.</li>
-        <li>Make a client secret for it, and enter the app’s client ID and that secret here.</li>
-      </ol>
-      {view.redirectUri && <CopyField id="globus-redirect" label="Redirect address" value={view.redirectUri} done="Redirect address copied" help="Globus sends people back here after they connect." />}
-      {view.redirectAllowed === false && (
-        <p role="alert" className="flex items-start gap-2 rounded-md border border-amber/40 bg-amber/[0.06] px-3 py-2 text-sm">
-          <TriangleAlert className="mt-0.5 size-4 shrink-0 text-amber" />
-          Globus takes only https addresses, or http on localhost. Set OBLETH_CHAT_ORIGIN to this server’s https address first.
-        </p>
-      )}
-      <TextField id="globus-client" label="Client ID" defaultValue={view.clientId || ""} required placeholder="00000000-0000-0000-0000-000000000000" autoComplete="off" spellCheck={false} className="max-w-md" />
-      <TextField
-        id="globus-secret"
-        label="Client secret"
-        type="password"
-        required={!view.configured}
-        autoComplete="new-password"
-        placeholder={view.configured ? "Leave empty to keep the saved secret" : ""}
-        help="Kept encrypted on this server. It is never shown again."
-        className="max-w-md"
-      />
-      <FormError message={error} />
-      <FormActions>
-        {onDone && (
-          <Button type="button" variant="ghost" onClick={onDone}>
-            Cancel
-          </Button>
-        )}
-        <Button type="submit" disabled={busy}>
-          {view.configured ? "Save" : "Set up Globus"}
-        </Button>
-      </FormActions>
-    </form>
-  );
-}
 
 /** The person's own Globus account: connect, connect again, disconnect, on or off. */
 function Account({ view, confirm }: { view: GlobusView; confirm: ReturnType<typeof useConfirm> }) {
@@ -184,25 +130,15 @@ function Account({ view, confirm }: { view: GlobusView; confirm: ReturnType<type
   );
 }
 
-/** Globus on the Connections page: nothing until it is set up, except for administrators. */
+/** Where an administrator sets Globus up for the server. */
+export const GLOBUS_SETUP = "/settings/admin/system#globus";
+
+/** Globus on the Connections page: nothing until it is set up, except a pointer for administrators. */
 export function GlobusSection() {
   const { isAdmin } = useSession();
   const { data: view } = useGlobus();
-  const queries = useQueryClient();
   const confirm = useConfirm();
-  const [changing, setChanging] = useState(false);
   if (!view || (!view.configured && !isAdmin)) return null;
-  const remove = () =>
-    confirm.ask({
-      title: "Remove Globus?",
-      text: `It disappears from everyone’s chats. ${view.people ? `The Globus sign-ins of ${count(view.people, "person", "people")} are revoked at Globus and deleted, and transfer cards stop updating. ` : ""}Transfers already started go on at Globus.`,
-      label: "Remove",
-      cancel: "Keep it",
-      action: async () => {
-        queries.setQueryData(globusKey, await api.request<GlobusView>("/api/globus/app", { method: "DELETE" }));
-        toast("Globus removed");
-      },
-    });
   return (
     <Section
       className="mb-8"
@@ -214,30 +150,16 @@ export function GlobusSection() {
       description={view.configured ? ABOUT : "Let people move data between storage systems with Globus from their chats. Each person connects their own Globus account; everything runs as them."}
     >
       {confirm.element}
-      {view.configured && <Account view={view} confirm={confirm} />}
-      {isAdmin && (
-        <div className="grid gap-3 border-t pt-4">
-          <h3 className="text-md font-medium">Globus app</h3>
-          {!view.configured || changing ? (
-            <AppForm view={view} onDone={view.configured ? () => setChanging(false) : undefined} />
-          ) : (
-            <>
-              <Note>
-                Client ID <code className="font-mono break-all text-foreground">{view.clientId}</code> · {count(view.people ?? 0, "person", "people")} connected
-              </Note>
-              {view.redirectUri && <CopyField id="globus-redirect" label="Redirect address" value={view.redirectUri} done="Redirect address copied" help="Registered with the app at Globus, exactly as written." />}
-              <div className="flex flex-wrap gap-1.5">
-                <Button size="xs" variant="outline" onClick={() => setChanging(true)}>
-                  Change app
-                </Button>
-                <DangerButton size="xs" onClick={remove}>
-                  Remove Globus
-                </DangerButton>
-              </div>
-              <Note>A new client ID signs everyone out of Globus here: their sign-ins belong to the old app, so they connect again.</Note>
-            </>
-          )}
-        </div>
+      {view.configured ? (
+        <Account view={view} confirm={confirm} />
+      ) : (
+        <Note>
+          Globus is not set up on this server yet.{" "}
+          <Link href={GLOBUS_SETUP} className="underline underline-offset-2">
+            Set it up in Administration › System
+          </Link>
+          ; after that everyone connects their own account here.
+        </Note>
       )}
     </Section>
   );

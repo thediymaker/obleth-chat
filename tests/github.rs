@@ -701,7 +701,7 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
         &admin,
     )
     .await;
-    assert_eq!(back, "/settings/mcp?github=app");
+    assert_eq!(back, "/settings/admin/system?github=app");
     let again = landed(
         &app,
         &format!("/api/github/app/created?code=manifestcode1&state={state_value}"),

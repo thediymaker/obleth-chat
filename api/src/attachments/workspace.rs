@@ -144,17 +144,17 @@ impl Uploads {
     }
 }
 
-/// Whether uploads/`name` in the chat's workspace is an attachment its readers are shown
-/// in the chat: one on a message of the selected path. Anything else in the folder is
-/// the owner's.
+/// Whether the attachment at uploads/`name` in the chat's workspace is one its readers are
+/// shown in the chat: one on a message of the selected path. None when the chat has no
+/// attachment of that name: anything else in the folder is the owner's.
 pub async fn shown(
     pool: &PgPool,
     owner: Uuid,
     conversation: Uuid,
     name: &str,
-) -> Result<bool, sqlx::Error> {
+) -> Result<Option<bool>, sqlx::Error> {
     if name.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let path = format!("{FOLDER}/{name}");
     let ids: Vec<Uuid> = Uploads::of(pool, owner, conversation)
@@ -165,7 +165,7 @@ pub async fn shown(
         .map(|(id, _)| id)
         .collect();
     if ids.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     sqlx::query_scalar(&format!(
         "SELECT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=ANY($1) AND ma.message_id IN {})",
@@ -175,6 +175,7 @@ pub async fn shown(
     .bind(conversation)
     .fetch_one(pool)
     .await
+    .map(Some)
 }
 
 /// A name that is one plain file name: no path separators, control characters, or

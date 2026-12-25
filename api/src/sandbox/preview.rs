@@ -495,6 +495,10 @@ enum Refused {
     /// Under uploads/, where Chat puts the chat's attachments: the file asked for. The
     /// chat decides which of them its readers see.
     Upload(String),
+    /// Under a folder called uploads further in, which is the same one when the app has a
+    /// base path (`/my-repo/uploads/x`) and may as well be a page of the app's own: the
+    /// file asked for. Refused only when it is an attachment the chat does not show.
+    UploadBelow(String),
 }
 
 /// What a dev or file server would make of a request's path, when it is one that
@@ -520,24 +524,33 @@ fn refused_path(path: &str, slug: &str) -> Option<Refused> {
     while matches!(parts.first(), Some(&"@fs" | &"@id")) {
         parts.remove(0);
     }
-    (parts.first() == Some(&crate::attachments::workspace::FOLDER))
-        .then(|| Refused::Upload(parts[1..].join("/")))
+    let folder = crate::attachments::workspace::FOLDER;
+    if parts.first() == Some(&folder) {
+        return Some(Refused::Upload(parts[1..].join("/")));
+    }
+    // An attachment's name is one part, so only the last one can be it.
+    match parts.as_slice() {
+        [.., above, name] if *above == folder => Some(Refused::UploadBelow((*name).to_owned())),
+        _ => None,
+    }
 }
 
 /// Refuses someone other than the owner the project's private files.
 async fn check_path(sb: &Sandboxes, sandbox: &super::Sandbox, path: &str) -> Result<(), ApiError> {
+    let attachment = |name: String| async move {
+        crate::attachments::workspace::shown(
+            &sb.inner.pool,
+            sandbox.owner_id,
+            sandbox.conversation_id,
+            &name,
+        )
+        .await
+    };
     let shown = match refused_path(path, &sandbox.slug) {
         None => true,
         Some(Refused::Hidden) => false,
-        Some(Refused::Upload(name)) => {
-            crate::attachments::workspace::shown(
-                &sb.inner.pool,
-                sandbox.owner_id,
-                sandbox.conversation_id,
-                &name,
-            )
-            .await?
-        }
+        Some(Refused::Upload(name)) => attachment(name).await? == Some(true),
+        Some(Refused::UploadBelow(name)) => attachment(name).await? != Some(false),
     };
     if shown {
         return Ok(());

@@ -1180,6 +1180,9 @@ async fn readers_of_a_shared_app_get_no_private_files(pool: PgPool) {
         "/src/main.js",
         "/uploads/shown%20plot.png",
         "/static/uploads/logo.png",
+        // With a base path the project's own folder is served below it.
+        "/my-repo/uploads/shown%20plot.png",
+        "/api/uploads/x",
         "/node_modules/.vite/deps/react.js",
     ] {
         assert_eq!(
@@ -1198,6 +1201,8 @@ async fn readers_of_a_shared_app_get_no_private_files(pool: PgPool) {
         "/uploads%2Fhidden.csv",
         "/src/%2e%2e/uploads/hidden.csv",
         "/uploads/notes.txt",
+        "/my-repo/uploads/hidden.csv",
+        "/a/b/%75ploads/hidden.csv/",
         "/.env",
         "/%2Eenv.local",
         "/.git/HEAD",

@@ -24,7 +24,7 @@ const STATIC_SERVER: &str = include_str!("static_server.py");
 const PRIVATE: &str = "private";
 
 /// Programs whose web page runs code or commands for whoever opens it.
-const RUNS_CODE: [&str; 9] = [
+const RUNS_CODE: [&str; 16] = [
     "jupyter",
     "jupyterlab",
     "jupyterhub",
@@ -33,59 +33,162 @@ const RUNS_CODE: [&str; 9] = [
     "ttyd",
     "gotty",
     "wetty",
+    "shellinabox",
+    "shellinaboxd",
     "filebrowser",
+    "rstudio-server",
+    "rserver",
+    "node-red",
+    "theia",
+    "pluto.run",
+];
+/// The same for programs that also have harmless commands: the ones that do.
+const RUNS_CODE_WITH: [(&str, &[&str]); 2] = [
+    ("marimo", &["edit", "new", "tutorial"]),
+    ("code", &["serve-web"]),
+];
+/// What names of release files end with after a dot, dash or underscore.
+const BUILDS: [&str; 20] = [
+    "x86_64", "amd64", "x64", "i386", "i686", "386", "aarch64", "arm64", "armhf", "armv6", "armv7",
+    "armv7l", "arm", "linux", "unknown", "gnu", "musl", "appimage", "bin", "exe",
 ];
 
+/// A program's own name, from what a command calls it: `code-server@latest` and
+/// `ttyd.x86_64` without the version and the machine they are for. Only known endings
+/// go, since names hold dashes and dots of their own.
+fn program(word: &str) -> &str {
+    // A scope, as in @example/tool, is a word of its own.
+    let mut name = match word.find('@') {
+        Some(at) if at > 0 => &word[..at],
+        _ => word,
+    };
+    // What is left before an ending and the mark that sets it apart.
+    let before = |rest: &'_ str| {
+        let rest = rest.strip_suffix(['.', '-', '_'])?;
+        (!rest.is_empty()).then_some(rest.len())
+    };
+    loop {
+        // Builds first: some end in a number of their own.
+        let build = BUILDS.iter().find_map(|b| before(name.strip_suffix(b)?));
+        let version = || {
+            let rest = name.trim_end_matches(|c: char| c.is_ascii_digit());
+            (rest.len() < name.len())
+                .then(|| before(rest).or_else(|| before(rest.strip_suffix('v')?)))
+                .flatten()
+        };
+        match build.or_else(version) {
+            Some(at) => name = &name[..at],
+            None => return name,
+        }
+    }
+}
+
 /// Whether a server's command starts a program that runs code for whoever opens it, so
-/// its preview is never shared. `runs_code` asks the running server as well.
+/// its preview is never shared. A script can hide it: `runs_code` asks the running
+/// server as well.
 fn command_runs_code(command: &str) -> bool {
     let command = command.to_ascii_lowercase();
     let words: Vec<&str> = command
         .split(|c: char| c.is_whitespace() || "/;&|()'\"`=$<>".contains(c))
         .filter(|word| !word.is_empty())
+        .map(program)
         .collect();
     words.iter().enumerate().any(|(i, word)| {
+        let does = words[i + 1..].iter().find(|word| !word.starts_with('-'));
         RUNS_CODE.contains(word)
             || word.starts_with("jupyter-")
             || (*word == "notebook" && i > 0 && words[i - 1] == "-m")
-            || (*word == "marimo" && words.get(i + 1) == Some(&"edit"))
+            || RUNS_CODE_WITH
+                .iter()
+                .any(|(name, with)| word == name && does.is_some_and(|does| with.contains(does)))
     })
 }
 
-/// Whether the server at `ip` and `port` is a Jupyter server open to anyone who
-/// reaches it, however it was started: only such a server lists its kernels unasked.
-async fn runs_code(sb: &Sandboxes, ip: &str, port: u16) -> bool {
-    let answer = sb
-        .http()
-        .get(format!("{}/api/kernelspecs", base_url(ip, port)))
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await;
-    let Ok(mut answer) = answer else { return false };
-    if !answer.status().is_success() {
-        return false;
-    }
-    // The start is enough to tell; an app's own answer here may be of any size.
-    let mut start = Vec::new();
-    while start.len() < 4096 {
-        match answer.chunk().await {
-            Ok(Some(chunk)) => start.extend_from_slice(&chunk),
-            _ => break,
+/// How a tool that runs code answers whoever reaches it, by what no other app says. A
+/// plain 200 tells nothing: many apps answer every path with their page.
+fn tool_answer(path: &str, start: &str) -> bool {
+    let json: Option<Value> = serde_json::from_str(start).ok();
+    let has = |marks: &[&str]| marks.iter().any(|mark| start.contains(mark));
+    match path {
+        // Only a Jupyter server open to anyone lists its kernels unasked.
+        "/api/kernelspecs" => has(&["\"kernelspecs\""]),
+        // ttyd's whole answer is one token.
+        "/token" => json
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|answer| {
+                answer.len() == 1 && answer.get("token").is_some_and(Value::is_string)
+            }),
+        "/auth_token.js" => has(&["gotty_auth_token"]),
+        // code-server
+        "/healthz" => json.is_some_and(|answer| answer.get("lastHeartbeat").is_some()),
+        // Node-RED, whose answer may be longer than what was read of it.
+        "/settings" => start.starts_with('{') && has(&["\"httpNodeRoot\""]),
+        _ => {
+            let marimo = has(&["__MARIMO_MOUNT_CONFIG__", "<marimo-mode"]);
+            let plain: String = start
+                .chars()
+                .filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\''))
+                .collect();
+            has(&[
+                "<title>ttyd",
+                "vscode-workbench-web-configuration",
+                "rstudio.nocache.js",
+                "window.FileBrowser",
+            ]) || (marimo
+                && ["mode:edit", "mode=edit", "mode:home", "mode=home"]
+                    .iter()
+                    .any(|mode| plain.contains(mode)))
         }
     }
-    String::from_utf8_lossy(&start).contains("\"kernelspecs\"")
+}
+
+/// Whether the server at `ip` and `port` is a tool that runs code for anyone who
+/// reaches it, however it was started.
+async fn runs_code(sb: &Sandboxes, ip: &str, port: u16) -> bool {
+    let ask = |path: &'static str, most: usize| async move {
+        let answer = sb
+            .http()
+            .get(format!("{}{path}", base_url(ip, port)))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+        let Ok(mut answer) = answer else { return false };
+        if !answer.status().is_success() {
+            return false;
+        }
+        // The start is enough to tell; an app's own answer here may be of any size.
+        let mut start = Vec::new();
+        while start.len() < most {
+            match answer.chunk().await {
+                Ok(Some(chunk)) => start.extend_from_slice(&chunk),
+                _ => break,
+            }
+        }
+        tool_answer(path, &String::from_utf8_lossy(&start))
+    };
+    let (kernels, token, script, health, settings, page) = tokio::join!(
+        ask("/api/kernelspecs", 4096),
+        ask("/token", 4096),
+        ask("/auth_token.js", 4096),
+        ask("/healthz", 4096),
+        ask("/settings", 4096),
+        ask("/", 64 * 1024),
+    );
+    kernels || token || script || health || settings || page
 }
 
 /// Before someone other than the owner opens the preview: marks its server the
 /// owner's alone when it turns out to run code, as one started before Chat kept that
-/// or from inside a script may.
+/// or from inside a script may. When another start came meanwhile, its server is asked
+/// before it is shown.
 pub async fn check_shared(sb: &Sandboxes, sandbox: &Sandbox) -> Result<(), String> {
     let (Some(ip), Some(port)) = (sandbox.pod_ip.as_deref(), sandbox.preview_port) else {
         return Ok(());
     };
     let port = u16::try_from(port).unwrap_or_default();
     if !sandbox.owner_only && runs_code(sb, ip, port).await {
-        sb.set_preview(sandbox, Some(port), true)
+        sb.set_preview(sandbox, sandbox.server_starts, port, true)
             .await
             .map_err(|e| e.1)?;
     }
@@ -1179,7 +1282,15 @@ async fn start_server(sb: &Sandboxes, sandbox: &Sandbox, args: &Value) -> ToolRe
         return Err("The command must be between 1 and 4096 characters".into());
     }
     let turn = sb.inner.servers.take(&sandbox.slug).await;
-    launch(sb, sandbox, script, port, Start::Asked, turn).await
+    let number = sb.close_preview(sandbox).await.map_err(|e| e.1)?;
+    match launch(sb, sandbox, script, port, Start::Asked, number, turn).await? {
+        Some(started) => Ok(started),
+        None => Ok((
+            "Another start of this project's server replaced this one: a project has one server at a time. The preview shows the newer one once it answers.".into(),
+            "Replaced by another start".into(),
+            None,
+        )),
+    }
 }
 
 /// Why a server is started.
@@ -1193,25 +1304,28 @@ enum Start<'a> {
     Known(&'a str),
 }
 
-/// Starts a server and waits until it answers. `turn` holds other starts of this
-/// project's server back until this one's process exists.
+/// What a start of a server says, or None when another start replaced it meanwhile.
+type Launched = Result<Option<(String, String, Option<u16>)>, String>;
+
+/// Starts a server and waits until it answers. `number` is what `close_preview` gave this
+/// start; `turn` holds other starts of this project's server back until this one's
+/// process exists. The pid file and the port may belong to a later start by the time this
+/// one looks, so whatever it records counts only while its number is the newest.
 async fn launch(
     sb: &Sandboxes,
     sandbox: &Sandbox,
     script: &str,
     port: u16,
     start: Start<'_>,
+    number: i64,
     turn: super::Turn<'_>,
-) -> ToolResult {
+) -> Launched {
     let private = command_runs_code(script);
     let kind = match start {
         Start::Known(kind) => kind,
         _ if private => PRIVATE,
         _ => "custom",
     };
-    // Closed until the new server has answered and is known to be one others may open:
-    // the port may be the one the last server had.
-    sb.close_preview(sandbox).await.map_err(|e| e.1)?;
     // A new process group per server so a restart stops the whole tree.
     let launcher = format!(
         "if [ -s {SERVER_PID} ]; then kill -TERM -\"$(cat {SERVER_PID})\" 2>/dev/null; sleep 1; fi; \
@@ -1236,7 +1350,9 @@ async fn launch(
     }
     let asked = (start == Start::Asked).then_some((script, port));
     if start != Start::Again {
-        sb.keep_command(sandbox, asked).await.map_err(|e| e.1)?;
+        sb.keep_command(sandbox, number, asked)
+            .await
+            .map_err(|e| e.1)?;
     }
     drop(turn);
     let Some(ip) = sandbox.pod_ip.as_deref() else {
@@ -1251,6 +1367,9 @@ async fn launch(
     let mut exited = false;
     let mut polls = 0;
     while started.elapsed() < Duration::from_secs(90) {
+        if sb.server_starts(sandbox).await.map_err(|e| e.1)? != number {
+            return Ok(None);
+        }
         if answers(sb, ip, port, Duration::from_secs(60)).await {
             ready = true;
             break;
@@ -1278,26 +1397,33 @@ async fn launch(
     .await
     .unwrap_or_default();
     if !ready {
+        if sb.server_starts(sandbox).await.map_err(|e| e.1)? != number {
+            return Ok(None);
+        }
         // A command that ended before it served anything is not worth starting again.
         if exited && start == Start::Asked {
-            sb.keep_command(sandbox, None).await.map_err(|e| e.1)?;
+            sb.keep_command(sandbox, number, None)
+                .await
+                .map_err(|e| e.1)?;
         }
         return Err(format!(
             "Nothing answered on port {port}. Server output:\n{}",
             shorten(&log, 4096)
         ));
     }
-    let owner_only = open_preview(sb, sandbox, ip, port, kind).await?;
+    let Some(owner_only) = open_preview(sb, sandbox, ip, port, kind, number).await? else {
+        return Ok(None);
+    };
     let private = if owner_only {
         " It runs code for whoever opens it, so only they can open it, even when the chat is shared."
     } else {
         ""
     };
-    Ok((
+    Ok(Some((
         format!("The server is running on port {port} and the user can see it in the preview pane.{private} Recent output:\n{}", shorten(&log, 3000)),
         format!("Port {port} · ready in {:.0}s", started.elapsed().as_secs_f32()),
         Some(port),
-    ))
+    )))
 }
 
 /// Whether a server answers at `port`, with whatever status.
@@ -1311,23 +1437,23 @@ async fn answers(sb: &Sandboxes, ip: &str, port: u16, wait: Duration) -> bool {
 }
 
 /// Records the port of a server that answers, so the preview shows it, and whether
-/// only the owner may open it, which it returns. `kind` is what started it.
+/// only the owner may open it, which it returns. `kind` is what started it, in the start
+/// with this `number`; None when another start came since, which records its own.
 async fn open_preview(
     sb: &Sandboxes,
     sandbox: &Sandbox,
     ip: &str,
     port: u16,
     kind: &str,
-) -> Result<bool, String> {
-    let owner_only = match kind {
-        "next" | "vite" | "static" => false,
-        PRIVATE => true,
-        _ => runs_code(sb, ip, port).await,
-    };
-    sb.set_preview(sandbox, Some(port), owner_only)
+    number: i64,
+) -> Result<Option<bool>, String> {
+    // A dev server is asked too: a package.json's `dev` may start anything.
+    let owner_only = kind == PRIVATE || runs_code(sb, ip, port).await;
+    let recorded = sb
+        .set_preview(sandbox, number, port, owner_only)
         .await
         .map_err(|e| e.1)?;
-    Ok(owner_only)
+    Ok(recorded.then_some(owner_only))
 }
 
 /// After a change: start the dev server if the workspace now holds a runnable app,
@@ -1395,6 +1521,20 @@ pub async fn ensure_dev_server(
     sb: &Sandboxes,
     sandbox: &Sandbox,
 ) -> Result<Option<DevServer>, String> {
+    loop {
+        if let Look::Settled(server) = look_or_start(sb, sandbox).await? {
+            return Ok(server);
+        }
+    }
+}
+
+enum Look {
+    Settled(Option<DevServer>),
+    /// Another start replaced the one this look made: look again, and find that one.
+    Replaced,
+}
+
+async fn look_or_start(sb: &Sandboxes, sandbox: &Sandbox) -> Result<Look, String> {
     let probe = format!(
         "pid=$(cat {SERVER_PID} 2>/dev/null); \
          if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then echo \"running $(cat {SERVER_PORT} 2>/dev/null) $(cat {SERVER_KIND} 2>/dev/null)\"; exit 0; fi; \
@@ -1409,6 +1549,8 @@ pub async fn ensure_dev_server(
     let mut words = out.split_whitespace();
     let kind = words.next().unwrap_or("none");
     if kind == "running" {
+        // The start this server came from, as no other begins while the turn is held.
+        let number = sb.server_starts(sandbox).await.map_err(|e| e.1)?;
         drop(turn);
         let current = sb.preview_port(sandbox).await.map_err(|e| e.1)?;
         let port = words
@@ -1422,16 +1564,17 @@ pub async fn ensure_dev_server(
         // replica waiting for it stopped.
         if let (false, Some(ip)) = (answering, sandbox.pod_ip.as_deref()) {
             if answers(sb, ip, port, Duration::from_secs(3)).await {
-                open_preview(sb, sandbox, ip, port, &kind).await?;
-                answering = true;
+                answering = open_preview(sb, sandbox, ip, port, &kind, number)
+                    .await?
+                    .is_some();
             }
         }
-        return Ok(Some(DevServer {
+        return Ok(Look::Settled(Some(DevServer {
             port,
             started: false,
             answering,
             kind,
-        }));
+        })));
     }
     let command = match kind {
         "next" => Some(format!("npm run dev -- -H 0.0.0.0 -p {port}")),
@@ -1441,30 +1584,40 @@ pub async fn ensure_dev_server(
         "static" => Some(format!("python3 -c '{STATIC_SERVER}' {port}")),
         _ => None,
     };
-    let started = |port: u16, kind: &str| {
-        Ok(Some(DevServer {
+    let settled = |launched: Option<_>, port: u16, kind: &str| match launched {
+        Some(_) => Look::Settled(Some(DevServer {
             port,
             started: true,
             answering: true,
             kind: kind.into(),
-        }))
+        })),
+        None => Look::Replaced,
     };
     let kept = sb.kept_command(sandbox).await.map_err(|e| e.1)?;
     let Some((own, own_port)) = kept else {
         let Some(command) = command else {
-            return Ok(None);
+            return Ok(Look::Settled(None));
         };
-        launch(sb, sandbox, &command, port, Start::Known(kind), turn).await?;
-        return started(port, kind);
+        let number = sb.close_preview(sandbox).await.map_err(|e| e.1)?;
+        let known = Start::Known(kind);
+        let launched = launch(sb, sandbox, &command, port, known, number, turn).await?;
+        return Ok(settled(launched, port, kind));
     };
-    match launch(sb, sandbox, &own, own_port, Start::Again, turn).await {
-        Ok(_) => started(own_port, "custom"),
+    let number = sb.close_preview(sandbox).await.map_err(|e| e.1)?;
+    let again = launch(sb, sandbox, &own, own_port, Start::Again, number, turn).await;
+    match again {
+        Ok(launched) => Ok(settled(launched, own_port, "custom")),
         // The project may have become a Next.js or Vite app since.
         Err(error) => match command.filter(|_| kind != "static") {
             Some(command) => {
                 let turn = sb.inner.servers.take(&sandbox.slug).await;
-                launch(sb, sandbox, &command, port, Start::Known(kind), turn).await?;
-                started(port, kind)
+                if sb.server_starts(sandbox).await.map_err(|e| e.1)? != number {
+                    return Ok(Look::Replaced);
+                }
+                let number = sb.close_preview(sandbox).await.map_err(|e| e.1)?;
+                let known = Start::Known(kind);
+                let launched = launch(sb, sandbox, &command, port, known, number, turn).await?;
+                Ok(settled(launched, port, kind))
             }
             None => Err(error),
         },
@@ -2249,6 +2402,19 @@ mod tests {
             "PORT=3000 exec code-server --auth none",
             "ttyd -p 3000 bash",
             "marimo edit nb.py --host 0.0.0.0",
+            // Under the name of a release file, with a version, or by another command.
+            "./ttyd.x86_64 -W -p 3000 bash",
+            "./ttyd-1.7.7_linux_amd64 bash",
+            "npx code-server@latest --auth none",
+            "./code-server-4.96.2-linux-arm64/bin/start",
+            "uvx marimo@latest edit nb.py",
+            "marimo -y new",
+            "marimo tutorial intro",
+            "rstudio-server start",
+            "/usr/lib/rstudio-server/bin/rserver",
+            "npx node-red@4 -p 3000",
+            "code serve-web --without-connection-token",
+            "gotty_v2.0.0 -w bash",
         ] {
             assert!(command_runs_code(command), "{command}");
         }
@@ -2258,8 +2424,70 @@ mod tests {
             "streamlit run notebook.py",
             "python3 -m http.server 3000 --bind 0.0.0.0",
             "uvicorn jupyter_viewer:app --port 3000",
+            "uvx marimo@latest run nb.py",
+            "node server-code.js",
+            "npx serve@14 dist",
+            "./dashboard-v2.x86_64 --port 3000",
+            "code --version; python3 app.py",
         ] {
             assert!(!command_runs_code(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_program_keeps_the_dashes_of_its_own_name() {
+        for (word, name) in [
+            ("node-red", "node-red"),
+            ("code-server@4.96.2", "code-server"),
+            ("openvscode-server-v1.95.2-linux-x64", "openvscode-server"),
+            ("ttyd.x86_64", "ttyd"),
+            ("app-v", "app-v"),
+            ("@example", "@example"),
+            ("linux", "linux"),
+            ("3000", "3000"),
+        ] {
+            assert_eq!(program(word), name, "{word}");
+        }
+    }
+
+    #[test]
+    fn tools_that_run_code_are_told_apart_by_what_they_answer() {
+        let marimo = |mode: &str| {
+            format!("<script data-marimo=\"true\">window.__MARIMO_MOUNT_CONFIG__ = {{ \"filename\": \"nb.py\", \"mode\": \"{mode}\" }};</script>")
+        };
+        for (path, answer) in [
+            (
+                "/api/kernelspecs",
+                r#"{"default":"python3","kernelspecs":{"#,
+            ),
+            ("/token", r#"{"token": ""}"#),
+            ("/auth_token.js", "var gotty_auth_token = '';"),
+            ("/healthz", r#"{"status":"expired","lastHeartbeat":0}"#),
+            ("/settings", r#"{"httpNodeRoot":"/","version":"4.0.0"}"#),
+            ("/", "<html><head><title>ttyd - Terminal</title>"),
+            (
+                "/",
+                r#"<meta id="vscode-workbench-web-configuration" data-settings="{}">"#,
+            ),
+            ("/", &marimo("edit")),
+            ("/", "<marimo-mode data-mode='home' hidden></marimo-mode>"),
+        ] {
+            assert!(tool_answer(path, answer), "{path} {answer}");
+        }
+        for (path, answer) in [
+            (
+                "/token",
+                "<!doctype html><title>An app that answers every path</title>",
+            ),
+            ("/token", r#"{"token":"abc","expires_in":3600}"#),
+            ("/token", "ok"),
+            ("/healthz", r#"{"status":"alive"}"#),
+            ("/healthz", "ok"),
+            ("/settings", r#"{"theme":"dark"}"#),
+            ("/", "<title>How to run ttyd and marimo, mode: edit</title>"),
+            ("/", &marimo("read")),
+        ] {
+            assert!(!tool_answer(path, answer), "{path} {answer}");
         }
     }
 
@@ -2337,6 +2565,7 @@ mod tests {
             port: 3004,
             preview_port: None,
             owner_only: false,
+            server_starts: 0,
             error_message: None,
             disk_bytes: None,
             created_at: now,

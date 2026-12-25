@@ -1093,6 +1093,21 @@ async fn sharing_the_app_covers_only_the_people_it_was_turned_on_for(pool: PgPoo
     assert_eq!(none["previewShared"], false);
 }
 
+/// A server that answers one path as a tool does and every other as an app may.
+async fn serve_answer(path: &'static str, answer: &'static str) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let routes = Router::new().fallback(move |uri: Uri| async move {
+        if uri.path() == path {
+            answer
+        } else {
+            "<!doctype html><title>An app that answers every path</title>"
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    port
+}
+
 /// An app that answers with the path and cookies it was sent, sets a cookie at /set,
 /// and at /api/kernelspecs answers as an open Jupyter server does when `jupyter`.
 async fn serve_telling_app(jupyter: Arc<std::sync::atomic::AtomicBool>) -> u16 {
@@ -1296,6 +1311,39 @@ async fn a_server_that_runs_code_opens_for_its_owner_only(pool: PgPool) {
     assert_eq!(offered(&app, &reader, conversation).await, Value::Null);
     let cookie = enter_preview(&app, &admin, conversation).await;
     assert_eq!(status_of(&app, "/", &cookie).await, StatusCode::OK);
+}
+
+/// Started from a script, a tool is known by its answers, whichever it is.
+#[sqlx::test(migrations = "./migrations")]
+async fn other_tools_that_run_code_are_found_by_their_answers(pool: PgPool) {
+    let kube = Arc::new(FakeKube::default());
+    kube.set_pod(Some("127.0.0.1"));
+    let (app, _) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
+    let admin = login(&app).await;
+    let reader = reader(&app, &admin).await;
+    let conversation = workspace(&pool, 3000, "running").await;
+    share_app(&app, &admin, conversation).await;
+    for (path, answer, opens) in [
+        ("/token", r#"{"token": ""}"#, false),
+        ("/healthz", r#"{"status":"alive","lastHeartbeat":1}"#, false),
+        ("/settings", r#"{"httpNodeRoot":"/"}"#, false),
+        ("/healthz", r#"{"status":"ok"}"#, true),
+        ("/token", r#"{"token":"abc","user":"reader"}"#, true),
+    ] {
+        let port = serve_answer(path, answer).await;
+        sqlx::query("UPDATE sandboxes SET preview_port=$1,owner_only=FALSE")
+            .bind(i32::from(port))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (status, link) = address_link(&app, &reader, "").await;
+        let expected = if opens {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        assert_eq!(status, expected, "{path} {answer}: {link}");
+    }
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -3197,7 +3245,7 @@ async fn a_server_the_model_started_comes_back_for_readers(pool: PgPool) {
 
     // A notebook server, here a stand-in of that name, is the owner's alone.
     let tool = home.path().join("workspace").join(SLUG).join("jupyter-lab");
-    std::fs::write(&tool, "import http.server, sys\nhttp.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), http.server.SimpleHTTPRequestHandler).serve_forever()\n").unwrap();
+    std::fs::write(&tool, STAND_IN).unwrap();
     let started = run(format!("python3 ./jupyter-lab {port}")).await;
     assert!(started.ok, "{}", started.output);
     assert!(started.output.contains("only they can open it"));
@@ -3214,6 +3262,152 @@ async fn a_server_the_model_started_comes_back_for_readers(pool: PgPool) {
         .unwrap();
     assert_eq!(kept, None);
     sleep(&sandboxes, &pool).await;
+}
+
+/// A stand-in under the name of a tool that runs code; it answers as a plain file server.
+const STAND_IN: &str = "import http.server, sys\nhttp.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), http.server.SimpleHTTPRequestHandler).serve_forever()\n";
+
+/// Which start of a server the project's record is at.
+async fn starts(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT server_starts FROM sandboxes")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn begun(pool: &PgPool, home: &std::path::Path, number: i64) {
+    let pid = home.join(format!("tmp/obleth-{SLUG}.pid"));
+    for _ in 0..200 {
+        if starts(pool).await == number
+            && std::fs::read_to_string(&pid).is_ok_and(|p| !p.is_empty())
+        {
+            // The start keeps its command right after its process exists.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("start {number} never began");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_start_that_was_replaced_records_nothing(pool: PgPool) {
+    use obleth_chat::sandbox::tools;
+    let kube = Arc::new(FakeKube::default());
+    let home = running_pod(&kube);
+    let (app, sandboxes) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
+    login(&app).await;
+    workspace(&pool, 3000, "running").await;
+    sleep(&sandboxes, &pool).await;
+    let folder = home.path().join("workspace").join(SLUG);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("ttyd"), STAND_IN).unwrap();
+    let sandbox = project(&sandboxes, &pool).await;
+    let port = free_port();
+    let run = |command: String| {
+        let (sandboxes, sandbox) = (sandboxes.clone(), sandbox.clone());
+        async move {
+            let args = json!({"command":command,"port":port}).to_string();
+            tools::run(&sandboxes, &sandbox, "start_server", &args).await
+        }
+    };
+    let record = || async {
+        sqlx::query_as::<_, (Option<i32>, bool, Option<String>)>(
+            "SELECT preview_port,owner_only,server_command FROM sandboxes",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let terminal = format!("python3 ./ttyd {port}");
+
+    // An app that never answers, and a terminal started over it on the same port.
+    let before = starts(&pool).await;
+    let first = tokio::spawn(run("sleep 600".into()));
+    begun(&pool, home.path(), before + 1).await;
+    let second = run(terminal.clone()).await;
+    assert!(second.ok, "{}", second.output);
+    let first = tokio::time::timeout(Duration::from_secs(30), first)
+        .await
+        .expect("the first start stops waiting")
+        .unwrap();
+    assert!(
+        first.ok && first.output.contains("replaced"),
+        "{}",
+        first.output
+    );
+    assert_eq!(first.preview, None);
+    let expected = (Some(i32::from(port)), true, Some(terminal.clone()));
+    assert_eq!(record().await, expected);
+
+    // Chat starting a kept command again leaves the newer server be too, though the
+    // project has a dev server Chat could start instead.
+    let bin = folder.join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("vite"), "").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(bin.join("vite"), mode).unwrap();
+    }
+    std::fs::write(
+        folder.join("package.json"),
+        r#"{"scripts":{"dev":"sleep 600"}}"#,
+    )
+    .unwrap();
+    sleep(&sandboxes, &pool).await;
+    sqlx::query("UPDATE sandboxes SET server_command='sleep 600'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    std::fs::remove_file(home.path().join(format!("tmp/obleth-{SLUG}.pid"))).ok();
+    let before = starts(&pool).await;
+    let again = {
+        let (sandboxes, sandbox) = (sandboxes.clone(), sandbox.clone());
+        tokio::spawn(async move { tools::ensure_dev_server(&sandboxes, &sandbox).await })
+    };
+    begun(&pool, home.path(), before + 1).await;
+    let second = run(terminal).await;
+    assert!(second.ok, "{}", second.output);
+    let found = tokio::time::timeout(Duration::from_secs(30), again)
+        .await
+        .expect("the first start stops waiting")
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (found.port, found.started, found.kind.as_str()),
+        (port, false, "private")
+    );
+    assert_eq!(record().await, expected);
+    assert_eq!(starts(&pool).await, before + 2);
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+    sleep(&sandboxes, &pool).await;
+}
+
+/// Another replica's start has no turn to wait for here: what an earlier one writes late
+/// counts for nothing.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_late_look_never_opens_a_newer_servers_preview(pool: PgPool) {
+    use obleth_chat::sandbox::tools;
+    let kube = Arc::new(FakeKube::default());
+    kube.set_pod(Some("127.0.0.1"));
+    let (app, sandboxes) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
+    login(&app).await;
+    let port = serve_answer("/token", r#"{"token":""}"#).await;
+    workspace(&pool, port, "running").await;
+    // The record in hand is of the start before.
+    let old = project(&sandboxes, &pool).await;
+    sqlx::query("UPDATE sandboxes SET server_starts=server_starts+1,preview_port=NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    tools::check_shared(&sandboxes, &old).await.unwrap();
+    let shown: Option<i32> = sqlx::query_scalar("SELECT preview_port FROM sandboxes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(shown, None);
 }
 
 #[sqlx::test(migrations = "./migrations")]

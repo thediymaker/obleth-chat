@@ -181,6 +181,9 @@ pub struct Sandbox {
     /// The preview's server runs code for whoever opens it, so it is never shared.
     #[serde(skip)]
     pub owner_only: bool,
+    /// Which start of a server this record is of.
+    #[serde(skip)]
+    pub server_starts: i64,
     pub error_message: Option<String>,
     /// Size of the owner's whole workspace volume when last measured.
     pub disk_bytes: Option<i64>,
@@ -226,7 +229,7 @@ fn new_slug() -> String {
         .collect()
 }
 
-const SELECT: &str = "SELECT s.id,s.conversation_id,s.owner_id,s.slug,s.pod_id,p.slug AS pod_slug,p.status,p.pod_ip,s.port,s.preview_port,s.owner_only,p.error_message,p.disk_bytes,s.created_at,s.last_used_at FROM sandboxes s JOIN sandbox_pods p ON p.id=s.pod_id";
+const SELECT: &str = "SELECT s.id,s.conversation_id,s.owner_id,s.slug,s.pod_id,p.slug AS pod_slug,p.status,p.pod_ip,s.port,s.preview_port,s.owner_only,s.server_starts,p.error_message,p.disk_bytes,s.created_at,s.last_used_at FROM sandboxes s JOIN sandbox_pods p ON p.id=s.pod_id";
 /// How often a running workspace's disk use is measured.
 const DISK_CHECK: Duration = Duration::from_secs(5 * 60);
 /// A start still recorded as starting this long after it began lost its replica
@@ -1095,13 +1098,26 @@ impl Sandboxes {
             .await;
     }
 
-    /// Shows nothing in the preview, as while its server starts.
-    async fn close_preview(&self, sandbox: &Sandbox) -> Result<(), ApiError> {
-        sqlx::query("UPDATE sandboxes SET preview_port=NULL WHERE id=$1")
+    /// Shows nothing in the preview, as a new start of its server begins: the port may be
+    /// the one the last server had, and what answers there is not yet known to be one
+    /// others may open. Returns the start's number.
+    async fn close_preview(&self, sandbox: &Sandbox) -> Result<i64, ApiError> {
+        sqlx::query_scalar(
+            "UPDATE sandboxes SET preview_port=NULL,server_starts=server_starts+1 WHERE id=$1 RETURNING server_starts",
+        )
+        .bind(sandbox.id)
+        .fetch_optional(&self.inner.pool)
+        .await?
+        .ok_or_else(ApiError::not_found)
+    }
+
+    /// The number of the newest start of the project's server.
+    async fn server_starts(&self, sandbox: &Sandbox) -> Result<i64, ApiError> {
+        sqlx::query_scalar("SELECT server_starts FROM sandboxes WHERE id=$1")
             .bind(sandbox.id)
-            .execute(&self.inner.pool)
-            .await?;
-        Ok(())
+            .fetch_optional(&self.inner.pool)
+            .await?
+            .ok_or_else(ApiError::not_found)
     }
 
     /// The port the preview shows now; the record in hand may be older.
@@ -1114,14 +1130,17 @@ impl Sandboxes {
         Ok(port.flatten().and_then(|p| u16::try_from(p).ok()))
     }
 
-    /// Keeps the command and port of the server the model started, for the next wake.
+    /// Keeps the command and port of the server the model started, for the next wake,
+    /// unless another start came since the one with this `number`.
     async fn keep_command(
         &self,
         sandbox: &Sandbox,
+        number: i64,
         command: Option<(&str, u16)>,
     ) -> Result<(), ApiError> {
-        sqlx::query("UPDATE sandboxes SET server_command=$2,server_port=$3 WHERE id=$1")
+        sqlx::query("UPDATE sandboxes SET server_command=$3,server_port=$4 WHERE id=$1 AND server_starts=$2")
             .bind(sandbox.id)
+            .bind(number)
             .bind(command.map(|(command, _)| command))
             .bind(command.map(|(_, port)| i32::from(port)))
             .execute(&self.inner.pool)
@@ -1138,20 +1157,24 @@ impl Sandboxes {
         Ok(row.and_then(|(command, port)| Some((command?, u16::try_from(port?).ok()?))))
     }
 
-    /// Records the port the preview shows, and whether only the owner may open it.
-    pub async fn set_preview(
+    /// Records the port the preview shows, and whether only the owner may open it, for the
+    /// start with this `number`; false when another start came since. A server once found
+    /// to run code stays the owner's until the next start.
+    async fn set_preview(
         &self,
         sandbox: &Sandbox,
-        port: Option<u16>,
+        number: i64,
+        port: u16,
         owner_only: bool,
-    ) -> Result<(), ApiError> {
-        sqlx::query("UPDATE sandboxes SET preview_port=$2,owner_only=$3 WHERE id=$1")
+    ) -> Result<bool, ApiError> {
+        let recorded = sqlx::query("UPDATE sandboxes SET preview_port=$3,owner_only=$4 OR (owner_only AND preview_port IS NOT NULL) WHERE id=$1 AND server_starts=$2")
             .bind(sandbox.id)
-            .bind(port.map(i32::from))
+            .bind(number)
+            .bind(i32::from(port))
             .bind(owner_only)
             .execute(&self.inner.pool)
             .await?;
-        Ok(())
+        Ok(recorded.rows_affected() > 0)
     }
 
     /// Deletes a conversation's project: its folder and its checkpoints, at once while

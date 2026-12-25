@@ -71,6 +71,8 @@ test("the app is shared only by its own switch, and changing who sees the chat t
   const { writes } = serve({ scope: "group", groupId: "beta", groupName: "Beta", ownerName: "me", previewShared: false }, { ownerOnly: false });
   const app = await screen.findByRole("switch", { name: /open the app/ });
   expect(app).not.toBeChecked();
+  // No promise about a tool Chat cannot tell from an app.
+  expect(screen.getByText(/one it does not recognise lets them run commands/)).toBeTruthy();
   expect(screen.getByText(/They can’t use your workspace/)).toBeTruthy();
   await userEvent.click(app);
   await waitFor(() => expect(app).toBeChecked());

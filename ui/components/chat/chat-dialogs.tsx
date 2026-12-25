@@ -405,8 +405,8 @@ export function ShareDialog({ id, close }: { id: string; close: () => void }) {
           label="Let them open the app in its preview"
           description={
             loaded.data.app.ownerOnly
-              ? "What runs there now is a tool that runs code, such as a Jupyter notebook. Only you can open that, even with this on."
-              : "They use the running app in full, forms and API calls included, and opening it wakes your workspace. They can also read the files the app’s server hands out: for a plain HTML or Vite app, that is most of the project except hidden files and uploads/."
+              ? "What runs there now is a tool Chat recognises as one that runs code, such as a Jupyter notebook. Only you can open that, even with this on."
+              : "They use the running app in full, forms and API calls included, and opening it wakes your workspace. They can also read the files the app’s server hands out: for a plain HTML or Vite app, that is most of the project except hidden files and uploads/. Tools Chat recognises as running code, such as Jupyter or a web terminal, stay yours alone; one it does not recognise lets them run commands in your workspace."
           }
           checked={!!share.previewShared}
           onCheckedChange={(on) => void save(shared, share.groupId || undefined, on)}

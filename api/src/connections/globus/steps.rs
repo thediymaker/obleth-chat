@@ -3,8 +3,8 @@
 //! the app runs for. A file or folder is named by its place: the collection's id and
 //! the path on it, as the app's inputs and the steps before give it.
 use super::{
-    id, line, path, plan, size, wake_key, Client, Failure, Place, Recorded, LISTED, MAX_ITEMS,
-    MAX_LABEL, RECORDED,
+    id, line, path, plan, size, wake_key, Client, Failure, Holder, Place, Plan, Recorded,
+    LISTED_ASKED, MAX_ITEMS, MAX_LABEL, RECORDED,
 };
 use crate::connections::{output, Connections};
 use serde_json::{json, Value};
@@ -14,6 +14,9 @@ use uuid::Uuid;
 
 /// The most entries a list step gives the steps after it.
 const LISTED_MOST: usize = 1000;
+/// The most entries such a step looks at for the names it wants: each thousand is one
+/// more listing by the collection, counted against the person's rate limit.
+const LOOKED_MOST: usize = 50_000;
 
 /// A file or folder on a collection. A folder's path ends in a slash.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,8 +60,39 @@ impl Spot {
             .next()
             .unwrap_or("")
     }
+    /// Whether this place is in one of these folders, as a call with a key needs. Paths
+    /// Globus would work out itself are refused, as is anything that climbs. A symbolic
+    /// link in a folder can still lead out of it: only the collection knows.
+    pub fn inside(&self, folders: &[Spot]) -> Result<(), String> {
+        let at = &self.path;
+        self.plain()
+            .map_err(|why| format!("a call with a key cannot use {at}: {why}"))?;
+        let inside = folders
+            .iter()
+            .any(|f| f.collection == self.collection && at.starts_with(&f.path));
+        if inside {
+            Ok(())
+        } else {
+            Err(format!(
+                "this key does not reach {at}. It works in the folders chosen when it was made"
+            ))
+        }
+    }
+    /// Whether the path says by itself where it is: from the top, with no `~`, `.`, `..`
+    /// or empty part in it.
+    pub fn plain(&self) -> Result<(), String> {
+        let parts = self.path.strip_prefix('/').unwrap_or("~");
+        let parts = parts.strip_suffix('/').unwrap_or(parts);
+        if parts.starts_with('~') {
+            return Err("name the whole path, without ~".into());
+        }
+        if !parts.is_empty() && parts.split('/').any(|p| matches!(p, "" | "." | "..")) {
+            return Err("its path must not have . or .. or // in it".into());
+        }
+        Ok(())
+    }
     /// A path below this folder, which cannot lead out of it.
-    fn below(&self, name: &str) -> Result<String, String> {
+    pub fn below(&self, name: &str) -> Result<String, String> {
         let name = name.trim();
         if name.is_empty()
             || name
@@ -84,7 +118,14 @@ pub struct Copy {
     items: Vec<Value>,
 }
 impl Copy {
-    pub fn read(from: &Value, to: &Value, into: &str, label: &str) -> Result<Self, String> {
+    /// `sync` is how Globus tells which files to replace: `checksum` or `mtime`.
+    pub fn read(
+        from: &Value,
+        to: &Value,
+        into: &str,
+        label: &str,
+        sync: &str,
+    ) -> Result<Self, String> {
         let from: Vec<Spot> = match from {
             Value::Array(list) => list.iter().map(Spot::read).collect::<Result<_, _>>()?,
             one => vec![Spot::read(one)?],
@@ -132,7 +173,7 @@ impl Copy {
             "destination_collection": into_spot.collection,
             "items": items,
             "label": label,
-            "sync_level": "mtime",
+            "sync_level": sync,
         });
         plan(&transfer)?;
         Ok(Self {
@@ -157,6 +198,8 @@ pub enum Copied {
     Done(Value),
     /// Under way: the task to wait on.
     Going(String),
+    /// Stopped by Globus until the person acts there: why.
+    Paused(String),
 }
 
 /// Why a step did not do its work.
@@ -224,15 +267,23 @@ impl Client {
         let told = self.explain(failure, args);
         Trouble {
             text: self.scrub(&plain.unwrap_or(told)),
-            need: self.take_card(),
+            // The card of a transfer it did start is not something Globus needs.
+            need: self
+                .take_card()
+                .filter(|card| card["kind"] == "globus-consent"),
             passing,
         }
     }
 
     /// Starts a copy, or finds the one this step of the run started before, and says
     /// how it stands.
-    pub async fn copy(&mut self, run: Uuid, place: &str, copy: &Copy) -> Result<Copied, Trouble> {
-        let started = self.copy_task(run, place, copy).await;
+    pub async fn copy(
+        &mut self,
+        holder: Holder,
+        place: &str,
+        copy: &Copy,
+    ) -> Result<Copied, Trouble> {
+        let started = self.copy_task(holder, place, copy).await;
         let task = started.map_err(|f| self.trouble(f, &copy.transfer))?;
         let (found, errors) = self
             .look(&task)
@@ -247,6 +298,7 @@ impl Client {
                 "items": copy.items,
                 "task": task,
                 "files": found["files_transferred"],
+                "skipped": found["files_skipped"],
                 "bytes": found["bytes_transferred"],
             }))),
             Some("FAILED") => {
@@ -264,11 +316,24 @@ impl Client {
                     passing: false,
                 })
             }
+            Some("INACTIVE") => {
+                let why = line(&found["nice_status_short_description"], 200);
+                Ok(Copied::Paused(match why.is_empty() {
+                    true => "it does not say why".into(),
+                    false => self.scrub(&why),
+                }))
+            }
             _ => Ok(Copied::Going(task)),
         }
     }
 
-    async fn copy_task(&mut self, run: Uuid, place: &str, copy: &Copy) -> Result<String, Failure> {
+    async fn copy_task(
+        &mut self,
+        holder: Holder,
+        place: &str,
+        copy: &Copy,
+    ) -> Result<String, Failure> {
+        let run = holder.run;
         let call = call(run, place);
         let pool = self.connections.pool.clone();
         let user = self.user;
@@ -288,7 +353,7 @@ impl Client {
         }
         let place = Place {
             conversation: None,
-            run: Some(run),
+            run: Some(holder),
             message: None,
             call: call.clone(),
         };
@@ -309,18 +374,24 @@ impl Client {
     /// With `ending`, only files whose name ends in it.
     pub async fn entries(&mut self, folder: &Spot, ending: &str) -> Result<Value, Trouble> {
         let args = json!({"collection_id": folder.collection});
+        let ending = ending.to_lowercase();
         let mut found = vec![];
         let mut offset = 0;
+        let refused = |text: String| Trouble {
+            text,
+            need: None,
+            passing: false,
+        };
         loop {
+            let at = Some(folder.path.as_str());
             let page = self
-                .folder(&folder.collection, Some(&folder.path), false, offset)
+                .page(&folder.collection, at, false, offset, LISTED_ASKED)
                 .await
                 .map_err(|f| self.trouble(f, &args))?;
             for e in page.entries() {
                 let name = e["name"].as_str().unwrap_or("");
                 let kind = e["type"].as_str().unwrap_or("");
-                if !ending.is_empty()
-                    && (kind == "dir" || !name.to_lowercase().ends_with(&ending.to_lowercase()))
+                if !ending.is_empty() && (kind == "dir" || !name.to_lowercase().ends_with(&ending))
                 {
                     continue;
                 }
@@ -335,19 +406,23 @@ impl Client {
                 }));
             }
             if found.len() > LISTED_MOST {
-                return Err(Trouble {
-                    text: format!(
-                        "{} holds more than {LISTED_MOST} entries. List a smaller folder, or only names with one ending",
-                        folder.path
-                    ),
-                    need: None,
-                    passing: false,
-                });
+                return Err(refused(format!(
+                    "{} holds more than {LISTED_MOST} entries. List a smaller folder, or only names with one ending",
+                    folder.path
+                )));
             }
-            if !page.goes_on() {
+            // Moved on by what came, since Globus may send fewer than asked for.
+            let came = page.entries().len();
+            if !page.goes_on() || came == 0 {
                 return Ok(Value::Array(found));
             }
-            offset += LISTED as u64;
+            offset += came as u64;
+            if offset >= LOOKED_MOST as u64 {
+                return Err(refused(format!(
+                    "{} holds more than {LOOKED_MOST} entries, too many to look through. List a smaller folder",
+                    folder.path
+                )));
+            }
         }
     }
 
@@ -358,13 +433,16 @@ impl Client {
         text.map(Value::String).map_err(|f| self.trouble(f, &args))
     }
 
-    /// Writes a text file into a folder and gives its place.
+    /// Writes a text file into a folder and gives its place. A run that lasts may have
+    /// written it already, just before a restart, so for one a file that is there with
+    /// the same text is the step done.
     pub async fn save(
         &mut self,
         folder: &Spot,
         name: &str,
         content: &str,
         overwrite: bool,
+        lasts: bool,
     ) -> Result<Value, Trouble> {
         let refused = |text: String| Trouble {
             text,
@@ -378,7 +456,14 @@ impl Client {
             "content": content,
             "overwrite": overwrite,
         });
-        match self.write(&args).await {
+        let mut written = self.write(&args).await;
+        if lasts && matches!(written, Err(Failure::Refused(_) | Failure::Unavailable(_))) {
+            let there = self.whole(&folder.collection, &at).await;
+            if there.is_ok_and(|text| text == content) {
+                written = Ok(String::new());
+            }
+        }
+        match written {
             Ok(_) => Ok(json!({
                 "collection": folder.collection,
                 "path": at,
@@ -396,27 +481,102 @@ impl Client {
         }
     }
 
-    /// Cancels what a run still has moving. Says how many transfers were asked to stop
-    /// and how many Globus did not take the cancel for.
-    pub async fn cancel_run(&mut self, run: Uuid) -> (usize, usize) {
-        let going: Vec<Recorded> = sqlx::query_as(&format!(
-            "SELECT {RECORDED} FROM globus_transfers WHERE owner_id=$1 AND app_run_id=$2 AND status IN ('ACTIVE','INACTIVE')"
+    /// Cancels what an ended run still has moving, and says how many transfers may be
+    /// moving still. One that was only being sent when the run ended is sent once more
+    /// under its id, which gives its task, and then cancelled.
+    async fn cancel_run(&mut self, run: Uuid) -> Result<usize, sqlx::Error> {
+        let pool = self.connections.pool.clone();
+        // These first: one that gets its record in between is among the transfers below.
+        let sent: Vec<(Uuid, Value, Option<Uuid>, String)> = sqlx::query_as(&format!(
+            "SELECT submission_id, document, task_id, call_id FROM globus_submissions s WHERE {OF_RUN_SENT}"
         ))
-        .bind(self.user)
         .bind(run)
-        .fetch_all(&self.connections.pool)
-        .await
-        .unwrap_or_default();
-        let (mut stopped, mut missed) = (0, 0);
-        for transfer in going {
-            let args = json!({"task_id": transfer.task_id.to_string()});
-            match self.cancel(&args).await {
-                Ok(_) => stopped += 1,
-                Err(_) => missed += 1,
+        .fetch_all(&pool)
+        .await?;
+        let mut missed = 0;
+        for (submission, document, task, call) in sent {
+            let task = match task {
+                Some(task) => Ok(task),
+                None => self.submit(submission, &document).await.map(|(t, _)| t),
+            };
+            let task = match task {
+                Ok(task) => task,
+                // Turned down, so nothing is moving.
+                Err(Failure::Refused(_)) => continue,
+                Err(_) => {
+                    missed += 1;
+                    continue;
+                }
+            };
+            // Recorded, so the run's page shows what became of it.
+            let place = Place {
+                conversation: None,
+                // Nobody holds the run any more; the record takes only its id.
+                run: Some(Holder {
+                    run,
+                    claim: Uuid::nil(),
+                }),
+                message: None,
+                call,
+            };
+            let recorded = match Plan::of(&document) {
+                Ok(plan) => self
+                    .keep_transfer(&plan, &place, submission, task)
+                    .await
+                    .is_ok(),
+                Err(_) => false,
+            };
+            if !recorded && self.cancel(&json!({"task_id": task})).await.is_err() {
+                missed += 1;
             }
         }
-        (stopped, missed)
+        let going: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "SELECT task_id FROM globus_transfers WHERE {OF_RUN_GOING}"
+        ))
+        .bind(run)
+        .fetch_all(&pool)
+        .await?;
+        for task in going {
+            if self.cancel(&json!({"task_id": task})).await.is_err() {
+                missed += 1;
+            }
+        }
+        Ok(missed)
     }
+}
+
+/// The transfers of run $1 that may be moving, and what it sent that has no record yet.
+const OF_RUN_GOING: &str = "app_run_id=$1 AND status IN ('ACTIVE','INACTIVE')";
+const OF_RUN_SENT: &str = "s.app_run_id=$1 AND NOT EXISTS (SELECT 1 FROM globus_transfers t WHERE t.owner_id=s.owner_id AND t.submission_id=s.submission_id)";
+
+/// Cancels the transfers of a run that has ended, as the person it ran for. False when
+/// one may still be moving, because Globus or its settings could not be reached.
+pub async fn cancel_run(
+    pool: &sqlx::PgPool,
+    connections: Option<&Connections>,
+    user: Uuid,
+    run: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let any: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM globus_transfers WHERE {OF_RUN_GOING}) OR EXISTS (SELECT 1 FROM globus_submissions s WHERE {OF_RUN_SENT})"
+    ))
+    .bind(run)
+    .fetch_one(pool)
+    .await?;
+    if !any {
+        return Ok(true);
+    }
+    let Some(connections) = connections else {
+        return Ok(false);
+    };
+    let missed = match client(connections, user).await {
+        Ok(mut globus) => globus.cancel_run(run).await?,
+        Err(_) => return Ok(false),
+    };
+    if missed > 0 {
+        tracing::warn!(run = %run, missed, "could not cancel every transfer of an ended app run");
+    }
+    Ok(missed == 0)
 }
 
 #[cfg(test)]
@@ -434,6 +594,7 @@ mod tests {
             &to,
             " results/today ",
             "Copy in",
+            "checksum",
         )
         .unwrap();
         assert_eq!(
@@ -447,6 +608,7 @@ mod tests {
             &to,
             "",
             "",
+            "mtime",
         )
         .unwrap();
         assert_eq!(
@@ -460,10 +622,55 @@ mod tests {
     }
 
     #[test]
+    fn a_key_reaches_its_folders_and_nothing_a_path_could_climb_to() {
+        let at = |collection: &str, path: &str| {
+            Spot::read(&json!({"collection": collection, "path": path})).unwrap()
+        };
+        let folders = [at(A, "/lab/in/")];
+        let reaches = |collection: &str, path: &str| at(collection, path).inside(&folders);
+        reaches(A, "/lab/in/").unwrap();
+        reaches(A, "/lab/in/run-7/notes.txt").unwrap();
+        assert!(reaches(B, "/lab/in/notes.txt").is_err());
+        for outside in [
+            "/lab/",
+            "/lab/in",
+            "/lab/inside/x",
+            "/lab/in/../secret",
+            "/lab/in/..",
+            "/lab/in/./x",
+            "/lab/in//x",
+            "/lab//in/x",
+            "//lab/in/x",
+            "/~/lab/in/x",
+            "/~ada/x",
+        ] {
+            assert!(reaches(A, outside).is_err(), "{outside}");
+        }
+        // The top of a collection is a folder like any other.
+        at(A, "/etc/hosts").inside(&[at(A, "/")]).unwrap();
+        assert!(at(A, "/~/x").inside(&[at(A, "/")]).is_err());
+    }
+
+    #[test]
+    fn a_plan_reads_back_from_the_document_it_was_sent_as() {
+        let copy = Copy::read(
+            &json!([{"collection": A, "path": "/a.csv"}, {"collection": A, "path": "/b/"}]),
+            &json!({"collection": B, "path": "/scratch/"}),
+            "",
+            "Copy in",
+            "checksum",
+        )
+        .unwrap();
+        let sent = plan(&copy.transfer).unwrap();
+        assert_eq!(Plan::of(&sent.document("sub-1")), Ok(sent));
+    }
+
+    #[test]
     fn a_copy_that_makes_no_sense_is_refused_before_globus_is_asked() {
         let to = json!({"collection": B, "path": "/scratch/"});
-        let bad =
-            |from: Value, to: &Value, into: &str| Copy::read(&from, to, into, "").unwrap_err();
+        let bad = |from: Value, to: &Value, into: &str| {
+            Copy::read(&from, to, into, "", "checksum").unwrap_err()
+        };
         assert!(bad(json!([]), &to, "").contains("nothing"));
         assert!(bad(json!("a file"), &to, "").contains("name a file"));
         assert!(bad(json!({"collection": A, "path": "/"}), &to, "").contains("whole collection"));

@@ -9,10 +9,13 @@
 mod code;
 pub mod engine;
 pub mod lasting;
+mod places;
+mod room;
 
 use crate::audit::{Action, Target};
 use crate::{
     auth::{Identity, Role},
+    connections::globus::steps::{self as globus, Spot},
     error::ApiError,
     AppState,
 };
@@ -42,6 +45,8 @@ use uuid::Uuid;
 const CODE_LETTERS: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
 const KEY_MARKER: &str = "oba_";
 const MAX_KEYS: i64 = 10;
+/// Folders on Globus one key may work in.
+const MAX_KEY_FOLDERS: usize = 20;
 /// A run that takes longer is stopped and recorded as failed.
 const RUN_TIMEOUT: Duration = Duration::from_secs(300);
 /// Calls running at once on this replica, across every app.
@@ -56,6 +61,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/apps/{id}/unpublish", post(unpublish))
         .route("/api/apps/{id}/runs", get(runs))
         .route("/api/apps/{id}/runs/{run}", get(run_detail))
+        .route("/api/apps/{id}/runs/{run}/stop", post(run_stop))
         .route("/api/apps/{id}/keys", get(keys).post(create_key))
         .route("/api/apps/{id}/keys/{key}", delete(revoke_key))
         .route("/api/apps/{id}/run", post(call))
@@ -84,13 +90,20 @@ const APP_COLUMNS: &str =
     "id, project_id, name, slug, description, draft, live, version, published_at, updated_at";
 
 impl App {
+    /// Whether the draft or the published version works on Globus.
+    fn uses_globus(&self) -> bool {
+        [Some(&self.draft), self.live.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|steps| Definition::deserialize(steps).is_ok_and(|d| d.uses_globus()))
+    }
     fn view(&self) -> Value {
         json!({
             "id": self.id, "projectId": self.project_id, "name": self.name, "slug": self.slug,
             "description": self.description, "definition": self.draft,
             "live": self.live.is_some(), "version": self.version, "publishedAt": self.published_at,
             "changed": self.live.as_ref() != Some(&self.draft), "updatedAt": self.updated_at,
-            "endpoint": format!("/api/apps/{}/run", self.id),
+            "endpoint": format!("/api/apps/{}/run", self.id), "globus": self.uses_globus(),
         })
     }
 }
@@ -377,6 +390,12 @@ impl Outcome {
     }
 }
 
+/// The key a call came with, and the folders on Globus it may work in.
+struct Key {
+    id: Uuid,
+    folders: Vec<Spot>,
+}
+
 /// Runs a version of the app and records it. The run holds one of the replica's
 /// places and carries on to the end, record included, even if the caller goes away.
 async fn execute(
@@ -386,7 +405,7 @@ async fn execute(
     given: &Value,
     user: Identity,
     trigger: &'static str,
-    key: Option<Uuid>,
+    key: Option<Key>,
 ) -> Result<Outcome, ApiError> {
     let inputs = engine::inputs(&definition, given)
         .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e))?;
@@ -394,6 +413,7 @@ async fn execute(
         .try_acquire()
         .map_err(|_| ApiError::too_many("Too many runs at once; try again shortly"))?;
     let version = if trigger == "test" { 0 } else { app.version };
+    let (key, within) = key.map(|k| (k.id, k.folders)).unzip();
     let task_state = state.clone();
     let (app_id, project) = (app.id.clone(), app.project_id);
     // A task of its own from here on, so a caller that hangs up neither frees the
@@ -428,7 +448,9 @@ async fn execute(
                 collections,
                 trace: Mutex::new(vec![]),
                 taken: Default::default(),
+                room: Default::default(),
                 hold: None,
+                within,
             };
             let result = match tokio::time::timeout(RUN_TIMEOUT, run.go(&definition, inputs)).await
             {
@@ -439,7 +461,8 @@ async fn execute(
                 )),
             };
             let trace = run.trace.into_inner().unwrap_or_default();
-            (result, trace)
+            // Nothing else holds the answer now, so it is moved out.
+            (result.map(room::Held::into_value), trace)
         });
         let (result, trace) = handle
             .await
@@ -512,14 +535,23 @@ async fn call(
         .filter(|t| t.starts_with(KEY_MARKER))
         .ok_or_else(ApiError::unauthorized)?;
     let pool = &state.store.pool;
-    let key: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
-        "UPDATE app_keys SET last_used_at = NOW() WHERE app_id = $1 AND token_hash = $2 AND revoked_at IS NULL RETURNING id, created_by",
+    let key: Option<(Uuid, Option<Uuid>, Value)> = sqlx::query_as(
+        "UPDATE app_keys SET last_used_at = NOW() WHERE app_id = $1 AND token_hash = $2 AND revoked_at IS NULL RETURNING id, created_by, folders",
     )
     .bind(&id)
     .bind(digest(secret))
     .fetch_optional(pool)
     .await?;
-    let (key, owner) = key.ok_or_else(ApiError::unauthorized)?;
+    let (key, owner, folders) = key.ok_or_else(ApiError::unauthorized)?;
+    let key = Key {
+        id: key,
+        folders: folders
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|folder| Spot::folder(folder).ok())
+            .collect(),
+    };
     let user = match owner {
         Some(owner) => crate::background::identity_of(pool, owner).await?,
         None => None,
@@ -560,6 +592,16 @@ async fn runs(
     .fetch_all(&state.store.pool)
     .await?;
     Ok(Json(json!({"runs": runs})))
+}
+/// Stops any run of the app, whoever started it.
+async fn run_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, run)): Path<(String, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    let (_, app) = editable(&state, &headers, &id, true).await?;
+    lasting::stop(&state, &app.id, run, None).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 /// A run as the page lists it. One still marked running long after its time ran out
 /// died with its replica, unless it is one that lasts and is taken up again.
@@ -646,19 +688,21 @@ async fn page(
     // A chat fills one text; an app that takes more, or works on Globus, gets a form.
     let globus = definition.uses_globus();
     let form = fields.message.is_none() || !fields.missing.is_empty() || globus;
-    let owner: bool = sqlx::query_scalar("SELECT owner_id = $2 FROM projects WHERE id = $1")
-        .bind(app.project_id)
-        .bind(user.id)
-        .fetch_optional(&state.store.pool)
-        .await?
-        .flatten()
-        .unwrap_or(false);
+    let owner: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT u.id, u.display_name FROM projects p JOIN users u ON u.id = p.owner_id WHERE p.id = $1",
+    )
+    .bind(app.project_id)
+    .fetch_optional(&state.store.pool)
+    .await?;
+    let own = owner.as_ref().is_some_and(|(id, _)| *id == user.id);
     Ok(Json(json!({"app": {
         "id": app.id, "name": app.name, "slug": app.slug, "description": app.description,
         "version": app.version, "publishedAt": app.published_at,
         "message": fields.message, "history": fields.history, "missing": fields.missing,
         "form": form, "globus": globus, "inputs": definition.inputs,
-        "projectId": if owner { Some(app.project_id) } else { None },
+        // What it does on Globus that the person does not pick, and who reads its runs.
+        "places": places::told(&definition), "owner": owner.map(|(_, name)| name),
+        "projectId": own.then_some(app.project_id),
     }})))
 }
 
@@ -744,6 +788,9 @@ async fn chat(
 struct StartInput {
     #[serde(default)]
     inputs: Value,
+    /// The version whose form the person filled in.
+    #[serde(default)]
+    version: Option<i32>,
 }
 /// Starts a run of the published version as the person, who can leave: it goes on.
 async fn start(
@@ -753,6 +800,11 @@ async fn start(
     Json(body): Json<StartInput>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let (user, app, definition) = live_app(&state, &headers, &id, true).await?;
+    if body.version.is_some_and(|version| version != app.version) {
+        return Err(ApiError::conflict(
+            "The app has been published again since this page was opened. Look at the form, then run it again",
+        ));
+    }
     let run = lasting::begin(&state, &app, &definition, &body.inputs, &user, "form").await?;
     Ok((
         StatusCode::ACCEPTED,
@@ -787,10 +839,9 @@ async fn mine_detail(
 ) -> Result<Json<Value>, ApiError> {
     let (user, app, _) = live_app(&state, &headers, &id, false).await?;
     let mut found: Value = sqlx::query_scalar(&format!(
-        "SELECT json_build_object({RUN_FIELDS}, 'inputs', inputs, 'output', output, 'now', now,
-             'trace', CASE WHEN status = 'running' THEN {} ELSE trace END)
+        "SELECT json_build_object({RUN_FIELDS}, 'inputs', inputs, 'output', output, 'now', now, 'trace', COALESCE({}, '[]'::jsonb))
          FROM app_runs r WHERE app_id = $1 AND id = $2 AND actor_id = $3 AND trigger = 'form'",
-        lasting::KEPT_TRACE
+        lasting::LINES
     ))
     .bind(&app.id)
     .bind(run)
@@ -798,14 +849,7 @@ async fn mine_detail(
     .fetch_optional(&state.store.pool)
     .await?
     .ok_or_else(ApiError::not_found)?;
-    for step in found["trace"].as_array_mut().into_iter().flatten() {
-        if let Some(step) = step.as_object_mut() {
-            step.remove("output");
-        }
-    }
-    found["transfers"] = Value::Array(
-        crate::connections::globus::steps::cards(&state.store.pool, user.id, run).await?,
-    );
+    found["transfers"] = Value::Array(globus::cards(&state.store.pool, user.id, run).await?);
     Ok(Json(json!({"run": found})))
 }
 
@@ -816,7 +860,7 @@ async fn mine_stop(
 ) -> Result<StatusCode, ApiError> {
     // By the app's id alone, so a run can be stopped after the app was unpublished.
     let user = state.auth.require_admin(&headers, true).await?;
-    lasting::stop(&state, &id, run, user.id).await?;
+    lasting::stop(&state, &id, run, Some(user.id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -829,7 +873,7 @@ async fn keys(
 ) -> Result<Json<Value>, ApiError> {
     let (_, app) = editable(&state, &headers, &id, false).await?;
     let keys: Vec<Value> = sqlx::query_scalar(
-        "SELECT json_build_object('id', k.id, 'name', k.name, 'createdBy', u.display_name, 'createdAt', k.created_at, 'lastUsedAt', k.last_used_at)
+        "SELECT json_build_object('id', k.id, 'name', k.name, 'createdBy', u.display_name, 'createdAt', k.created_at, 'lastUsedAt', k.last_used_at, 'folders', k.folders)
          FROM app_keys k LEFT JOIN users u ON u.id = k.created_by
          WHERE k.app_id = $1 AND k.revoked_at IS NULL ORDER BY k.created_at DESC",
     )
@@ -843,6 +887,28 @@ async fn keys(
 #[serde(deny_unknown_fields)]
 struct KeyInput {
     name: String,
+    /// The folders on Globus its calls may work in. With none, the app's Globus steps
+    /// are refused: a call names its own places, and works there as the key's maker.
+    #[serde(default)]
+    folders: Vec<Value>,
+}
+/// A key's folders as they are saved, each a whole path on one collection.
+fn key_folders(given: &[Value]) -> Result<Value, String> {
+    if given.len() > MAX_KEY_FOLDERS {
+        return Err(format!("A key takes at most {MAX_KEY_FOLDERS} folders"));
+    }
+    let mut folders = vec![];
+    for folder in given {
+        let spot = Spot::folder(folder)
+            .and_then(|spot| spot.plain().map(|_| spot))
+            .map_err(|why| format!("One of the folders cannot be used: {why}"))?;
+        let mut saved = spot.json();
+        if let Some(name) = folder["name"].as_str() {
+            saved["name"] = json!(name.chars().take(256).collect::<String>());
+        }
+        folders.push(saved);
+    }
+    Ok(Value::Array(folders))
 }
 async fn create_key(
     State(state): State<AppState>,
@@ -855,6 +921,7 @@ async fn create_key(
     if name.is_empty() || name.chars().count() > 80 {
         return Err(ApiError::bad("Name the key in up to 80 characters"));
     }
+    let folders = key_folders(&body.folders).map_err(ApiError::bad)?;
     let active: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM app_keys WHERE app_id = $1 AND revoked_at IS NULL",
     )
@@ -870,13 +937,14 @@ async fn create_key(
     OsRng.fill_bytes(&mut bytes);
     let secret = format!("{KEY_MARKER}{}", URL_SAFE_NO_PAD.encode(bytes));
     let key: Uuid = sqlx::query_scalar(
-        "INSERT INTO app_keys (id, app_id, name, token_hash, created_by) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        "INSERT INTO app_keys (id, app_id, name, token_hash, created_by, folders) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
     )
     .bind(Uuid::new_v4())
     .bind(&app.id)
     .bind(name)
     .bind(digest(&secret))
     .bind(user.id)
+    .bind(&folders)
     .fetch_one(&state.store.pool)
     .await?;
     audit(
@@ -884,7 +952,7 @@ async fn create_key(
         user.id,
         Action::APP_KEY_CREATED,
         &app.id,
-        json!({"name": name}),
+        json!({"name": name, "folders": body.folders.len()}),
     )
     .await?;
     Ok((

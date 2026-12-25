@@ -369,6 +369,9 @@ fn id(args: &Value, key: &str, what: &str) -> Result<String, Failure> {
         .ok_or_else(|| Failure::Refused(format!("{key} must be {what}'s id, such as 0a1b2c3d-…")))
 }
 
+/// The sync levels by the number Globus has for each.
+const SYNC_LEVELS: [&str; 4] = ["exists", "size", "mtime", "checksum"];
+
 /// What a sync level does, in words.
 fn sync_words(level: Option<&str>) -> &'static str {
     match level {
@@ -519,13 +522,31 @@ impl Plan {
             document["label"] = json!(label);
         }
         if let Some(level) = self.sync {
-            let number = ["exists", "size", "mtime", "checksum"]
-                .iter()
-                .position(|l| *l == level)
-                .unwrap_or(0);
+            let number = SYNC_LEVELS.iter().position(|l| *l == level).unwrap_or(0);
             document["sync_level"] = json!(number);
         }
         document
+    }
+
+    /// The plan of a document sent before.
+    fn of(document: &Value) -> Result<Self, String> {
+        let items: Vec<Value> = document["DATA"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|i| json!({"source_path":i["source_path"],"destination_path":i["destination_path"],"recursive":i["recursive"]}))
+            .collect();
+        let sync = document["sync_level"]
+            .as_u64()
+            .and_then(|level| SYNC_LEVELS.get(level as usize));
+        plan(&json!({
+            "source_collection": document["source_endpoint"],
+            "destination_collection": document["destination_endpoint"],
+            "items": items,
+            "label": document["label"],
+            "sync_level": sync,
+            "verify_checksum": document["verify_checksum"],
+        }))
     }
 
     /// The options in words, for the card and the model.
@@ -827,6 +848,16 @@ pub struct Recorded {
     pub checked_at: Option<chrono::DateTime<chrono::Utc>>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
+/// A record just looked at, and its status before that.
+#[derive(sqlx::FromRow)]
+struct Looked {
+    #[sqlx(flatten)]
+    recorded: Recorded,
+    was: String,
+}
+/// A submission `s` whose transfer Chat has no record of yet, young enough for Globus
+/// to know it by its id.
+const UNSETTLED: &str = "s.created_at > NOW() - INTERVAL '1 day' AND NOT EXISTS (SELECT 1 FROM globus_transfers t WHERE t.owner_id=s.owner_id AND t.submission_id=s.submission_id)";
 const RECORDED: &str = "id,owner_id,connection_id,task_id,label,source_id,source_name,destination_id,destination_name,items,options,status,progress,checked_at,created_at";
 
 impl Recorded {
@@ -872,9 +903,17 @@ fn wake_key(task: &str) -> String {
 pub struct Place {
     pub conversation: Option<Uuid>,
     /// The run of an app that made it, instead of a chat.
-    pub run: Option<Uuid>,
+    pub run: Option<Holder>,
     pub message: Option<Uuid>,
     pub call: String,
+}
+
+/// The run of an app a transfer is for, and the claim on it of the replica that
+/// carries it (apps/lasting.rs).
+#[derive(Debug, Clone, Copy)]
+pub struct Holder {
+    pub run: Uuid,
+    pub claim: Uuid,
 }
 
 /// One person's Globus, for one turn or one request: their tokens are read when
@@ -1274,20 +1313,30 @@ impl Client {
         let pool = self.connections.pool.clone();
         // The same transfer asked for again after Globus's answer was lost goes under
         // the earlier submission id: Globus then answers with the task it has, if it
-        // took it, rather than starting a second one.
-        let earlier: Option<(Uuid, Value)> = sqlx::query_as(
-            "SELECT submission_id, document FROM globus_submissions s \
-             WHERE owner_id=$1 AND connection_id=$2 AND created_at > NOW() - INTERVAL '1 day' \
-               AND document - 'submission_id' = $3::jsonb - 'submission_id' \
-               AND NOT EXISTS (SELECT 1 FROM globus_transfers t WHERE t.owner_id=s.owner_id AND t.submission_id=s.submission_id) \
-             ORDER BY created_at DESC LIMIT 1",
-        )
-        .bind(self.user)
-        .bind(self.app.connection)
-        .bind(plan.document(""))
-        .fetch_optional(&pool)
-        .await
-        .map_err(|_| Failure::Unavailable(UNRECORDED.into()))?;
+        // took it, rather than starting a second one. A chat asks again with a new
+        // call, so there it is the same document; in a run it is the same step.
+        let earlier: Result<Option<(Uuid, Value)>, _> = match place.run {
+            Some(holder) => sqlx::query_as(&format!(
+                "SELECT submission_id, document FROM globus_submissions s WHERE app_run_id=$1 AND call_id=$2 AND {UNSETTLED} \
+                 ORDER BY created_at DESC LIMIT 1"
+            ))
+            .bind(holder.run)
+            .bind(&place.call)
+            .fetch_optional(&pool)
+            .await,
+            None => sqlx::query_as(&format!(
+                "SELECT submission_id, document FROM globus_submissions s \
+                 WHERE owner_id=$1 AND connection_id=$2 AND app_run_id IS NULL AND {UNSETTLED} \
+                   AND document - 'submission_id' = $3::jsonb - 'submission_id' \
+                 ORDER BY created_at DESC LIMIT 1"
+            ))
+            .bind(self.user)
+            .bind(self.app.connection)
+            .bind(plan.document(""))
+            .fetch_optional(&pool)
+            .await,
+        };
+        let earlier = earlier.map_err(|_| Failure::Unavailable(UNRECORDED.into()))?;
         let (submission, document) = match earlier {
             Some(earlier) => earlier,
             None => {
@@ -1299,35 +1348,104 @@ impl Client {
                         Failure::Unavailable("Globus did not give a submission id".into())
                     })?;
                 let document = plan.document(&submission.to_string());
-                // Saved before it is sent, so a transfer Globus takes is never one
-                // Chat has no record of.
-                sqlx::query("INSERT INTO globus_submissions(submission_id,owner_id,connection_id,document) VALUES($1,$2,$3,$4)")
-                    .bind(submission)
-                    .bind(self.user)
-                    .bind(self.app.connection)
-                    .bind(&document)
-                    .execute(&pool)
-                    .await
-                    .map_err(|_| Failure::Unavailable(UNRECORDED.into()))?;
+                self.save_submission(submission, &document, place).await?;
                 (submission, document)
             }
         };
-        // Sent again with the same submission id when it fails in transit, so a
-        // transfer Globus took once is not started twice.
+        let (task, started) = self.submit(submission, &document).await?;
+        let recorded = self.keep_transfer(&plan, place, submission, task).await;
+        // Its first look, for the card; the card follows it from here.
+        let mut state = String::new();
+        if let Ok(found) = self
+            .api(Method::GET, &format!("task/{task}"), &[], None)
+            .await
+        {
+            state = format!(" It is {} now.", state_words(&found));
+            let _ = self.record(&found).await;
+        }
+        if let Some(recorded) = self.recorded(&task.to_string()).await.or(recorded.ok()) {
+            self.card = Some(recorded.card());
+        }
+        let message = line(&started["message"], 300);
+        Ok(format!(
+            "Started transfer {task}{} from {} to {}: {} item{}.{state}{} Globus runs up to three of the person's transfers at a time and queues the rest. Follow it with status or wait; the card in the chat follows it too.",
+            plan.label.as_deref().map(|l| format!(" “{l}”")).unwrap_or_default(),
+            named(&self.names, &plan.source),
+            named(&self.names, &plan.destination),
+            plan.items.len(),
+            if plan.items.len() == 1 { "" } else { "s" },
+            if message.is_empty() { String::new() } else { format!(" Globus says: {message}") },
+        ))
+    }
+
+    /// Saves a transfer before it is sent, so one Globus takes is never one Chat has
+    /// no record of. For a run only while it is still this replica's: a stop that has
+    /// ended the run then finds every transfer there is to cancel.
+    async fn save_submission(
+        &self,
+        submission: Uuid,
+        document: &Value,
+        place: &Place,
+    ) -> Result<(), Failure> {
+        let unrecorded = |_| Failure::Unavailable(UNRECORDED.into());
+        let pool = &self.connections.pool;
+        let Some(holder) = place.run else {
+            sqlx::query("INSERT INTO globus_submissions(submission_id,owner_id,connection_id,document) VALUES($1,$2,$3,$4)")
+                .bind(submission)
+                .bind(self.user)
+                .bind(self.app.connection)
+                .bind(document)
+                .execute(pool)
+                .await
+                .map_err(unrecorded)?;
+            return Ok(());
+        };
+        let saved = sqlx::query(
+            "INSERT INTO globus_submissions(submission_id,owner_id,connection_id,document,app_run_id,call_id) \
+             SELECT $1,$2,$3,$4,r.id,$7 FROM app_runs r WHERE r.id=$5 AND r.claim=$6 AND r.status='running' FOR SHARE",
+        )
+        .bind(submission)
+        .bind(self.user)
+        .bind(self.app.connection)
+        .bind(document)
+        .bind(holder.run)
+        .bind(holder.claim)
+        .bind(&place.call)
+        .execute(pool)
+        .await
+        .map_err(unrecorded)?;
+        if saved.rows_affected() == 0 {
+            return Err(Failure::Refused(
+                "The run was stopped before the transfer was started".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Sends a saved transfer to Globus: its task, and Globus's answer. Sent again with
+    /// the same submission id when it fails in transit, or by a later call, it is not
+    /// started twice.
+    async fn submit(
+        &mut self,
+        submission: Uuid,
+        document: &Value,
+    ) -> Result<(Uuid, Value), Failure> {
+        let pool = self.connections.pool.clone();
         let started = match self
-            .api(Method::POST, "transfer", &[], Some(&document))
+            .api(Method::POST, "transfer", &[], Some(document))
             .await
         {
             Ok(started) => started,
-            // Whether Globus took it is not known: the saved submission stays for a
-            // later try to look up.
-            Err(failure @ Failure::Unavailable(_)) => return Err(failure),
             Err(failure) => {
-                // Globus turned it down, so nothing was started under this id.
-                let _ = sqlx::query("DELETE FROM globus_submissions WHERE submission_id=$1")
-                    .bind(submission)
-                    .execute(&pool)
-                    .await;
+                // Globus turned it down, so nothing was started under this id. After any
+                // other failure that is not known: the saved submission stays for a
+                // later try to look up.
+                if matches!(failure, Failure::Refused(_)) {
+                    let _ = sqlx::query("DELETE FROM globus_submissions WHERE submission_id=$1")
+                        .bind(submission)
+                        .execute(&pool)
+                        .await;
+                }
                 return Err(failure);
             }
         };
@@ -1346,13 +1464,27 @@ impl Client {
         {
             tracing::warn!(task = %task, "could not record a Globus transfer's task: {error}");
         }
+        Ok((task, started))
+    }
+
+    /// Records a transfer Globus has taken, for its card.
+    async fn keep_transfer(
+        &mut self,
+        plan: &Plan,
+        place: &Place,
+        submission: Uuid,
+        task: Uuid,
+    ) -> Result<Recorded, sqlx::Error> {
         let source = self.collection_name(&plan.source).await;
         let destination = self.collection_name(&plan.destination).await;
         let options = json!({"sync": plan.sync, "verify": plan.verify, "notes": plan.notes()});
+        // A run finds its transfer by the step's name, so that name stays.
         let recorded: Result<Recorded, sqlx::Error> = sqlx::query_as(&format!(
             "INSERT INTO globus_transfers(id,owner_id,connection_id,conversation_id,message_id,call_id,task_id,submission_id,label,source_id,source_name,destination_id,destination_name,items,options,app_run_id) \
              VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) \
-             ON CONFLICT (owner_id,task_id) DO UPDATE SET call_id=EXCLUDED.call_id RETURNING {RECORDED}"
+             ON CONFLICT (owner_id,task_id) DO UPDATE \
+             SET call_id=CASE WHEN globus_transfers.app_run_id IS NULL THEN EXCLUDED.call_id ELSE globus_transfers.call_id END \
+             RETURNING {RECORDED}"
         ))
         .bind(Uuid::new_v4())
         .bind(self.user)
@@ -1369,34 +1501,13 @@ impl Client {
         .bind(destination.as_deref().unwrap_or(&plan.destination))
         .bind(plan.items_json())
         .bind(&options)
-        .bind(place.run)
+        .bind(place.run.map(|holder| holder.run))
         .fetch_one(&self.connections.pool)
         .await;
         if let Err(error) = &recorded {
             tracing::warn!(task = %task, "could not record a Globus transfer: {error}");
         }
-        // Its first look, for the card; the card follows it from here.
-        let mut state = String::new();
-        if let Ok(found) = self
-            .api(Method::GET, &format!("task/{task}"), &[], None)
-            .await
-        {
-            state = format!(" It is {} now.", state_words(&found));
-            let _ = self.record(&found).await;
-        }
-        if let Some(recorded) = self.recorded(&task.to_string()).await.or(recorded.ok()) {
-            self.card = Some(recorded.card());
-        }
-        let message = line(&started["message"], 300);
-        Ok(format!(
-            "Started transfer {task}{} from {} to {}: {} item{}.{state}{} Globus runs up to three of the person's transfers at a time and queues the rest. Follow it with status or wait; the card in the chat follows it too.",
-            plan.label.as_deref().map(|l| format!(" “{l}”")).unwrap_or_default(),
-            source.as_deref().unwrap_or(&plan.source),
-            destination.as_deref().unwrap_or(&plan.destination),
-            plan.items.len(),
-            if plan.items.len() == 1 { "" } else { "s" },
-            if message.is_empty() { String::new() } else { format!(" Globus says: {message}") },
-        ))
+        recorded
     }
 
     /// The person's record of a task, when a chat of theirs started it.
@@ -1414,12 +1525,15 @@ impl Client {
     }
 
     /// Keeps what Globus says of a task with the person's record of it, when there is
-    /// one, and wakes waits on it once it has ended.
+    /// one, and wakes waits on it when that is news: it has ended, or waits for the
+    /// person. A look that finds the same again wakes nobody, itself least of all.
     async fn record(&self, task: &Value) -> Option<Recorded> {
         let id = Uuid::parse_str(task["task_id"].as_str()?).ok()?;
         let progress = progress(task);
-        let found: Option<Recorded> = sqlx::query_as(&format!(
-            "UPDATE globus_transfers SET status=$3, progress=$4, checked_at=NOW() WHERE owner_id=$1 AND task_id=$2 RETURNING {RECORDED}"
+        let found: Option<(Recorded, String)> = sqlx::query_as::<_, Looked>(&format!(
+            "UPDATE globus_transfers SET status=$3, progress=$4, checked_at=NOW() \
+             FROM (SELECT id AS was_id, status AS was FROM globus_transfers WHERE owner_id=$1 AND task_id=$2 FOR UPDATE) before \
+             WHERE id=was_id RETURNING {RECORDED}, was"
         ))
         .bind(self.user)
         .bind(id)
@@ -1428,14 +1542,18 @@ impl Client {
         .fetch_optional(&self.connections.pool)
         .await
         .ok()
-        .flatten();
-        if ended(task) || task["status"] == "INACTIVE" {
+        .flatten()
+        .map(|looked| (looked.recorded, looked.was));
+        let news = found
+            .as_ref()
+            .is_none_or(|(recorded, was)| recorded.status != *was);
+        if news && (ended(task) || task["status"] == "INACTIVE") {
             self.connections
                 .wakeups
                 .send(&self.connections.pool, &wake_key(&id.to_string()))
                 .await;
         }
-        found
+        found.map(|(recorded, _)| recorded)
     }
 
     /// A task and its latest errors, kept with the record, with the card when a

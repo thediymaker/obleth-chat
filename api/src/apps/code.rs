@@ -4,6 +4,7 @@
 //! the run (inputs, earlier steps, the current item) goes in as JSON, and what the
 //! code returns comes back as JSON.
 use rquickjs::{Context, Ctx, Error, Runtime};
+use serde::Serialize;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ const OUTPUT_BYTES: usize = 1024 * 1024;
 
 /// Runs `code` as the body of a function that sees `inputs`, `steps`, `item` and
 /// `index`, and returns what it returns.
-pub async fn run(code: String, view: Value) -> Result<Value, String> {
+pub async fn run(code: String, view: impl Serialize + Send + 'static) -> Result<Value, String> {
     evaluated(format!("(function () {{\n{code}\n}})()"), view)
         .await
         .map_err(|_| "The code stopped unexpectedly".to_string())?
@@ -25,26 +26,31 @@ pub async fn run(code: String, view: Value) -> Result<Value, String> {
 /// thread and up to MEMORY until it ends, whether or not its run still waits for it.
 async fn evaluated(
     source: String,
-    view: Value,
+    view: impl Serialize + Send + 'static,
 ) -> Result<Result<Value, String>, tokio::task::JoinError> {
     static RUNNING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
     let turn = RUNNING.acquire().await;
     tokio::task::spawn_blocking(move || {
         let _turn = turn;
-        evaluate(&source, &view)
+        let given = serde_json::to_string(&view)
+            .map_err(|_| "The step's inputs could not be read".to_string())?;
+        evaluate(&source, given)
     })
     .await
 }
 
 /// Whether a JavaScript expression holds, for an If rule written as code.
-pub async fn holds(expression: String, view: Value) -> Result<bool, String> {
+pub async fn holds(
+    expression: String,
+    view: impl Serialize + Send + 'static,
+) -> Result<bool, String> {
     let value = evaluated(format!("Boolean(\n{expression}\n)"), view)
         .await
         .map_err(|_| "The rule stopped unexpectedly".to_string())??;
     Ok(value == Value::Bool(true))
 }
 
-fn evaluate(source: &str, view: &Value) -> Result<Value, String> {
+fn evaluate(source: &str, given: String) -> Result<Value, String> {
     let runtime = Runtime::new().map_err(|_| "Couldn't start JavaScript".to_string())?;
     runtime.set_memory_limit(MEMORY);
     runtime.set_max_stack_size(STACK);
@@ -54,7 +60,7 @@ fn evaluate(source: &str, view: &Value) -> Result<Value, String> {
     context.with(|ctx| {
         let fail = |e: Error| describe(&ctx, e, deadline);
         let globals = ctx.globals();
-        let given = ctx.json_parse(view.to_string()).map_err(fail)?;
+        let given = ctx.json_parse(given).map_err(fail)?;
         let given = given
             .as_object()
             .ok_or_else(|| "The step's inputs aren't an object".to_string())?;

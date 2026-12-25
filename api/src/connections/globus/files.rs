@@ -168,12 +168,25 @@ impl Client {
             .filter(|name| !name.is_empty())
     }
 
+    /// One folder as a card and the model get it.
     pub(super) async fn folder(
         &mut self,
         collection: &str,
         at: Option<&str>,
         hidden: bool,
         offset: u64,
+    ) -> Result<Folder, Failure> {
+        self.page(collection, at, hidden, offset, LISTED).await
+    }
+
+    /// One folder with up to `most` of its entries, of the LISTED_ASKED Globus sends.
+    pub(super) async fn page(
+        &mut self,
+        collection: &str,
+        at: Option<&str>,
+        hidden: bool,
+        offset: u64,
+        most: usize,
     ) -> Result<Folder, Failure> {
         let mut pairs = vec![
             ("limit", LISTED_ASKED.to_string()),
@@ -218,7 +231,7 @@ impl Client {
             .map(|a| format!("{path}{a}/"));
         let entries: Vec<Value> = all
             .iter()
-            .take(LISTED)
+            .take(most)
             .map(|e| {
                 json!({
                     "name": line(&e["name"], 512),

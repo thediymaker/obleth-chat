@@ -5,21 +5,27 @@
 //! text. Every step runs inside Chat: models through the gateway as the run's person,
 //! knowledge through its search, HTTP through the public-only client, Globus as the
 //! run's person, and code in QuickJS (code.rs). A run that lasts (lasting.rs) keeps what
-//! each step gave, so it can be taken up again where it was.
-use super::{code, lasting::Hold};
+//! each step gave, so it can be taken up again where it was. What a step gave is held
+//! once and shared by the steps that read it, and a run holds only so much (room.rs).
+use super::{
+    code,
+    lasting::Hold,
+    room::{self, preview, weigh, Full, Held, Room, Share},
+};
 use crate::{
     auth::Identity,
     connections::globus::steps::{self as globus, Copied, Copy, Spot, Trouble},
     AppState,
 };
 use futures_util::{future::BoxFuture, stream, StreamExt, TryStreamExt};
-use serde::{Deserialize, Serialize};
+use serde::{ser::SerializeMap, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashSet},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -39,11 +45,14 @@ const PREVIEW_BYTES: usize = 2000;
 /// multiply, and a run that long is a mistake in its steps.
 const MAX_RUN_STEPS: usize = 20_000;
 /// How many steps the trace keeps: the first ones, and a failure after them.
-const MAX_TRACE: usize = 1000;
+pub(super) const MAX_TRACE: usize = 1000;
 /// How long a run that lasts waits for the person to give Globus what it needs.
 const NEED_WAIT: Duration = Duration::from_secs(60 * 60);
 /// How long such a run puts up with Globus not answering.
 const PASSING_WAIT: Duration = Duration::from_secs(30 * 60);
+/// How long such a run waits for the others here to leave it room. Runs that wait for
+/// each other all have some, so this ends it.
+const ROOM_WAIT: Duration = Duration::from_secs(10 * 60);
 /// Between looks at a transfer: soon at first, then once a minute.
 const LOOK_FIRST: Duration = Duration::from_secs(5);
 const LOOK_LONGEST: Duration = Duration::from_secs(60);
@@ -170,6 +179,9 @@ pub enum Step {
         /// A folder below it, made when it is not there.
         #[serde(default)]
         into: String,
+        /// Which files already there it replaces.
+        #[serde(default)]
+        replace: Replace,
     },
     ListFolder {
         id: String,
@@ -202,6 +214,25 @@ pub enum Step {
         title: String,
         value: Value,
     },
+}
+/// Which files at the destination a copy replaces.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Replace {
+    /// Those whose contents differ, so what is there afterwards is what was copied.
+    #[default]
+    Different,
+    /// Only those older than the file to copy.
+    Newer,
+}
+impl Replace {
+    /// Globus's name for it.
+    fn sync(self) -> &'static str {
+        match self {
+            Replace::Different => "checksum",
+            Replace::Newer => "mtime",
+        }
+    }
 }
 fn get() -> String {
     "GET".into()
@@ -270,6 +301,13 @@ impl Step {
             | Step::Response { id, .. } => id,
         }
     }
+    /// Its title, or its id when it has none.
+    pub(super) fn name(&self) -> &str {
+        match self.title() {
+            "" => self.id(),
+            title => title,
+        }
+    }
     fn title(&self) -> &str {
         match self {
             Step::Agent { title, .. }
@@ -303,7 +341,7 @@ impl Step {
         }
     }
     /// Whether the step works on Globus as the run's person.
-    fn globus(&self) -> bool {
+    pub(super) fn globus(&self) -> bool {
         matches!(
             self,
             Step::CopyFiles { .. }
@@ -319,8 +357,84 @@ impl Step {
             Step::Decide { .. } | Step::If { .. } | Step::ForEach { .. }
         )
     }
+    /// What the trace says beside the step: how much a copy left alone, and why.
+    fn remark(&self, gave: &Value) -> Option<String> {
+        let Step::CopyFiles { replace, .. } = self else {
+            return None;
+        };
+        let skipped = gave["skipped"].as_u64().filter(|n| *n > 0)?;
+        let (files, were) = match skipped {
+            1 => ("1 file", "was"),
+            _ => (&*format!("{skipped} files"), "were"),
+        };
+        Some(match replace {
+            Replace::Different => format!("{files} {were} there already, with the same contents"),
+            Replace::Newer => {
+                format!("{files} {were} not copied: the one there is as new or newer")
+            }
+        })
+    }
+    /// Whether what the step gave is all an item of a loop needs to keep.
+    fn stands_alone(&self) -> bool {
+        !self.leads() && !matches!(self, Step::Response { .. })
+    }
+    /// Every text the step fills in before it does its work.
+    fn texts(&self) -> Vec<&str> {
+        fn within<'v>(value: &'v Value, out: &mut Vec<&'v str>) {
+            match value {
+                Value::String(text) => out.push(text),
+                Value::Array(list) => list.iter().for_each(|v| within(v, out)),
+                Value::Object(map) => map.values().for_each(|v| within(v, out)),
+                _ => {}
+            }
+        }
+        let mut out = vec![];
+        match self {
+            Step::Agent {
+                instructions,
+                prompt,
+                ..
+            } => out.extend([instructions.as_str(), prompt]),
+            Step::Decide {
+                question, input, ..
+            } => out.extend([question.as_str(), input]),
+            Step::Search { query, .. } => out.push(query),
+            Step::Http {
+                url, headers, body, ..
+            } => {
+                out.push(url);
+                out.extend(headers.values().map(String::as_str));
+                if let Some(body) = body {
+                    within(body, &mut out);
+                }
+            }
+            Step::CopyFiles { from, to, into, .. } => {
+                within(from, &mut out);
+                within(to, &mut out);
+                out.push(into);
+            }
+            Step::ListFolder { folder, ending, .. } => {
+                within(folder, &mut out);
+                out.push(ending);
+            }
+            Step::ReadFile { file, .. } => within(file, &mut out),
+            Step::WriteFile {
+                folder,
+                name,
+                content,
+                ..
+            } => {
+                within(folder, &mut out);
+                out.extend([name.as_str(), content]);
+            }
+            Step::Response { value, .. } => within(value, &mut out),
+            // A rule compares one value at a time; code sees the whole run.
+            Step::If { .. } | Step::ForEach { .. } | Step::Code { .. } => {}
+        }
+        out
+    }
     /// The step lists this step holds.
-    fn children(&self) -> Vec<&[Step]> {
+    pub(super) fn children(&self) -> Vec<&[Step]> {
         match self {
             Step::Decide {
                 paths, otherwise, ..
@@ -607,64 +721,93 @@ pub fn inputs(definition: &Definition, given: &Value) -> Result<Value, String> {
 
 // ---- References ----
 
-/// The value at a dotted path such as `steps.search.0.content`, or null.
-pub fn lookup(view: &Value, path: &str) -> Value {
-    let mut at = view;
-    for part in path.trim().split('.') {
+/// The value below this one at a dotted path such as `0.content`.
+fn walk<'v, 'p>(value: &'v Value, path: impl Iterator<Item = &'p str>) -> Option<&'v Value> {
+    let mut at = value;
+    for part in path {
         at = match at {
-            Value::Object(m) => match m.get(part) {
-                Some(v) => v,
-                None => return Value::Null,
-            },
-            Value::Array(a) => match part.parse::<usize>().ok().and_then(|i| a.get(i)) {
-                Some(v) => v,
-                None => return Value::Null,
-            },
-            _ => return Value::Null,
+            Value::Object(m) => m.get(part)?,
+            Value::Array(a) => a.get(part.parse::<usize>().ok()?)?,
+            _ => return None,
         };
     }
-    at.clone()
+    Some(at)
 }
-fn as_text(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Null => String::new(),
-        other => other.to_string(),
+
+/// What a step's references read.
+pub trait View {
+    /// The value at a dotted path such as `steps.search.0.content`, or null.
+    fn look(&self, path: &str) -> Cow<'_, Value>;
+    /// About how much memory a copy of that value takes.
+    fn weight(&self, path: &str) -> usize {
+        weigh(&self.look(path))
     }
 }
-/// A string with its references filled in: a lone reference keeps its value.
-pub fn fill(text: &str, view: &Value) -> Value {
-    let trimmed = text.trim();
-    if let Some(inner) = trimmed
+
+/// A text's parts: as it stands, or a reference's path.
+pub(super) enum Piece<'t> {
+    Text(&'t str),
+    Reference(&'t str),
+}
+pub(super) fn pieces(text: &str) -> Vec<Piece<'_>> {
+    let mut out = vec![];
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        let Some(end) = rest[start + 2..].find("}}") else {
+            break;
+        };
+        out.push(Piece::Text(&rest[..start]));
+        out.push(Piece::Reference(&rest[start + 2..start + 2 + end]));
+        rest = &rest[start + 2 + end + 2..];
+    }
+    out.push(Piece::Text(rest));
+    out
+}
+/// The path of a text that is only a reference.
+pub(super) fn lone(text: &str) -> Option<&str> {
+    text.trim()
         .strip_prefix("{{")
         .and_then(|s| s.strip_suffix("}}"))
         .filter(|s| !s.contains("{{") && !s.contains("}}"))
-    {
-        return lookup(view, inner);
-    }
-    Value::String(fill_text(text, view))
+        .map(str::trim)
 }
-pub fn fill_text(text: &str, view: &Value) -> String {
+
+fn as_text(v: &Value) -> Cow<'_, str> {
+    match v {
+        Value::String(s) => Cow::Borrowed(s),
+        Value::Null => Cow::Borrowed(""),
+        other => Cow::Owned(other.to_string()),
+    }
+}
+/// A string with its references filled in: a lone reference keeps its value.
+pub fn fill(text: &str, view: &impl View) -> Value {
+    match lone(text) {
+        Some(path) => view.look(path).into_owned(),
+        None => Value::String(fill_text(text, view)),
+    }
+}
+pub fn fill_text(text: &str, view: &impl View) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
-        match rest[start + 2..].find("}}") {
-            Some(end) => {
-                out.push_str(&as_text(&lookup(view, &rest[start + 2..start + 2 + end])));
-                rest = &rest[start + 2 + end + 2..];
-            }
-            None => {
-                out.push_str(&rest[start..]);
-                rest = "";
-            }
+    for piece in pieces(text) {
+        match piece {
+            Piece::Text(text) => out.push_str(text),
+            Piece::Reference(path) => out.push_str(&as_text(&view.look(path))),
         }
     }
-    out.push_str(rest);
     out
 }
+/// About how much a text takes once its references are filled in.
+fn filled_weight(text: &str, view: &impl View) -> usize {
+    pieces(text)
+        .iter()
+        .map(|piece| match piece {
+            Piece::Text(text) => text.len(),
+            Piece::Reference(path) => view.weight(path),
+        })
+        .sum()
+}
 /// Any JSON with its strings filled in.
-pub fn fill_value(value: &Value, view: &Value) -> Value {
+pub fn fill_value(value: &Value, view: &impl View) -> Value {
     match value {
         Value::String(s) => fill(s, view),
         Value::Array(a) => Value::Array(a.iter().map(|v| fill_value(v, view)).collect()),
@@ -720,24 +863,111 @@ pub fn test(value: &Value, test: Test, to: &str) -> bool {
 
 // ---- Running ----
 
-/// What the steps so far have made, as a step sees it.
+/// A value inside something held, without a copy of it.
+#[derive(Clone)]
+struct Part {
+    of: Arc<Held>,
+    path: Vec<String>,
+}
+impl Part {
+    fn get(&self) -> &Value {
+        walk(&self.of.value, self.path.iter().map(String::as_str)).unwrap_or(&Value::Null)
+    }
+    fn below<'p>(&self, path: impl Iterator<Item = &'p str>) -> Self {
+        let mut part = self.clone();
+        part.path.extend(path.map(str::to_owned));
+        part
+    }
+}
+
+/// What the steps so far have made, as a step sees it. Copies share what is in it.
 #[derive(Clone)]
 struct Scope {
-    inputs: Value,
-    steps: Map<String, Value>,
-    item: Value,
-    index: Value,
+    inputs: Arc<Held>,
+    steps: BTreeMap<String, Arc<Held>>,
+    /// The item of the loop these steps are in, and its number.
+    item: Option<Part>,
+    index: Option<usize>,
     /// Where in the run these steps are, such as "each[3]/", ahead of a step's id.
     at: String,
 }
 impl Scope {
-    fn view(&self) -> Value {
-        json!({"inputs": self.inputs, "steps": self.steps, "item": self.item, "index": self.index})
+    /// The value a reference names, shared rather than copied; none for all the steps
+    /// together, the index and what is not there.
+    fn part(&self, path: &str) -> Option<Part> {
+        let mut path = path.trim().split('.');
+        match path.next()? {
+            "inputs" => Some(Part {
+                of: self.inputs.clone(),
+                path: path.map(str::to_owned).collect(),
+            }),
+            "steps" => Some(Part {
+                of: self.steps.get(path.next()?)?.clone(),
+                path: path.map(str::to_owned).collect(),
+            }),
+            "item" => Some(self.item.as_ref()?.below(path)),
+            _ => None,
+        }
+    }
+    /// About how much everything a step can see takes.
+    fn bytes(&self) -> usize {
+        self.inputs.bytes()
+            + self.steps.values().map(|s| s.bytes()).sum::<usize>()
+            + self.item.as_ref().map_or(0, |i| weigh(i.get()))
     }
 }
+impl View for Scope {
+    fn look(&self, path: &str) -> Cow<'_, Value> {
+        let mut path = path.trim().split('.');
+        let found = match path.next().unwrap_or_default() {
+            "inputs" => walk(&self.inputs.value, path),
+            "steps" => match path.next() {
+                Some(id) => self.steps.get(id).and_then(|s| walk(&s.value, path)),
+                None => {
+                    let all = self.steps.iter();
+                    return Cow::Owned(all.map(|(id, s)| (id.clone(), s.value.clone())).collect());
+                }
+            },
+            "item" => self.item.as_ref().and_then(|i| walk(i.get(), path)),
+            "index" if path.next().is_none() => return Cow::Owned(json!(self.index)),
+            _ => None,
+        };
+        found.map_or(Cow::Owned(Value::Null), Cow::Borrowed)
+    }
+    fn weight(&self, path: &str) -> usize {
+        match path.trim() {
+            "steps" => self.steps.values().map(|s| s.bytes()).sum(),
+            path => weigh(&self.look(path)),
+        }
+    }
+}
+/// As a step's code gets it.
+impl Serialize for Scope {
+    fn serialize<S: serde::Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
+        struct Steps<'a>(&'a BTreeMap<String, Arc<Held>>);
+        impl Serialize for Steps<'_> {
+            fn serialize<S: serde::Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
+                out.collect_map(self.0.iter().map(|(id, s)| (id, &s.value)))
+            }
+        }
+        let mut map = out.serialize_map(Some(4))?;
+        map.serialize_entry("inputs", &self.inputs.value)?;
+        map.serialize_entry("steps", &Steps(&self.steps))?;
+        map.serialize_entry("item", &self.item.as_ref().map(Part::get))?;
+        map.serialize_entry("index", &self.index)?;
+        map.end()
+    }
+}
+
 enum Flow {
+    Next(Arc<Held>),
+    Respond(Arc<Held>),
+}
+/// What one step came to: something new, or how the steps inside it went.
+enum Gave {
     Next(Value),
     Respond(Value),
+    Went(Flow),
 }
 
 pub struct Run<'a> {
@@ -749,23 +979,72 @@ pub struct Run<'a> {
     pub trace: Mutex<Vec<Value>>,
     /// Steps taken so far.
     pub taken: AtomicUsize,
+    /// How much of what its steps gave the run holds.
+    pub room: Room,
     /// Set for a run that lasts: where it keeps what its steps gave.
     pub hold: Option<Hold>,
+    /// Set for a call with a key: the only folders on Globus its steps work in.
+    pub within: Option<Vec<Spot>>,
 }
 
 impl Run<'_> {
     /// Runs the app: what its Response returned, or, with none, the last step's output.
-    pub async fn go(&self, definition: &Definition, inputs: Value) -> Result<Value, String> {
+    pub async fn go(&self, definition: &Definition, inputs: Value) -> Result<Arc<Held>, String> {
+        let bytes = weigh(&inputs);
         let mut scope = Scope {
-            inputs,
-            steps: Map::new(),
-            item: Value::Null,
-            index: Value::Null,
+            inputs: match self.room.keep(bytes) {
+                Ok(share) => Held::new(inputs, share),
+                // The request's size has bounded them already.
+                Err(_) => Held::free(inputs),
+            },
+            steps: BTreeMap::new(),
+            item: None,
+            index: None,
             at: String::new(),
         };
         match self.steps(&definition.steps, &mut scope).await? {
             Flow::Next(v) | Flow::Respond(v) => Ok(v),
         }
+    }
+
+    /// Room to keep or to send something, waiting for other runs' when this one lasts.
+    async fn make_room(
+        &self,
+        step: &Step,
+        take: impl Fn(&Room) -> Result<Share, Full> + Send,
+    ) -> Result<Share, String> {
+        let mut since: Option<Instant> = None;
+        loop {
+            match take(&self.room) {
+                Ok(share) => {
+                    if since.is_some() {
+                        self.on(step, json!({})).await;
+                    }
+                    return Ok(share);
+                }
+                Err(Full::Run) => {
+                    return Err(format!(
+                        "what the steps gave comes to more than {} MB, the most a run holds at once. Give it fewer or smaller files, or let the steps of a For each pass on only what the later ones need",
+                        room::RUN_BYTES / (1024 * 1024)
+                    ))
+                }
+                Err(Full::Replica) => {
+                    if self.hold.is_none()
+                        || since.get_or_insert_with(Instant::now).elapsed() >= ROOM_WAIT
+                    {
+                        return Err("the runs of apps under way hold as much as Chat gives them. Try again shortly".into());
+                    }
+                    let waiting = "other runs hold as much as Chat gives them";
+                    self.on(step, json!({"waiting": waiting})).await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
+    }
+    async fn keep(&self, step: &Step, value: Value) -> Result<Arc<Held>, String> {
+        let bytes = weigh(&value);
+        let share = self.make_room(step, |room| room.keep(bytes)).await?;
+        Ok(Held::new(value, share))
     }
 
     /// One list of steps. A Response, however deep in branches, ends the list it is in
@@ -777,41 +1056,39 @@ impl Run<'_> {
         scope: &'s mut Scope,
     ) -> BoxFuture<'s, Result<Flow, String>> {
         Box::pin(async move {
-            let mut last = Value::Null;
+            let mut last = Held::free(Value::Null);
             for step in list {
                 if self.taken.fetch_add(1, Ordering::Relaxed) >= MAX_RUN_STEPS {
                     return Err(format!("The run took more than {MAX_RUN_STEPS} steps"));
                 }
                 let place = format!("{}{}", scope.at, step.id());
+                let started = Instant::now();
+                let named = |e: String| format!("{}: {e}", step.name());
                 // Finished before the run was taken up again.
-                if let Some(value) = self.hold.as_ref().and_then(|h| h.output(&place)) {
+                if let Some(value) = self.kept(&place).await? {
+                    let value = self.keep(step, value).await.map_err(named)?;
                     scope.steps.insert(step.id().to_owned(), value.clone());
                     last = value;
                     continue;
                 }
-                let started = Instant::now();
                 let outcome = self.step(step, scope).await;
                 let ms = started.elapsed().as_millis() as u64;
                 let (flow, path) = match outcome {
                     Ok(done) => done,
                     Err(e) => {
                         self.note(step, &place, ms, Err(&e), None);
-                        let name = if step.title().is_empty() {
-                            step.id()
-                        } else {
-                            step.title()
-                        };
-                        return Err(format!("{name}: {e}"));
+                        return Err(named(e));
                     }
                 };
                 let value = match &flow {
                     Flow::Next(v) | Flow::Respond(v) => v.clone(),
                 };
-                let entry = self.note(step, &place, ms, Ok(&value), path);
+                let entry = self.note(step, &place, ms, Ok(&value.value), path);
                 if let Some(hold) = &self.hold {
                     // A Response ends its list anyway, and works out the same again.
-                    let output = (!step.leads() && matches!(flow, Flow::Next(_))).then_some(&value);
-                    hold.finished(&place, output, entry).await?;
+                    let output =
+                        (!step.leads() && matches!(flow, Flow::Next(_))).then_some(&value.value);
+                    hold.finished(&place, output, entry.as_ref()).await?;
                 }
                 scope.steps.insert(step.id().to_owned(), value.clone());
                 match flow {
@@ -823,6 +1100,15 @@ impl Run<'_> {
         })
     }
 
+    /// What was kept at a place before the run was taken up again.
+    async fn kept(&self, place: &str) -> Result<Option<Value>, String> {
+        match &self.hold {
+            Some(hold) => hold.output(place).await,
+            None => Ok(None),
+        }
+    }
+
+    /// A step's line for the trace, or nothing when the trace has it or is full.
     fn note(
         &self,
         step: &Step,
@@ -830,22 +1116,26 @@ impl Run<'_> {
         ms: u64,
         result: Result<&Value, &String>,
         path: Option<String>,
-    ) -> Value {
+    ) -> Option<Value> {
+        // A branch walked again after a restart has its line already.
+        if self.hold.as_ref().is_some_and(|h| h.noted(place)) {
+            return None;
+        }
+        // A long run keeps its first steps, and the few that failed after them.
+        let most = MAX_TRACE + if result.is_err() { 20 } else { 0 };
+        let mut trace = self.trace.lock().unwrap_or_else(|e| e.into_inner());
+        if trace.len() >= most {
+            return None;
+        }
         let mut entry =
             json!({"id": step.id(), "type": step.kind(), "title": step.title(), "ms": ms});
         match result {
             Ok(v) => {
-                let text = v.to_string();
                 entry["ok"] = json!(true);
-                entry["output"] = json!(if text.len() > PREVIEW_BYTES {
-                    let cut = (0..=PREVIEW_BYTES)
-                        .rev()
-                        .find(|i| text.is_char_boundary(*i))
-                        .unwrap_or(0);
-                    format!("{}…", &text[..cut])
-                } else {
-                    text
-                });
+                entry["output"] = json!(preview(v, PREVIEW_BYTES));
+                if let Some(note) = step.remark(v) {
+                    entry["note"] = json!(note);
+                }
             }
             Err(e) => {
                 entry["ok"] = json!(false);
@@ -855,28 +1145,14 @@ impl Run<'_> {
         if let Some(path) = path {
             entry["path"] = json!(path);
         }
-        // A branch walked again after a restart has its line already.
-        if self.hold.as_ref().is_some_and(|h| h.noted(place)) {
-            return entry;
-        }
-        if let Ok(mut trace) = self.trace.lock() {
-            // A long run keeps its first steps, and the few that failed after them.
-            if trace.len() < MAX_TRACE || (result.is_err() && trace.len() < MAX_TRACE + 20) {
-                trace.push(entry.clone());
-            }
-        }
-        entry
+        trace.push(entry.clone());
+        Some(entry)
     }
 
     /// Says on a run that lasts which step it is on.
     async fn on(&self, step: &Step, more: Value) {
         if let Some(hold) = &self.hold {
-            let title = if step.title().is_empty() {
-                step.id()
-            } else {
-                step.title()
-            };
-            let mut now = json!({"id": step.id(), "type": step.kind(), "title": title});
+            let mut now = json!({"id": step.id(), "type": step.kind(), "title": step.name()});
             for (key, value) in more.as_object().into_iter().flatten() {
                 now[key] = value.clone();
             }
@@ -894,37 +1170,60 @@ impl Run<'_> {
             return choose.await;
         };
         let place = format!("{place}#path");
-        if let Some(kept) = hold.output(&place) {
+        if let Some(kept) = hold.output(&place).await? {
             return Ok(kept.as_u64().map(|i| i as usize));
         }
         let chosen = choose.await?;
         // A number, or false for Otherwise: null would read as nothing kept.
         let kept = chosen.map_or(json!(false), |i| json!(i));
-        hold.finished(&place, Some(&kept), Value::Null).await?;
+        hold.finished(&place, Some(&kept), None).await?;
         Ok(chosen)
+    }
+
+    /// Refuses a place outside the folders of the key a call was made with, wherever the
+    /// place came from: an input, an earlier step or the step itself.
+    fn reaches(&self, spot: &Spot) -> Result<(), String> {
+        match &self.within {
+            Some(folders) => spot.inside(folders),
+            None => Ok(()),
+        }
     }
 
     /// Runs a Globus step. A run that lasts follows a copy for as long as it takes,
     /// waits for the person when Globus needs them, and tries again while Globus does
     /// not answer; any other run says at once what is in the way.
-    async fn globus(&self, step: &Step, place: &str, view: &Value) -> Result<Value, String> {
+    async fn globus(&self, step: &Step, place: &str, view: &Scope) -> Result<Value, String> {
         let connections = self
             .state
             .connections
             .as_ref()
             .ok_or("Globus is not set up on this server")?;
         let copy = match step {
-            Step::CopyFiles { from, to, into, .. } => Some(Copy::read(
+            Step::CopyFiles {
+                from,
+                to,
+                into,
+                replace,
+                ..
+            } => Some(Copy::read(
                 &fill_value(from, view),
                 &fill_value(to, view),
                 &fill_text(into, view),
                 step.title(),
+                replace.sync(),
             )?),
             _ => None,
         };
+        if self.within.as_ref().is_some_and(Vec::is_empty) {
+            return Err(
+                "this key does not work on Globus. Make one with the folders it may use".into(),
+            );
+        }
         let mut pause = LOOK_FIRST;
         let mut needed: Option<Instant> = None;
         let mut silent: Option<Instant> = None;
+        // Whether the run's page says that the copy waits for the person.
+        let mut paused = false;
         self.on(step, json!({})).await;
         loop {
             // A client of its own each time, so a sign-in renewed meanwhile is used.
@@ -934,13 +1233,23 @@ impl Run<'_> {
                         let Some(hold) = &self.hold else {
                             return Err("Copying files works in a run started from the app's page or its Try panel, which can wait for it".into());
                         };
-                        match client.copy(hold.run, place, copy).await {
+                        match client.copy(hold.holder(), place, copy).await {
                             Ok(Copied::Done(value)) => Ok(value),
                             Ok(Copied::Going(task)) => {
-                                if needed.take().or(silent.take()).is_some() {
+                                if needed.take().or(silent.take()).is_some() || paused {
+                                    paused = false;
                                     self.on(step, json!({})).await;
                                 }
                                 client.pause(&task, pause).await;
+                                pause = (pause * 2).min(LOOK_LONGEST);
+                                continue;
+                            }
+                            // On a timer alone: Globus says nothing when the person has
+                            // acted, and a wake would only bring the same answer.
+                            Ok(Copied::Paused(why)) => {
+                                (needed, silent, paused) = (None, None, true);
+                                self.on(step, json!({"paused": why})).await;
+                                tokio::time::sleep(pause).await;
                                 pause = (pause * 2).min(LOOK_LONGEST);
                                 continue;
                             }
@@ -949,12 +1258,14 @@ impl Run<'_> {
                     }
                     (Step::ListFolder { folder, ending, .. }, _) => {
                         let folder = Spot::folder(&fill_value(folder, view))?;
+                        self.reaches(&folder)?;
                         client
                             .entries(&folder, fill_text(ending, view).trim())
                             .await
                     }
                     (Step::ReadFile { file, .. }, _) => {
                         let file = Spot::read(&fill_value(file, view))?;
+                        self.reaches(&file)?;
                         client.contents(&file).await
                     }
                     (
@@ -969,7 +1280,14 @@ impl Run<'_> {
                     ) => {
                         let folder = Spot::folder(&fill_value(folder, view))?;
                         let (name, content) = (fill_text(name, view), fill_text(content, view));
-                        client.save(&folder, &name, &content, *overwrite).await
+                        self.reaches(&Spot {
+                            path: folder.below(&name)?,
+                            collection: folder.collection.clone(),
+                        })?;
+                        let lasts = self.hold.is_some();
+                        client
+                            .save(&folder, &name, &content, *overwrite, lasts)
+                            .await
                     }
                     _ => return Err("This is not a Globus step".into()),
                 },
@@ -1003,8 +1321,30 @@ impl Run<'_> {
 
     /// One step: its flow, and for a branch the path that ran.
     async fn step(&self, step: &Step, scope: &mut Scope) -> Result<(Flow, Option<String>), String> {
-        let view = scope.view();
-        let next = |v: Value| Ok((Flow::Next(v), None));
+        let (gave, path) = self.work(step, scope).await?;
+        let flow = match gave {
+            Gave::Next(value) => Flow::Next(self.keep(step, value).await?),
+            Gave::Respond(value) => Flow::Respond(self.keep(step, value).await?),
+            Gave::Went(flow) => flow,
+        };
+        Ok((flow, path))
+    }
+
+    async fn work(&self, step: &Step, scope: &mut Scope) -> Result<(Gave, Option<String>), String> {
+        // Weighed before it is made: a text can name something large many times over.
+        let taking: usize = match step {
+            Step::Code { .. } => scope.bytes(),
+            _ => step.texts().iter().map(|t| filled_weight(t, scope)).sum(),
+        };
+        if taking > room::RUN_BYTES {
+            return Err(format!(
+                "it takes in more than {} MB at once",
+                room::RUN_BYTES / (1024 * 1024)
+            ));
+        }
+        // Once as the step reads it, and once as it is sent.
+        let sending = self.make_room(step, |room| room.lend(2 * taking)).await?;
+        let next = |v: Value| Ok((Gave::Next(v), None));
         let place = format!("{}{}", scope.at, step.id());
         if matches!(
             step,
@@ -1013,7 +1353,7 @@ impl Run<'_> {
             self.on(step, json!({})).await;
         }
         match step {
-            step if step.globus() => next(self.globus(step, &place, &view).await?),
+            step if step.globus() => next(self.globus(step, &place, scope).await?),
             Step::Agent {
                 model,
                 instructions,
@@ -1021,23 +1361,27 @@ impl Run<'_> {
                 json,
                 ..
             } => {
+                // Moved into place: the macro would copy a long text once more each time.
+                let message = |role: &str, text: String| {
+                    let mut message = json!({"role": role});
+                    message["content"] = Value::String(text);
+                    message
+                };
                 let mut messages = vec![];
-                let system = fill_text(instructions, &view);
+                let system = fill_text(instructions, scope);
                 if !system.trim().is_empty() {
-                    messages.push(json!({"role": "system", "content": system}));
+                    messages.push(message("system", system));
                 }
-                messages.push(json!({"role": "user", "content": fill_text(prompt, &view)}));
+                messages.push(message("user", fill_text(prompt, scope)));
+                let mut body = json!({"model": model, "stream": false});
+                body["messages"] = Value::Array(messages);
                 let gateway = self
                     .state
                     .gateway
                     .as_ref()
                     .ok_or("No gateway is connected")?;
                 let reply = gateway
-                    .complete(
-                        &self.user,
-                        &json!({"model": model, "messages": messages, "stream": false}),
-                        MODEL_TIMEOUT,
-                    )
+                    .complete(&self.user, &body, MODEL_TIMEOUT)
                     .await
                     .map_err(|e| e.1)?;
                 let text = reply["choices"][0]["message"]["content"]
@@ -1079,10 +1423,10 @@ impl Run<'_> {
                 let ask = if question.trim().is_empty() {
                     "Which of these fits best?".to_owned()
                 } else {
-                    fill_text(question, &view)
+                    fill_text(question, scope)
                 };
                 let body = json!({
-                    "state": {"input": fill_text(input, &view)},
+                    "state": {"input": fill_text(input, scope)},
                     "questions": {"path": {"type": "choice", "instructions": ask, "criteria": criteria}},
                     "model": model,
                     "on_no_answer": "low_confidence",
@@ -1108,8 +1452,9 @@ impl Run<'_> {
                     Some(p) => (p.name.clone(), &p.steps),
                     None => ("Otherwise".to_owned(), otherwise),
                 };
+                drop(sending);
                 let flow = self.steps(list, scope).await?;
-                Ok((flow, Some(name)))
+                Ok((Gave::Went(flow), Some(name)))
             }
             Step::If {
                 paths, otherwise, ..
@@ -1121,13 +1466,19 @@ impl Run<'_> {
                             for rule in &p.when {
                                 let holds = match (&rule.code, &rule.value, rule.test) {
                                     (Some(code), _, _) => {
-                                        code::holds(code.clone(), view.clone()).await?
+                                        let _sending = self
+                                            .make_room(step, |room| room.lend(2 * scope.bytes()))
+                                            .await?;
+                                        code::holds(code.clone(), scope.clone()).await?
                                     }
-                                    (None, Some(value), Some(t)) => test(
-                                        &fill(value, &view),
-                                        t,
-                                        &fill_text(rule.to.as_deref().unwrap_or_default(), &view),
-                                    ),
+                                    (None, Some(value), Some(t)) => {
+                                        let value = match lone(value) {
+                                            Some(path) => scope.look(path),
+                                            None => Cow::Owned(fill(value, scope)),
+                                        };
+                                        let to = rule.to.as_deref().unwrap_or_default();
+                                        test(&value, t, &fill_text(to, scope))
+                                    }
                                     _ => false,
                                 };
                                 if !holds {
@@ -1144,8 +1495,9 @@ impl Run<'_> {
                     Some(i) if i < paths.len() => (format!("Path {}", i + 1), &paths[i].steps),
                     _ => ("Otherwise".to_owned(), otherwise),
                 };
+                drop(sending);
                 let flow = self.steps(list, scope).await?;
-                Ok((flow, Some(name)))
+                Ok((Gave::Went(flow), Some(name)))
             }
             Step::ForEach {
                 items,
@@ -1153,35 +1505,53 @@ impl Run<'_> {
                 concurrency,
                 ..
             } => {
-                let list = match fill(items, &view) {
-                    Value::Array(a) => a,
-                    Value::Null => vec![],
-                    _ => return Err("its items aren't a list".into()),
+                drop(sending);
+                let not_a_list = || "its items aren't a list".to_owned();
+                let path = lone(items).ok_or_else(not_a_list)?;
+                let list = match scope.part(path) {
+                    Some(list) => list,
+                    // Every step's output together is not a list; what is not there is
+                    // an empty one.
+                    None if path == "steps" => return Err(not_a_list()),
+                    None => Part {
+                        of: Held::free(Value::Null),
+                        path: vec![],
+                    },
                 };
-                if list.len() > MAX_ITEMS {
-                    return Err(format!(
-                        "it got {} items; the most is {MAX_ITEMS}",
-                        list.len()
-                    ));
+                let count = match list.get() {
+                    Value::Array(a) => a.len(),
+                    Value::Null => 0,
+                    _ => return Err(not_a_list()),
+                };
+                if count > MAX_ITEMS {
+                    return Err(format!("it got {count} items; the most is {MAX_ITEMS}"));
                 }
-                let base = scope.clone();
+                // An item of one plain step has kept its result with that step.
+                let keeps = !matches!(steps.as_slice(), [one] if one.stands_alone());
+                let (base, list, place) = (&*scope, &list, &place);
                 // The first item to fail ends the loop; the items after it are not run.
-                let results: Vec<Value> = stream::iter(list.into_iter().enumerate())
-                    .map(|(i, item)| {
-                        let mut each = base.clone();
-                        each.item = item;
-                        each.index = json!(i);
-                        each.at = format!("{place}[{i}]/");
-                        async move {
-                            match self.steps(steps, &mut each).await? {
-                                Flow::Next(v) | Flow::Respond(v) => Ok::<_, String>(v),
-                            }
+                let results: Vec<Arc<Held>> = stream::iter(0..count)
+                    .map(|i| async move {
+                        let here = format!("{place}[{i}]");
+                        if let Some(value) = self.kept(&here).await? {
+                            return self.keep(step, value).await;
                         }
+                        let mut each = base.clone();
+                        each.item = Some(list.below([i.to_string().as_str()].into_iter()));
+                        each.index = Some(i);
+                        each.at = format!("{here}/");
+                        let result = match self.steps(steps, &mut each).await? {
+                            Flow::Next(v) | Flow::Respond(v) => v,
+                        };
+                        if let Some(hold) = self.hold.as_ref().filter(|_| keeps) {
+                            hold.item(&here, &result.value).await?;
+                        }
+                        Ok::<_, String>(result)
                     })
                     .buffered(concurrency.unwrap_or(4) as usize)
                     .try_collect()
                     .await?;
-                next(Value::Array(results))
+                Ok((Gave::Went(Flow::Next(Held::list(results))), None))
             }
             Step::Search {
                 collections,
@@ -1209,7 +1579,7 @@ impl Run<'_> {
                         gateway,
                         &self.user,
                         from,
-                        &fill_text(query, &view),
+                        &fill_text(query, scope),
                         limit.unwrap_or(8) as usize,
                     )
                     .await
@@ -1227,16 +1597,16 @@ impl Run<'_> {
                 body,
                 ..
             } => {
-                let url = crate::connections::mcp::check_url(&fill_text(url, &view), false)?;
+                let url = crate::connections::mcp::check_url(&fill_text(url, scope), false)?;
                 let client = crate::connections::mcp::client(false, None)
                     .map_err(|_| "Couldn't make the request".to_string())?;
                 let method = reqwest::Method::from_bytes(method.as_bytes())
                     .map_err(|_| "Unknown method".to_string())?;
                 let mut request = client.request(method, url).timeout(HTTP_TIMEOUT);
                 for (k, v) in headers {
-                    request = request.header(k.as_str(), fill_text(v, &view));
+                    request = request.header(k.as_str(), fill_text(v, scope));
                 }
-                request = match body.as_ref().map(|b| fill_value(b, &view)) {
+                request = match body.as_ref().map(|b| fill_value(b, scope)) {
                     None | Some(Value::Null) => request,
                     Some(Value::String(s)) => request.body(s),
                     Some(other) => request.json(&other),
@@ -1273,8 +1643,8 @@ impl Run<'_> {
                 };
                 next(json!({"status": status, "body": body}))
             }
-            Step::Code { code, .. } => next(code::run(code.clone(), view).await?),
-            Step::Response { value, .. } => Ok((Flow::Respond(fill_value(value, &view)), None)),
+            Step::Code { code, .. } => next(code::run(code.clone(), scope.clone()).await?),
+            Step::Response { value, .. } => Ok((Gave::Respond(fill_value(value, scope)), None)),
             _ => Err("This step cannot run".into()),
         }
     }
@@ -1283,6 +1653,12 @@ impl Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl View for Value {
+        fn look(&self, path: &str) -> Cow<'_, Value> {
+            walk(self, path.trim().split('.')).map_or(Cow::Owned(Value::Null), Cow::Borrowed)
+        }
+    }
 
     #[test]
     fn references_take_the_value_alone_and_text_inside_a_sentence() {

@@ -47,6 +47,9 @@ const EARLY: i64 = 60;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Revocations asked of Globus at the same time.
 const REVOKING: usize = 8;
+/// How long disconnecting waits for Globus to take the tokens back. Someone may hold
+/// hundreds, and the page gives up on an answer after 30 seconds.
+const REVOKE_WAIT: Duration = Duration::from_secs(10);
 /// The most Chat reads of one Globus Auth answer.
 const AUTH_BODY: usize = 1024 * 1024;
 /// Where a person lands after Globus when nothing else is asked.
@@ -597,7 +600,11 @@ impl Connections {
         .fetch_optional(&self.pool)
         .await
         .ok()??;
-        self.unseal(&credential_aad(connection, user), &sealed)
+        self.globus_opened(connection, user, &sealed)
+    }
+
+    fn globus_opened(&self, connection: Uuid, user: Uuid, sealed: &[u8]) -> Option<Tokens> {
+        self.unseal(&credential_aad(connection, user), sealed)
             .and_then(|t| serde_json::from_str(&t).ok())
     }
 
@@ -1426,9 +1433,10 @@ async fn save(
     Ok(true)
 }
 
-/// Disconnects the person's Globus account: their tokens are revoked at Globus and
-/// deleted. They are deleted even when Globus cannot be reached; the answer says
-/// whether Globus took the revocation.
+/// Disconnects the person's Globus account: their tokens are deleted, then revoked at
+/// Globus. They are deleted even when Globus cannot be reached; the answer says whether
+/// Globus took them all back within `REVOKE_WAIT`. Revoking goes on after that, also
+/// when the page has gone.
 async fn disconnect(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -1445,15 +1453,27 @@ async fn disconnect(
         .bind(user.id)
         .execute(&connections.pool)
         .await?;
-    let revoked = match connections.globus_saved(app.connection, user.id).await {
-        Some(tokens) => connections.globus_revoke(&app, &tokens).await,
+    let sealed: Option<Vec<u8>> = sqlx::query_scalar(
+        "DELETE FROM connection_credentials WHERE connection_id=$1 AND user_id=$2 RETURNING token",
+    )
+    .bind(app.connection)
+    .bind(user.id)
+    .fetch_optional(&connections.pool)
+    .await?;
+    let held =
+        sealed.and_then(|sealed| connections.globus_opened(app.connection, user.id, &sealed));
+    let revoked = match held {
+        Some(tokens) => {
+            let connections = connections.clone();
+            let revoking =
+                tokio::spawn(async move { connections.globus_revoke(&app, &tokens).await });
+            matches!(
+                tokio::time::timeout(REVOKE_WAIT, revoking).await,
+                Ok(Ok(true))
+            )
+        }
         None => true,
     };
-    sqlx::query("DELETE FROM connection_credentials WHERE connection_id=$1 AND user_id=$2")
-        .bind(app.connection)
-        .bind(user.id)
-        .execute(&connections.pool)
-        .await?;
     let mut answer = view(&s, &connections, &user).await?;
     answer["revoked"] = json!(revoked);
     Ok(Json(answer))

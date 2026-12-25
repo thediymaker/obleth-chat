@@ -31,7 +31,7 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::{FromRow, PgConnection, PgExecutor, PgPool};
+use sqlx::{FromRow, PgExecutor, PgPool};
 use std::{collections::BTreeMap, time::Duration};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -980,12 +980,12 @@ const MIX_MODELS: usize = 8;
 /// the model the chats mostly used, and for the people who used the most tokens against
 /// everyone else. Counts only, and only for groups of at least `MIN_PEOPLE`.
 pub async fn usage_mix(
-    db: &mut PgConnection,
+    lane: &mut crate::operations::Lane,
     start: DateTime<Utc>,
     group: Option<Uuid>,
     model: Option<&str>,
 ) -> Result<Value, sqlx::Error> {
-    if !settings(&mut *db).await?.enabled {
+    if !settings(lane.next().await?).await?.enabled {
         return Ok(json!({"enabled": false}));
     }
     let (sessions, people, tokens): (i64, i64, i64) = sqlx::query_as(&format!(
@@ -995,7 +995,7 @@ pub async fn usage_mix(
     .bind(start)
     .bind(group)
     .bind(model)
-    .fetch_one(&mut *db)
+    .fetch_one(lane.next().await?)
     .await?;
     let mut out = json!({"enabled": true, "sessions": sessions, "people": people, "tokens": tokens, "minPeople": MIN_PEOPLE});
     if group.is_some() && people < MIN_PEOPLE {
@@ -1009,7 +1009,7 @@ pub async fn usage_mix(
     .bind(start)
     .bind(group)
     .bind(model)
-    .fetch_all(&mut *db)
+    .fetch_all(lane.next().await?)
     .await?;
     // Chats and tokens per kind of use.
     type Kinds = BTreeMap<String, (i64, i64)>;
@@ -1053,7 +1053,7 @@ pub async fn usage_mix(
         .bind(group)
         .bind(model)
         .bind(heavy)
-        .fetch_all(&mut *db)
+        .fetch_all(lane.next().await?)
         .await?;
         let side = |top: bool| {
             let rows: Vec<_> = sides.iter().filter(|s| s.0 == top).collect();

@@ -41,7 +41,7 @@ function Account({ view, confirm }: { view: GlobusView; confirm: ReturnType<type
       action: async () => {
         const answer = await api.request<GlobusView>("/api/globus/account", { method: "DELETE" });
         queries.setQueryData(globusKey, answer);
-        toast(answer.revoked === false ? "Disconnected. Globus could not be reached to revoke access; you can revoke it at app.globus.org under Settings › Consents." : "Globus disconnected");
+        toast(answer.revoked === false ? "Disconnected. Globus did not confirm in time that access is revoked; you can revoke it at app.globus.org under Settings › Consents." : "Globus disconnected");
       },
     });
   const toggle = async (on: boolean) => {

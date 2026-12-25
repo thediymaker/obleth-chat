@@ -146,6 +146,8 @@
 {"name": "settings.gradle", "neverRead": false, "protected": true, "shortcut": false},
 {"name": "settings.gradle.kts", "neverRead": false, "protected": true, "shortcut": false},
 {"name": "vite.config.ts", "neverRead": false, "protected": true, "shortcut": false},
+{"name": "vite.config.mts", "neverRead": false, "protected": true, "shortcut": false},
+{"name": "jest.config.cts", "neverRead": false, "protected": true, "shortcut": false},
 {"name": "jest.config.js", "neverRead": false, "protected": true, "shortcut": false},
 {"name": "eslint.config.mjs", "neverRead": false, "protected": true, "shortcut": false},
 {"name": "web/postcss.config.cjs", "neverRead": false, "protected": true, "shortcut": false},

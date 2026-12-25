@@ -1016,20 +1016,24 @@ const OVERVIEW_TIME: Duration = Duration::from_secs(20);
 
 /// A connection for some of an overview's statements, one after another, each stopped by
 /// the database at the overview's deadline.
-struct Lane {
+pub struct Lane {
     tx: Transaction<'static, Postgres>,
     until: Instant,
 }
 impl Lane {
-    async fn open(pool: &PgPool, until: Instant) -> Result<Self, sqlx::Error> {
+    pub async fn open(pool: &PgPool, until: Instant) -> Result<Self, sqlx::Error> {
         let tx = pool.begin().await?;
         Ok(Self { tx, until })
     }
-    /// The connection for the next statement. Zero would mean no limit.
-    async fn next(&mut self) -> Result<&mut PgConnection, sqlx::Error> {
+    /// The connection for one statement: the limit is what is left when this is called, so
+    /// a second statement on the same answer could run past the deadline. Zero would mean
+    /// no limit.
+    pub async fn next(&mut self) -> Result<&mut PgConnection, sqlx::Error> {
         let left = self.until.saturating_duration_since(Instant::now());
-        let left = left.as_millis().max(1);
-        sqlx::query(&format!("SET LOCAL statement_timeout={left}"))
+        // Bound, not written into the statement: each new text would push another
+        // statement out of the connection's cache of prepared ones.
+        sqlx::query("SELECT set_config('statement_timeout',$1,true)")
+            .bind(left.as_millis().max(1).to_string())
             .execute(&mut *self.tx)
             .await?;
         Ok(&mut self.tx)
@@ -1165,12 +1169,12 @@ async fn read_overview(
         async { person_lines(one.next().await?, span, group, model, &ids).await },
         async {
             let today = used_today(two.next().await?, group).await?;
-            let mix = crate::insights::usage_mix(two.next().await?, start, group, model).await?;
+            let mix = crate::insights::usage_mix(&mut two, start, group, model).await?;
             Ok((today, mix))
         }
     )
     .map_err(overview_error)?;
-    let allowances = Allowances::load(one.next().await?, used_today).await?;
+    let allowances = Allowances::load(&mut one, used_today).await?;
     let (model_groups, purpose_groups) = (by_model_of(&cells, span), by_purpose_of(&cells, span));
     let all = all_of(&cells, span);
     let series = series_of(&cells, &active, span);
@@ -1226,7 +1230,7 @@ async fn read_overview(
             Ok(value)
         })
         .collect::<Result<_, ApiError>>()?;
-    let limited = allowances.limited(one.next().await?).await?;
+    let limited = allowances.limited(&mut one).await.map_err(overview_error)?;
     Ok(Json(json!({
         "days": days, "group": group, "model": model, "timezone": "UTC", "quotaBasis": QUOTA_BASIS,
         "start": start, "step": span.step(), "groups": groups.iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>(),
@@ -1407,16 +1411,10 @@ async fn used_today(
 }
 impl Allowances {
     async fn load(
-        db: &mut PgConnection,
+        lane: &mut Lane,
         used_today: Vec<(Uuid, i64, i64, i64)>,
     ) -> Result<Self, ApiError> {
-        let overrides: Vec<(Uuid, Value)> =
-            sqlx::query_as("SELECT user_id,limits FROM user_limit_overrides")
-                .fetch_all(&mut *db)
-                .await?;
-        let defaults: Value = sqlx::query_scalar("SELECT limits FROM site_limits WHERE id=TRUE")
-            .fetch_one(db)
-            .await?;
+        let (overrides, defaults) = Self::saved(lane).await.map_err(overview_error)?;
         let mut all = Self {
             defaults,
             overrides: overrides.into_iter().collect(),
@@ -1444,6 +1442,16 @@ impl Allowances {
         }
         Ok(all)
     }
+    /// Everyone's own limits, and the default ones.
+    async fn saved(lane: &mut Lane) -> Result<(Vec<(Uuid, Value)>, Value), sqlx::Error> {
+        let overrides = sqlx::query_as("SELECT user_id,limits FROM user_limit_overrides")
+            .fetch_all(lane.next().await?)
+            .await?;
+        let defaults = sqlx::query_scalar("SELECT limits FROM site_limits WHERE id=TRUE")
+            .fetch_one(lane.next().await?)
+            .await?;
+        Ok((overrides, defaults))
+    }
     fn limits_of(&self, id: &Uuid) -> Result<Limits, ApiError> {
         resolved(
             self.defaults.clone(),
@@ -1456,10 +1464,10 @@ impl Allowances {
         )
     }
     /// The people at or near a daily limit, by name.
-    async fn limited(&self, db: &mut PgConnection) -> Result<Vec<Value>, ApiError> {
+    async fn limited(&self, lane: &mut Lane) -> Result<Vec<Value>, sqlx::Error> {
         let named: Vec<(Uuid, String, String)> = sqlx::query_as("SELECT id,username,display_name FROM users WHERE id=ANY($1) ORDER BY display_name,username")
             .bind(self.at_limit.iter().chain(&self.near_limit).copied().collect::<Vec<_>>())
-            .fetch_all(db)
+            .fetch_all(lane.next().await?)
             .await?;
         Ok(named
             .into_iter()
@@ -1692,6 +1700,55 @@ mod tests {
         assert!(late.1.contains("Choose a shorter period"), "{}", late.1);
         lock.rollback().await.unwrap();
         assert!(read(5000, 5000).await.unwrap().is_ok());
+        db.close().await;
+    }
+
+    /// Each statement gets only the time still left, so a view made of many slow ones ends
+    /// at its deadline too.
+    #[tokio::test]
+    async fn every_statement_of_an_overview_has_only_the_time_left() {
+        let Some(db) = crate::test_support::Database::new().await else {
+            return;
+        };
+        sqlx::query("UPDATE insights SET enabled=TRUE,model='m'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let mut lock = db.pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE conversation_labels IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let time = Duration::from_secs(20);
+        let mut lane = Lane::open(&db.pool, Instant::now() + time).await.unwrap();
+        let (mix, _) = tokio::join!(
+            crate::insights::usage_mix(&mut lane, Utc::now(), None, None),
+            async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                lock.rollback().await.unwrap();
+            }
+        );
+        assert_eq!(mix.unwrap()["enabled"], true);
+        // What the last of its statements was given, after the first had waited two seconds.
+        let given: i32 = sqlx::query_scalar(
+            "SELECT setting::int FROM pg_settings WHERE name='statement_timeout'",
+        )
+        .fetch_one(&mut *lane.tx)
+        .await
+        .unwrap();
+        assert!((1..=18_000).contains(&given), "{given}");
+
+        // The small reads at the end say what to do as well when no time is left.
+        let mut lock = db.pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE user_limit_overrides IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let mut late = Lane::open(&db.pool, Instant::now()).await.unwrap();
+        let refused = Allowances::load(&mut late, Vec::new()).await.err().unwrap();
+        assert_eq!(refused.0, StatusCode::SERVICE_UNAVAILABLE);
+        lock.rollback().await.unwrap();
+        drop((lane, late));
         db.close().await;
     }
 

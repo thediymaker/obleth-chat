@@ -74,6 +74,8 @@ struct Globus {
     /// Refresh tokens Globus refuses.
     refused: HashSet<String>,
     revoked: Vec<String>,
+    /// How long Globus takes to answer each revocation.
+    slow_revoke: Duration,
     /// Answers the next this many searches with 429.
     throttle: usize,
     /// Loses the answers to this many transfer submissions, taking each.
@@ -182,6 +184,10 @@ async fn globus(
         && form(&body).get("code").map(String::as_str) == Some("code-alice-slow")
     {
         tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
+    if path == "/v2/oauth2/token/revoke" {
+        let slow = stand.lock().unwrap().slow_revoke;
+        tokio::time::sleep(slow).await;
     }
     let mut stand = stand.lock().unwrap();
     stand.requests.push(json!({"method":method,"path":path,"query":query,"authorization":header("authorization"),"body":String::from_utf8_lossy(&body)}));
@@ -2084,6 +2090,34 @@ async fn the_tokens_of_many_collections_are_kept_and_revoked(pool: PgPool) {
     let revoked = f.stand.lock().unwrap().revoked.clone();
     let many = revoked.iter().filter(|t| t.starts_with("many-")).count();
     assert_eq!(many, 2 * MANY);
+}
+
+/// Someone with many tokens is disconnected at once, and all of them are revoked, even
+/// when Globus is slow and the page has gone before it is done.
+#[sqlx::test(migrations = "./migrations")]
+async fn disconnecting_does_not_wait_for_a_slow_globus_to_forget_the_tokens(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    let ada = person(&f, &admin, "ada").await;
+    connect(&f, &ada, "code-alice-many").await;
+    f.stand.lock().unwrap().slow_revoke = Duration::from_millis(100);
+    let gone = call(&f.app, "DELETE", "/api/globus/account", Value::Null, &ada);
+    let left = tokio::time::timeout(Duration::from_secs(2), gone).await;
+    assert!(left.is_err(), "400 tokens took less than two seconds");
+    let (_, now) = call(&f.app, "GET", "/api/globus", Value::Null, &ada).await;
+    assert_eq!(now["account"]["state"], "none", "{now}");
+    let many = || {
+        let stand = f.stand.lock().unwrap();
+        let many = stand.revoked.iter().filter(|t| t.starts_with("many-"));
+        many.count()
+    };
+    for _ in 0..300 {
+        if many() == 2 * MANY {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("only {} of {} tokens were revoked", many(), 2 * MANY);
 }
 
 /// A sign-in that could not be saved revokes what it brought and leaves what the person

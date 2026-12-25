@@ -161,7 +161,7 @@ export function SignedInDevices({ sessions, since, idleDays, loading, error, onR
           {(others.length > groups.length || !!idleDays) && (
             <Note>
               {others.length > groups.length && "Every sign-in stays here until it ends or you sign it out. Private windows and cleared cookies leave one behind each time. "}
-              {!!idleDays && `A sign-in not used for ${count(idleDays, "day")} ends by itself, unless an API token or a routine still uses it.`}
+              {!!idleDays && `A sign-in not used for ${count(idleDays, "day")} ends by itself, unless an API token or a routine still needs it.`}
             </Note>
           )}
           {others.length > 0 && (

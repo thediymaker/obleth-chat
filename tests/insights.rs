@@ -13,7 +13,7 @@ use http_body_util::BodyExt;
 use obleth_chat::{
     auth::{Auth, AuthConfig, Identity, Role},
     gateway::Gateway,
-    insights, AppState,
+    insights, operations, AppState,
 };
 use rsa::{pkcs8::EncodePrivateKey, RsaPrivateKey};
 use serde_json::{json, Value};
@@ -349,8 +349,10 @@ async fn a_first_reply_labels_and_names_a_chat_and_a_deleted_chat_still_counts(p
     assert_eq!(summary["sessions"], 2);
     assert_eq!(summary["tokens"], 240);
     // The usage page splits the chats' tokens by the model they used, deleted chat included.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut lane = operations::Lane::open(&pool, until).await.unwrap();
     let mix = insights::usage_mix(
-        &mut pool.acquire().await.unwrap(),
+        &mut lane,
         chrono::Utc::now() - chrono::Duration::days(1),
         None,
         None,
@@ -365,7 +367,7 @@ async fn a_first_reply_labels_and_names_a_chat_and_a_deleted_chat_still_counts(p
     );
     assert!(mix["heavy"].is_null(), "too few people to split");
     let other = insights::usage_mix(
-        &mut pool.acquire().await.unwrap(),
+        &mut lane,
         chrono::Utc::now() - chrono::Duration::days(1),
         None,
         Some("other"),

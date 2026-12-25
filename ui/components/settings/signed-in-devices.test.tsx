@@ -83,5 +83,5 @@ test("one not used since the server began to note it says so, and counts as unus
 
 test("it says after how many days an unused sign-in ends by itself", () => {
   const { container } = render(<SignedInDevices sessions={many} idleDays={30} loading={false} error={null} onRefresh={() => {}} />);
-  expect(container).toHaveTextContent("leave one behind each time. A sign-in not used for 30 days ends by itself, unless an API token or a routine still uses it.");
+  expect(container).toHaveTextContent("leave one behind each time. A sign-in not used for 30 days ends by itself, unless an API token or a routine still needs it.");
 });

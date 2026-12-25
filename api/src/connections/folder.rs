@@ -159,6 +159,8 @@ pub const PROTECTED_SUFFIXES: &[&str] = &[
     ".config.cjs",
     ".config.mjs",
     ".config.ts",
+    ".config.cts",
+    ".config.mts",
 ];
 /// Files a desktop follows to somewhere else: never created, changed, moved or deleted.
 pub const SHORTCUT_NAMES: &[&str] = &["desktop.ini"];

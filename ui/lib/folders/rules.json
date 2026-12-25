@@ -117,7 +117,9 @@
     ".config.js",
     ".config.cjs",
     ".config.mjs",
-    ".config.ts"
+    ".config.ts",
+    ".config.cts",
+    ".config.mts"
   ],
   "shortcutNames": [
     "desktop.ini"

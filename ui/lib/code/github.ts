@@ -49,6 +49,7 @@ export interface CodeLink {
   branch: string;
   url: string;
   private: boolean;
+  /** Whether the viewer's own Syncs go on to GitHub: each person chooses for themselves. */
   autoPush: boolean;
   toPush: number;
   toPull: number;

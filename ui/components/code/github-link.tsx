@@ -1,8 +1,8 @@
 "use client";
 
 // A project's link to a GitHub repository, on its Code tab: what waits to be pushed
-// and pulled, the two buttons, and for the owner the link itself (make it, push after
-// every Sync, remove it). The dialog picks a repository the person's connection can
+// and pulled, the two buttons, whether the viewer's own Syncs go on to GitHub, and for
+// the owner the link itself (make it, remove it). The dialog picks a repository the person's connection can
 // reach, or makes a new one. Nobody types a token here.
 
 import { useQueryClient } from "@tanstack/react-query";
@@ -115,7 +115,7 @@ export function GithubCard({ projectId, name, overview, mine, plain }: { project
         confirm.ask({
           title: "Push to a public repository?",
           text: `${e.message}.${link?.toPush ? ` ${count(link.toPush, "commit")} would go there now.` : ""} You are asked this once.`,
-          label: what === "auto" ? "Push after every Sync" : "Push",
+          label: what === "auto" ? "Push after your Syncs" : "Push",
           cancel: "Not now",
           action: () => run(what, request, done, "?public=true"),
         });
@@ -129,8 +129,8 @@ export function GithubCard({ projectId, name, overview, mine, plain }: { project
   const push = () =>
     run(
       "push",
-      (agreed) => api.request<{ pushed: number }>(`${base}/push${agreed}`, { method: "POST" }),
-      (r) => toast(r.pushed ? `Pushed ${count(r.pushed, "commit")} to GitHub` : "GitHub already has everything"),
+      (agreed) => api.request<{ pushed: number; notice?: string }>(`${base}/push${agreed}`, { method: "POST" }),
+      (r) => toast(r.notice ? r.notice : r.pushed ? `Pushed ${count(r.pushed, "commit")} to GitHub` : "GitHub already has everything"),
     );
   const pull = () =>
     run(
@@ -152,7 +152,7 @@ export function GithubCard({ projectId, name, overview, mine, plain }: { project
     run(
       "auto",
       (agreed) => api.request<LinkAnswer>(`${base}/link`, { method: "PATCH", body: { autoPush: on, ...(agreed ? { public: true } : {}) } }),
-      () => toast(on ? "Every Sync now goes on to GitHub" : "Syncs stay in the project until you push"),
+      () => toast(on ? "Your Syncs now go on to GitHub" : "Your Syncs stay in the project until you push"),
     );
   const unlink = () =>
     confirm.ask({
@@ -260,17 +260,28 @@ export function GithubCard({ projectId, name, overview, mine, plain }: { project
           {offer.pull && <Note>Settle it on GitHub and merge it there, then Pull here.</Note>}
         </div>
       )}
-      {link.mine && (
+      {(link.mine || ready || link.autoPush) && (
         <div className="grid gap-2 border-t pt-3">
-          <SwitchField id="code-auto-push" label="Push after every Sync" description="Each Sync in a chat goes on to GitHub, as the person who synced, also one the model makes. The repository’s own checks then run on that code. A Sync that changes files under .github waits until you press Push." checked={link.autoPush} onCheckedChange={setAuto} disabled={!!busy} />
-          <div className="flex flex-wrap gap-3">
-            <Button variant="link" size="xs" className="h-auto px-0 text-muted-foreground" onClick={() => setLinking(true)} disabled={!ready}>
-              Link another repository
-            </Button>
-            <Button variant="link" size="xs" className="h-auto px-0 text-muted-foreground" onClick={unlink}>
-              Remove link
-            </Button>
-          </div>
+          {(ready || link.autoPush) && (
+            <SwitchField
+              id="code-auto-push"
+              label="Push after your Syncs"
+              description="When you or the model syncs one of your chats, all of the project’s commits go on to GitHub as you, other people’s too. The repository’s own checks then run on that code. Commits that change files under .github wait until someone presses Push. Everyone in the project chooses this for themselves, for this repository."
+              checked={link.autoPush}
+              onCheckedChange={setAuto}
+              disabled={!!busy}
+            />
+          )}
+          {link.mine && (
+            <div className="flex flex-wrap gap-3">
+              <Button variant="link" size="xs" className="h-auto px-0 text-muted-foreground" onClick={() => setLinking(true)} disabled={!ready}>
+                Link another repository
+              </Button>
+              <Button variant="link" size="xs" className="h-auto px-0 text-muted-foreground" onClick={unlink}>
+                Remove link
+              </Button>
+            </div>
+          )}
         </div>
       )}
       {dialog}

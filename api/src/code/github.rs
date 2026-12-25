@@ -1378,10 +1378,17 @@ async fn disconnect(
         (Some((_, tokens)), Some(app)) => take_back(&app, tokens).await,
         _ => true,
     };
-    sqlx::query("DELETE FROM github_accounts WHERE owner_id = $1")
-        .bind(user.id)
-        .execute(&s.store.pool)
-        .await?;
+    // With the account go the choices made for it: another one connected later does not
+    // push after a Sync until its person says so.
+    for forget in [
+        "DELETE FROM project_code_push_choices WHERE owner_id = $1",
+        "DELETE FROM github_accounts WHERE owner_id = $1",
+    ] {
+        sqlx::query(forget)
+            .bind(user.id)
+            .execute(&s.store.pool)
+            .await?;
+    }
     let mut answer = view(&s, &user).await?;
     answer["revoked"] = json!(revoked);
     Ok(Json(answer))

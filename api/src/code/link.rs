@@ -1,7 +1,8 @@
 //! A project linked to a GitHub repository. The link names one branch; Push sends the
 //! project's main there and Pull brings the branch's new commits in, combining the two
 //! when both moved. Each person acts on GitHub as themselves, with the account they
-//! connected (see `github`); the project's owner makes and removes the link.
+//! connected (see `github`); the project's owner makes and removes the link. Whether a
+//! Sync goes on to GitHub is for whoever syncs to choose, since it goes as them.
 //!
 //! Chat never forces a branch. When GitHub has commits the project lacks, Push asks for
 //! a Pull first; when the branch takes changes only through pull requests, or the two
@@ -64,12 +65,12 @@ fn busy() -> ApiError {
     )
 }
 
-/// The person's turn, then the project's: always in this order.
-async fn turns(
-    user: Uuid,
-    project: Uuid,
-    wait: Duration,
-) -> Result<(Turn<'static>, Turn<'static>), ApiError> {
+/// A person's turn and a project's, given up when dropped.
+type Held = (Turn<'static>, Turn<'static>);
+
+/// The person's turn, then the project's: always in this order. The link is read once
+/// they are held, since whoever had them may have changed it.
+async fn turns(user: Uuid, project: Uuid, wait: Duration) -> Result<Held, ApiError> {
     tokio::time::timeout(wait, async {
         let person = TURNS.take(&format!("person:{user}")).await;
         (person, TURNS.take(&format!("project:{project}")).await)
@@ -105,7 +106,6 @@ pub(crate) struct Link {
     owner: String,
     name: String,
     branch: String,
-    auto_push: bool,
     url: String,
     private: bool,
     /// Someone agreed to push to this public repository.
@@ -114,11 +114,57 @@ pub(crate) struct Link {
 
 pub(crate) async fn load(pool: &PgPool, project: Uuid) -> Result<Option<Link>, ApiError> {
     Ok(sqlx::query_as(
-        "SELECT repo_id, owner, name, branch, auto_push, url, private, public_confirmed_at IS NOT NULL AS public_ok
+        "SELECT repo_id, owner, name, branch, url, private, public_confirmed_at IS NOT NULL AS public_ok
          FROM project_code_links WHERE project_id = $1",
     )
     .bind(project)
     .fetch_optional(pool)
+    .await?)
+}
+
+/// What a change to a loaded link's row asks for: that the project is linked to the same
+/// branch of the same repository still. Turns hold only within one server, and removing
+/// a link waits for none.
+const SAME: &str = "project_id = $1 AND repo_id = $2 AND branch = $3";
+
+/// The project was linked elsewhere, or its link removed, while someone worked with it.
+fn moved(link: &Link) -> ApiError {
+    ApiError::conflict(format!(
+        "The project is no longer linked to {}/{}, branch {}",
+        link.owner, link.name, link.branch
+    ))
+}
+
+/// Asked just before commits go either way.
+async fn still(pool: &PgPool, project: Uuid, link: &Link) -> Result<(), ApiError> {
+    let same: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM project_code_links WHERE {SAME})"
+    ))
+    .bind(project)
+    .bind(link.repo_id)
+    .bind(&link.branch)
+    .fetch_one(pool)
+    .await?;
+    match same {
+        true => Ok(()),
+        false => Err(moved(link)),
+    }
+}
+
+/// Whether this person chose that their Syncs go on to the linked repository.
+async fn pushes_syncs(
+    pool: &PgPool,
+    project: Uuid,
+    user: Uuid,
+    repository: i64,
+) -> Result<bool, ApiError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM project_code_push_choices WHERE project_id = $1 AND owner_id = $2 AND repo_id = $3)",
+    )
+    .bind(project)
+    .bind(user)
+    .bind(repository)
+    .fetch_one(pool)
     .await?)
 }
 
@@ -132,9 +178,11 @@ pub(crate) async fn view(
 ) -> Result<Option<Value>, ApiError> {
     use sqlx::Row;
     let row = sqlx::query(
-        "SELECT l.owner, l.name, l.branch, l.url, l.private, l.auto_push, l.remote_tip, l.checked_main, l.ahead, l.behind,
+        "SELECT l.owner, l.name, l.branch, l.url, l.private, l.remote_tip, l.checked_main, l.ahead, l.behind,
                 l.checked_at, l.pushed_at, l.pulled_at, l.push_error, pc.main, COALESCE(pc.commits, 0) AS commits,
-                t.commits AS checked_commits, p.owner_id = $2 AS mine
+                t.commits AS checked_commits, p.owner_id = $2 AS mine,
+                EXISTS (SELECT 1 FROM project_code_push_choices c
+                    WHERE c.project_id = l.project_id AND c.owner_id = $2 AND c.repo_id = l.repo_id) AS auto_push
          FROM project_code_links l JOIN projects p ON p.id = l.project_id
          LEFT JOIN project_code pc ON pc.project_id = l.project_id
          LEFT JOIN project_code_tips t ON t.project_id = l.project_id AND t.tip = l.checked_main
@@ -480,19 +528,22 @@ fn other_history() -> ApiError {
     )
 }
 
-/// Keeps what a look at GitHub found, unless the project's main moved on since: whoever
-/// moved it looks again. With nothing left to send or bring in, an earlier push that
-/// failed no longer matters.
+/// Keeps what a look at GitHub found, unless the project's main or its link moved on
+/// since: whoever moved it looks again. With nothing left to send or bring in, an earlier
+/// push that failed no longer matters.
 async fn record(
     pool: &PgPool,
     project: Uuid,
+    link: &Link,
     main: Option<&str>,
     seen: &Seen,
 ) -> Result<(), ApiError> {
-    sqlx::query("UPDATE project_code_links SET remote_tip = $2, checked_main = $3, ahead = $4, behind = $5, checked_at = NOW(),
-            push_error = CASE WHEN $4 = 0 AND $5 = 0 THEN NULL ELSE push_error END
-        WHERE project_id = $1 AND (SELECT main FROM project_code WHERE project_id = $1) IS NOT DISTINCT FROM $3")
+    sqlx::query(&format!("UPDATE project_code_links SET remote_tip = $4, checked_main = $5, ahead = $6, behind = $7, checked_at = NOW(),
+            push_error = CASE WHEN $6 = 0 AND $7 = 0 THEN NULL ELSE push_error END
+        WHERE {SAME} AND (SELECT main FROM project_code WHERE project_id = $1) IS NOT DISTINCT FROM $5"))
         .bind(project)
+        .bind(link.repo_id)
+        .bind(&link.branch)
         .bind(&seen.tip)
         .bind(main)
         .bind(seen.ahead.min(i64::from(i32::MAX)) as i32)
@@ -513,12 +564,19 @@ async fn main_now(pool: &PgPool, project: Uuid) -> Result<Option<String>, ApiErr
 }
 
 /// Someone agreed that this public repository gets the project's code.
-async fn agree(pool: &PgPool, project: Uuid) -> Result<(), ApiError> {
-    sqlx::query("UPDATE project_code_links SET public_confirmed_at = NOW() WHERE project_id = $1 AND NOT private")
-        .bind(project)
-        .execute(pool)
-        .await?;
-    Ok(())
+async fn agree(pool: &PgPool, project: Uuid, link: &Link) -> Result<(), ApiError> {
+    let agreed = sqlx::query(&format!(
+        "UPDATE project_code_links SET public_confirmed_at = NOW() WHERE {SAME} AND NOT private"
+    ))
+    .bind(project)
+    .bind(link.repo_id)
+    .bind(&link.branch)
+    .execute(pool)
+    .await?;
+    match agreed.rows_affected() {
+        0 => Err(moved(link)),
+        _ => Ok(()),
+    }
 }
 
 /// Before the first push to a public repository someone agrees to it, once.
@@ -538,7 +596,7 @@ async fn may_publish(
         ))
         .with_code(error::code::GITHUB_PUBLIC));
     }
-    agree(pool, project).await
+    agree(pool, project, link).await
 }
 
 /// What a request that sends code to GitHub may carry.
@@ -551,7 +609,7 @@ struct Agreed {
 
 /// The linked repository as it is on GitHub now. A repository that was renamed or
 /// moved is followed by its id, and the link takes its new name. One that became public
-/// is no longer pushed to after every Sync until its owner says so again.
+/// is no longer pushed to after a Sync, by anyone, until they say so again.
 async fn current(
     pool: &PgPool,
     project: Uuid,
@@ -588,23 +646,34 @@ async fn current(
         || now.private != link.private
     {
         let opened = link.private && !now.private;
-        sqlx::query("UPDATE project_code_links SET owner = $2, name = $3, url = $4, private = $5,
-                auto_push = auto_push AND NOT $6,
-                push_error = CASE WHEN auto_push AND $6 THEN 'The repository is public now, so pushing after every Sync was turned off. Turn it on again if you want that' ELSE push_error END,
-                public_confirmed_at = CASE WHEN $5 OR $6 THEN NULL ELSE public_confirmed_at END
-            WHERE project_id = $1")
+        let mut tx = pool.begin().await?;
+        let same = sqlx::query(&format!("UPDATE project_code_links SET owner = $4, name = $5, url = $6, private = $7,
+                push_error = CASE WHEN $8 AND EXISTS (SELECT 1 FROM project_code_push_choices WHERE project_id = $1 AND repo_id = $2) THEN 'The repository is public now, so pushing after a Sync was turned off for everyone. Turn it on again for yours if you want that' ELSE push_error END,
+                public_confirmed_at = CASE WHEN $7 OR $8 THEN NULL ELSE public_confirmed_at END
+            WHERE {SAME}"))
             .bind(project)
+            .bind(link.repo_id)
+            .bind(&link.branch)
             .bind(&now.owner)
             .bind(&now.name)
             .bind(&now.url)
             .bind(now.private)
             .bind(opened)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
+        if same.rows_affected() == 0 {
+            return Err(moved(link));
+        }
+        if opened {
+            sqlx::query("DELETE FROM project_code_push_choices WHERE project_id = $1")
+                .bind(project)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         link.owner = now.owner;
         link.name = now.name;
         link.url = now.url;
-        link.auto_push &= !opened;
         link.public_ok &= !opened;
         link.private = now.private;
     }
@@ -786,7 +855,7 @@ async fn attach(
     created: bool,
 ) -> Result<i64, ApiError> {
     let pool = &s.store.pool;
-    let mut link = Link {
+    let link = Link {
         repo_id: found.id,
         owner: found.owner.clone(),
         name: found.name.clone(),
@@ -794,7 +863,6 @@ async fn attach(
             .map(str::trim)
             .unwrap_or(&found.default_branch)
             .to_owned(),
-        auto_push: false,
         url: found.url.clone(),
         private: found.private,
         // Making a public repository for the project says so already.
@@ -812,9 +880,9 @@ async fn attach(
         return Err(other_history());
     }
     // A link to another repository starts over; the same one keeps its settings.
+    let mut tx = pool.begin().await?;
     sqlx::query("INSERT INTO project_code_links(project_id,repo_id,owner,name,branch,url,private,linked_by,public_confirmed_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,CASE WHEN $9 THEN NOW() END)
         ON CONFLICT (project_id) DO UPDATE SET repo_id=$2, owner=$3, name=$4, branch=$5, url=$6, private=$7, linked_by=$8, linked_at=NOW(),
-            auto_push = project_code_links.auto_push AND project_code_links.repo_id = $2 AND ($7 OR project_code_links.public_confirmed_at IS NOT NULL),
             public_confirmed_at = CASE WHEN $9 THEN NOW() WHEN project_code_links.repo_id = $2 AND NOT $7 THEN project_code_links.public_confirmed_at END,
             push_error=NULL, pushed_at=NULL, pulled_at=NULL")
         .bind(id)
@@ -826,12 +894,21 @@ async fn attach(
         .bind(found.private)
         .bind(user.id)
         .bind(link.public_ok)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    record(pool, id, repo.main.as_deref(), &seen).await?;
+    sqlx::query(
+        "DELETE FROM project_code_push_choices c USING project_code_links l
+         WHERE c.project_id = $1 AND l.project_id = $1
+            AND (c.repo_id <> l.repo_id OR NOT (l.private OR l.public_confirmed_at IS NOT NULL))",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    record(pool, id, &link, repo.main.as_deref(), &seen).await?;
     if created && seen.ahead > 0 {
         drop((repo, room));
-        push_now(s, user, id, &mut link, account, false).await?;
+        push_now(s, user, id, &link, account, false).await?;
     } else if repo.main.is_none() && seen.behind > 0 {
         let pulled = bring_in(s, user, id, &link, repo, seen).await?;
         return Ok(pulled["pulled"].as_i64().unwrap_or(0));
@@ -963,7 +1040,8 @@ struct ChangeInput {
     public: bool,
 }
 
-/// Turns pushing after every Sync on or off.
+/// Turns pushing after a Sync on or off for the person who asks, whoever's project it is:
+/// their Syncs go to GitHub as them.
 async fn change(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -972,26 +1050,48 @@ async fn change(
 ) -> Result<Json<Value>, ApiError> {
     let user = s.auth.require(&headers, true).await?;
     let pool = &s.store.pool;
-    owned(pool, user.id, id).await?;
+    visible(pool, user.id, id).await?;
     let link = load(pool, id).await?.ok_or_else(ApiError::not_found)?;
     if body.auto_push {
+        github::account(&s, user.id).await?;
         may_publish(pool, id, &link, body.public).await?;
+        let chosen = sqlx::query(&format!(
+            "INSERT INTO project_code_push_choices(project_id, owner_id, repo_id)
+             SELECT project_id, $4, repo_id FROM project_code_links
+             WHERE {SAME} AND (private OR public_confirmed_at IS NOT NULL)
+             ON CONFLICT (project_id, owner_id) DO UPDATE SET repo_id = EXCLUDED.repo_id, chosen_at = NOW()"
+        ))
+        .bind(id)
+        .bind(link.repo_id)
+        .bind(&link.branch)
+        .bind(user.id)
+        .execute(pool)
+        .await?;
+        if chosen.rows_affected() == 0 {
+            return Err(moved(&link));
+        }
+    } else {
+        sqlx::query(
+            "DELETE FROM project_code_push_choices WHERE project_id = $1 AND owner_id = $2",
+        )
+        .bind(id)
+        .bind(user.id)
+        .execute(pool)
+        .await?;
     }
-    let done = sqlx::query(
-        "UPDATE project_code_links SET auto_push = $2, push_error = NULL WHERE project_id = $1",
-    )
+    sqlx::query(&format!(
+        "UPDATE project_code_links SET push_error = NULL WHERE {SAME}"
+    ))
     .bind(id)
-    .bind(body.auto_push)
+    .bind(link.repo_id)
+    .bind(&link.branch)
     .execute(pool)
     .await?;
-    if done.rows_affected() == 0 {
-        return Err(ApiError::not_found());
-    }
     Ok(Json(json!({"link": view(pool, id, user.id).await?})))
 }
 
 /// Removes the link. The repository on GitHub and the project's code both stay as
-/// they are.
+/// they are. It waits for no turn: a push that has not begun sees that the link is gone.
 async fn unlink(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -1006,22 +1106,33 @@ async fn unlink(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Everything an exchange with GitHub starts with: a member of the project, their
-/// GitHub account, and the link as it is on GitHub now.
-async fn begin(
-    s: &AppState,
-    headers: &HeaderMap,
-    project: Uuid,
-) -> Result<(Identity, String, Link, Account), ApiError> {
+/// Everything an exchange with GitHub starts with: a member of the project and its
+/// name, their GitHub account, the link as it is on GitHub now, and the turns.
+struct Exchange {
+    user: Identity,
+    name: String,
+    link: Link,
+    account: Account,
+    turns: Held,
+}
+
+async fn begin(s: &AppState, headers: &HeaderMap, project: Uuid) -> Result<Exchange, ApiError> {
     let user = s.auth.require(headers, true).await?;
     let pool = &s.store.pool;
     let name = visible(pool, user.id, project).await?;
+    let turns = turns(user.id, project, WAIT).await?;
     let mut link = load(pool, project)
         .await?
         .ok_or_else(|| ApiError::bad("This project is not linked to a repository yet"))?;
     let account = github::account(s, user.id).await?;
     current(pool, project, &mut link, &account).await?;
-    Ok((user, name, link, account))
+    Ok(Exchange {
+        user,
+        name,
+        link,
+        account,
+        turns,
+    })
 }
 
 /// Looks at GitHub again: how many commits wait to be pushed and pulled. When neither
@@ -1031,17 +1142,24 @@ async fn check(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
-    let (user, _, link, account) = begin(&s, &headers, id).await?;
+    let Exchange {
+        user,
+        link,
+        account,
+        turns: _turns,
+        ..
+    } = begin(&s, &headers, id).await?;
     let pool = &s.store.pool;
-    let _turns = turns(user.id, id, WAIT).await?;
     let remote = Remote::new(&link.owner, &link.name, account.api.token());
     let tip = remote_tip(&Repo::empty().await?, &remote, &link).await?;
-    let same = sqlx::query(
-        "UPDATE project_code_links SET checked_at = NOW() WHERE project_id = $1 AND checked_at IS NOT NULL
-            AND remote_tip IS NOT DISTINCT FROM $2
+    let same = sqlx::query(&format!(
+        "UPDATE project_code_links SET checked_at = NOW() WHERE {SAME} AND checked_at IS NOT NULL
+            AND remote_tip IS NOT DISTINCT FROM $4
             AND checked_main IS NOT DISTINCT FROM (SELECT main FROM project_code WHERE project_id = $1)",
-    )
+    ))
     .bind(id)
+    .bind(link.repo_id)
+    .bind(&link.branch)
     .bind(&tip)
     .execute(pool)
     .await?;
@@ -1050,7 +1168,7 @@ async fn check(
         let repo = Repo::open(pool, id).await?;
         let tip = fetch_tip(&repo, &remote, &link).await?;
         let seen = compare(&repo, tip).await?;
-        record(pool, id, repo.main.as_deref(), &seen).await?;
+        record(pool, id, &link, repo.main.as_deref(), &seen).await?;
     }
     Ok(Json(json!({"link": view(pool, id, user.id).await?})))
 }
@@ -1166,25 +1284,35 @@ fn no_code() -> ApiError {
 /// project lacks. Answers how many commits went. `auto` is a push nobody pressed: it
 /// does not send changes to what GitHub runs by itself. The caller has the turns; when
 /// the project or the branch moves meanwhile (another server's Sync or push), it looks
-/// again.
+/// again. When the link changed after the push began, the answer carries a `notice`: the
+/// commits are on GitHub all the same.
 async fn push_now(
     s: &AppState,
     user: &Identity,
     project: Uuid,
-    link: &mut Link,
+    link: &Link,
     account: &Account,
     auto: bool,
 ) -> Result<Value, ApiError> {
     let pool = &s.store.pool;
     let remote = Remote::new(&link.owner, &link.name, account.api.token());
     let done = |main: String, sent: i64| async move {
-        sqlx::query("UPDATE project_code_links SET remote_tip = $2, checked_main = $2, ahead = 0, behind = 0, checked_at = NOW(), pushed_at = NOW(), pushed_by = $3, push_error = NULL WHERE project_id = $1")
+        let kept = sqlx::query(&format!("UPDATE project_code_links SET remote_tip = $4, checked_main = $4, ahead = 0, behind = 0, checked_at = NOW(), pushed_at = NOW(), pushed_by = $5, push_error = NULL WHERE {SAME}"))
             .bind(project)
+            .bind(link.repo_id)
+            .bind(&link.branch)
             .bind(&main)
             .bind(user.id)
             .execute(pool)
             .await?;
-        Ok(json!({"pushed": sent, "sha": main}))
+        let mut out = json!({"pushed": sent, "sha": main});
+        if kept.rows_affected() == 0 {
+            out["notice"] = json!(format!(
+                "The code went to {}/{}, but the project is no longer linked there",
+                link.owner, link.name
+            ));
+        }
+        Ok(out)
     };
     let mut tries = 0;
     loop {
@@ -1205,7 +1333,7 @@ async fn push_now(
         if !seen.related {
             return Err(other_history());
         }
-        record(pool, project, Some(&main), &seen).await?;
+        record(pool, project, link, Some(&main), &seen).await?;
         if seen.behind > 0 {
             if tries < PUSH_TRIES && main_now(pool, project).await?.as_ref() != Some(&main) {
                 continue;
@@ -1223,6 +1351,7 @@ async fn push_now(
                     "it changes files under .github, which decide what GitHub runs by itself. Look at them, then press Push",
                 ));
             }
+            still(pool, project, link).await?;
             let refspec = format!("refs/heads/main:refs/heads/{}", link.branch);
             let out = remote
                 .git(&repo, &["push", "--quiet", &remote.address, &refspec], None)
@@ -1252,18 +1381,24 @@ async fn push(
     Path(id): Path<Uuid>,
     Query(agreed): Query<Agreed>,
 ) -> Result<Json<Value>, ApiError> {
-    let (user, _, mut link, account) = begin(&s, &headers, id).await?;
+    let Exchange {
+        user,
+        link,
+        account,
+        turns: _turns,
+        ..
+    } = begin(&s, &headers, id).await?;
     may_publish(&s.store.pool, id, &link, agreed.public).await?;
-    let _turns = turns(user.id, id, WAIT).await?;
-    let mut out = push_now(&s, &user, id, &mut link, &account, false).await?;
+    let mut out = push_now(&s, &user, id, &link, &account, false).await?;
     out["link"] = json!(view(&s.store.pool, id, user.id).await?);
     Ok(Json(out))
 }
 
-/// After a Sync moved the project's main: pushes it to the linked repository when
-/// the link says so and the person who synced has connected GitHub. It runs on its
-/// own; why it did not go through is kept on the link until a push does. Syncs that
-/// follow while one waits its turn go with it.
+/// After a Sync moved the project's main: pushes it to the linked repository, as the
+/// person who synced, when they chose that for it. For anyone else nothing happens and
+/// nothing is said: the commits wait to be pushed. It runs on its own; why it did not go
+/// through is kept on the link until a push does. Syncs that follow while one waits its
+/// turn go with it.
 pub fn after_sync(s: &AppState, user: &Identity, project: Uuid) {
     static NEXT: LazyLock<Mutex<HashSet<(Uuid, Uuid)>>> = LazyLock::new(Mutex::default);
     let key = (project, user.id);
@@ -1279,29 +1414,33 @@ pub fn after_sync(s: &AppState, user: &Identity, project: Uuid) {
         let Ok(Some(mut link)) = load(pool, project).await else {
             return;
         };
-        if !link.auto_push {
+        let chose = |repository| pushes_syncs(pool, project, user.id, repository);
+        if !matches!(chose(link.repo_id).await, Ok(true)) {
             return;
         }
         let pushed = async {
             let _turns = turns?;
             let account = github::account(&s, user.id).await?;
             current(pool, project, &mut link, &account).await?;
-            if !link.auto_push {
+            if !chose(link.repo_id).await? {
                 // It became public, and the link says so now.
                 return Ok(Value::Null);
             }
             may_publish(pool, project, &link, false).await?;
-            push_now(&s, &user, project, &mut link, &account, true).await
+            push_now(&s, &user, project, &link, &account, true).await
         }
         .await;
         if let Err(error) = pushed {
             let why: String = error.1.chars().take(300).collect();
-            let _ =
-                sqlx::query("UPDATE project_code_links SET push_error = $2 WHERE project_id = $1")
-                    .bind(project)
-                    .bind(why)
-                    .execute(pool)
-                    .await;
+            let _ = sqlx::query(&format!(
+                "UPDATE project_code_links SET push_error = $4 WHERE {SAME}"
+            ))
+            .bind(project)
+            .bind(link.repo_id)
+            .bind(&link.branch)
+            .bind(why)
+            .execute(pool)
+            .await;
         }
     });
 }
@@ -1314,9 +1453,15 @@ async fn pull(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
-    let (user, _, link, account) = begin(&s, &headers, id).await?;
+    let Exchange {
+        user,
+        link,
+        account,
+        turns,
+        ..
+    } = begin(&s, &headers, id).await?;
     finish(async move {
-        let _turns = turns(user.id, id, WAIT).await?;
+        let _turns = turns;
         Ok(Json(pull_now(&s, &user, id, &link, &account).await?))
     })
     .await
@@ -1354,7 +1499,7 @@ async fn bring_in(
     let pool = &s.store.pool;
     let old = repo.main.clone();
     let Some(tip) = seen.tip.clone().filter(|_| seen.behind > 0) else {
-        record(pool, id, old.as_deref(), &seen).await?;
+        record(pool, id, link, old.as_deref(), &seen).await?;
         return Ok(json!({"pulled": 0, "link": view(pool, id, user.id).await?}));
     };
     let who = author(user);
@@ -1377,7 +1522,7 @@ async fn bring_in(
             if out.code != Some(1) {
                 return Err(repo::failed("combine", &out.stderr));
             }
-            record(pool, id, old.as_deref(), &seen).await?;
+            record(pool, id, link, old.as_deref(), &seen).await?;
             let files: Vec<&str> = lines.collect();
             let named = match files.as_slice() {
                 [] => "the same files".to_owned(),
@@ -1441,6 +1586,7 @@ async fn bring_in(
             )
         })?;
     drop(repo);
+    still(pool, id, link).await?;
     let (main, commits) = match repo::advance(pool, id, user.id, old.as_deref(), &bundle).await? {
         repo::Advance::Moved { main, commits } => (main, commits),
         repo::Advance::Stale { .. } => {
@@ -1455,11 +1601,15 @@ async fn bring_in(
         behind: 0,
         related: true,
     };
-    record(pool, id, Some(&main), &after).await?;
-    sqlx::query("UPDATE project_code_links SET pulled_at = NOW() WHERE project_id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
+    record(pool, id, link, Some(&main), &after).await?;
+    sqlx::query(&format!(
+        "UPDATE project_code_links SET pulled_at = NOW() WHERE {SAME}"
+    ))
+    .bind(id)
+    .bind(link.repo_id)
+    .bind(&link.branch)
+    .execute(pool)
+    .await?;
     if old.is_none() {
         // The project's code started here.
         sqlx::query("UPDATE project_code SET origin_url = $2, origin_sha = $3, origin_history = TRUE WHERE project_id = $1 AND origin_url IS NULL")
@@ -1486,10 +1636,15 @@ async fn pull_request(
     Path(id): Path<Uuid>,
     Query(agreed): Query<Agreed>,
 ) -> Result<Json<Value>, ApiError> {
-    let (user, project_name, link, account) = begin(&s, &headers, id).await?;
+    let Exchange {
+        name: project_name,
+        link,
+        account,
+        turns: _turns,
+        ..
+    } = begin(&s, &headers, id).await?;
     let pool = &s.store.pool;
     may_publish(pool, id, &link, agreed.public).await?;
-    let _turns = turns(user.id, id, WAIT).await?;
     let room = room().await?;
     let repo = Repo::open(pool, id).await?;
     if repo.main.is_none() {
@@ -1524,6 +1679,7 @@ async fn pull_request(
             "This project has {PULL_BRANCHES} branches on GitHub with commits of their own. Merge or delete some there first"
         ))
     })?;
+    still(pool, id, &link).await?;
     // Without a +, GitHub refuses the push when the branch got commits meanwhile.
     let refspec = format!("refs/heads/main:refs/heads/{head}");
     let out = remote
@@ -1647,7 +1803,6 @@ mod tests {
             owner: "jen".into(),
             name: "gaudi".into(),
             branch: "main".into(),
-            auto_push: false,
             url: "https://github.com/jen/gaudi".into(),
             private: true,
             public_ok: false,

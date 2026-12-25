@@ -545,7 +545,7 @@ export function CodePanel({ conversationId: id }: { conversationId: string }) {
               <a href={d.link.url} target="_blank" rel="noopener" className="font-medium hover:underline">
                 {d.link.repository}
               </a>
-              <small className="block text-xs text-muted-foreground">{d.link.pushError ? `The last push did not go through: ${d.link.pushError}` : d.link.autoPush && !d.link.toPush ? "Every Sync goes on to GitHub" : linkSays(d.link)}</small>
+              <small className="block text-xs text-muted-foreground">{d.link.pushError ? `The last push did not go through: ${d.link.pushError}` : d.link.autoPush && !d.link.toPush ? "Your Syncs go on to GitHub" : linkSays(d.link)}</small>
             </span>
             {!!d.link.toPush && !d.link.toPull && (
               <Button
@@ -555,8 +555,8 @@ export function CodePanel({ conversationId: id }: { conversationId: string }) {
                 onClick={() =>
                   run(
                     "push",
-                    () => api.request<{ pushed: number }>(`/api/projects/${encodeURIComponent(d.project!.id)}/code/push`, { method: "POST" }),
-                    (r) => toast(r.pushed ? `Pushed ${count(r.pushed, "commit")} to GitHub` : "GitHub already has everything"),
+                    () => api.request<{ pushed: number; notice?: string }>(`/api/projects/${encodeURIComponent(d.project!.id)}/code/push`, { method: "POST" }),
+                    (r) => toast(r.notice ? r.notice : r.pushed ? `Pushed ${count(r.pushed, "commit")} to GitHub` : "GitHub already has everything"),
                   )
                 }
               >

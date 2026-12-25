@@ -111,8 +111,29 @@ test("someone who has not connected is asked to, not for a token", async () => {
   renderPage(<GithubCard projectId="p1" name="Gaudi" overview={overview({ link: link({ mine: false }) })} mine={false} />);
   expect(await screen.findByRole("button", { name: "Connect GitHub" })).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /^Push/ })).not.toBeInTheDocument();
-  // The link's settings are the owner's.
-  expect(screen.queryByLabelText("Push after every Sync")).not.toBeInTheDocument();
+  // Nobody to push as yet, and the link itself is the owner's.
+  expect(screen.queryByLabelText("Push after your Syncs")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Remove link" })).not.toBeInTheDocument();
+});
+
+test("a member who is not the owner chooses for their own Syncs", async () => {
+  const calls = mockApi((path, options) => (path === "/api/github" ? connected : options.method === "PATCH" ? { link: link({ mine: false, autoPush: true }) } : {}), { connections: true });
+  renderPage(<GithubCard projectId="p1" name="Gaudi" overview={overview({ link: link({ mine: false }) })} mine={false} />);
+  const own = await screen.findByRole("switch", { name: /Push after your Syncs/ });
+  expect(own).not.toBeChecked();
+  expect(screen.getByText(/Everyone in the project chooses this for themselves/)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Remove link" })).not.toBeInTheDocument();
+  await userEvent.click(own);
+  await waitFor(() => expect(toast).toHaveBeenCalledWith("Your Syncs now go on to GitHub"));
+  expect(calls.find((c) => c.method === "PATCH")).toMatchObject({ path: "/api/projects/p1/code/link", body: { autoPush: true } });
+});
+
+test("a push whose link was changed meanwhile says so", async () => {
+  const notice = "The code went to jen/gaudi, but the project is no longer linked there";
+  mockApi((path) => (path === "/api/github" ? connected : path.endsWith("/push") ? { pushed: 2, notice } : {}), { connections: true });
+  renderPage(<GithubCard projectId="p1" name="Gaudi" overview={overview({ link: link() })} mine />);
+  await userEvent.click(await screen.findByRole("button", { name: "Push 2" }));
+  await waitFor(() => expect(toast).toHaveBeenCalledWith(notice));
 });
 
 test("the owner links a project to a repository picked from a list", async () => {

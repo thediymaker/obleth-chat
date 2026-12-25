@@ -126,9 +126,30 @@ struct Seen {
     traded: Vec<HashMap<String, String>>,
     /// Tokens whose access was taken back.
     refused: HashSet<String>,
+    /// Repositories GitHub answers about only once these let it.
+    held: HashMap<String, Arc<tokio::sync::Semaphore>>,
 }
 
 impl Hub {
+    /// GitHub takes its time over this repository until a permit is added.
+    fn hold(&self, full: &str) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut seen = self.seen.lock().unwrap();
+        seen.held.insert(full.into(), gate.clone());
+        gate
+    }
+    async fn wait(&self, full: &str) {
+        let gate = self.seen.lock().unwrap().held.get(full).cloned();
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
+    }
+    /// An empty repository, made on GitHub.
+    fn make(&self, id: i64, full: &str) {
+        std::fs::create_dir_all(self.bare(full)).unwrap();
+        git(&self.bare(full), &["init", "-q", "--bare", "-b", "main"]);
+        self.seen.lock().unwrap().repos.insert(id, full.into());
+    }
     fn bare(&self, full: &str) -> PathBuf {
         self.dir.join(format!("{full}.git"))
     }
@@ -339,6 +360,7 @@ async fn hub_repo(
     if login_of(&headers).is_none() {
         return (StatusCode::UNAUTHORIZED, Json(json!({})));
     }
+    hub.wait(&format!("{owner}/{name}")).await;
     match hub.find(&format!("{owner}/{name}")) {
         Some(repo) => (StatusCode::OK, Json(repo)),
         None => (StatusCode::NOT_FOUND, Json(json!({}))),
@@ -353,6 +375,8 @@ async fn hub_repo_by_id(
     if login_of(&headers).is_none() {
         return (StatusCode::UNAUTHORIZED, Json(json!({})));
     }
+    let name = hub.seen.lock().unwrap().repos.get(&id).cloned();
+    hub.wait(&name.unwrap_or_default()).await;
     let seen = hub.seen.lock().unwrap();
     match seen.repos.get(&id) {
         Some(name) => (StatusCode::OK, Json(hub.repo_json(&seen, id, name))),
@@ -587,8 +611,26 @@ async fn link_of(app: &Router, project: Uuid, s: &Session) -> Value {
     view["link"].clone()
 }
 
-#[sqlx::test(migrations = "./migrations")]
-async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) {
+/// Where GitHub is comes from the environment, so one test at a time has a stand-in.
+static HUB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The stand-in, Chat, and Jen's group project, which Kim is in too.
+struct World {
+    dirs: tempfile::TempDir,
+    hub: Hub,
+    /// Where the stand-in is.
+    address: String,
+    state: AppState,
+    app: Router,
+    admin: Session,
+    jen: Session,
+    kim: Session,
+    project: Uuid,
+    _one: tokio::sync::MutexGuard<'static, ()>,
+}
+
+async fn world(pool: &PgPool) -> World {
+    let one = HUB.lock().await;
     let dirs = tempfile::tempdir().unwrap();
     let hub = Hub {
         dir: dirs.path().join("hub"),
@@ -679,7 +721,35 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
         &jen,
     )
     .await;
-    let p: Uuid = made["project"]["id"].as_str().unwrap().parse().unwrap();
+    let project = made["project"]["id"].as_str().unwrap().parse().unwrap();
+    World {
+        dirs,
+        hub,
+        address,
+        state,
+        app,
+        admin,
+        jen,
+        kim,
+        project,
+        _one: one,
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) {
+    let World {
+        dirs,
+        hub,
+        address,
+        state,
+        app,
+        admin,
+        jen,
+        kim,
+        project: p,
+        _one,
+    } = world(&pool).await;
     let chat = Uuid::new_v4();
     sqlx::query("INSERT INTO conversations (id, owner_id, title, model, project_id) VALUES ($1,$2,'Work','m',$3)")
         .bind(chat)
@@ -994,7 +1064,8 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
     assert_eq!(log["commits"][0]["author"], "jen");
 
     // With the link set to push after every Sync, a Sync reaches GitHub by itself.
-    let (status, _) = call(
+    // Kim has not connected GitHub, so there is nobody to push as for her.
+    let (status, said) = call(
         &app,
         "PATCH",
         &format!("{code_path}/link"),
@@ -1002,7 +1073,8 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
         &kim,
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(said["error"]["code"], "github_connect", "{said}");
     let (_, changed) = call(
         &app,
         "PATCH",
@@ -1484,11 +1556,14 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
     assert_eq!(status, StatusCode::CONFLICT, "{said}");
     assert_eq!(said["error"]["code"], "github_connect");
 
-    // Disconnecting takes Chat's authorization back at GitHub and forgets the tokens.
+    // Disconnecting takes Chat's authorization back at GitHub and forgets the tokens, and
+    // that Jen's Syncs go on to it.
+    assert_eq!(link_of(&app, r, &jen).await["autoPush"], true);
     let (status, gone) = call(&app, "DELETE", "/api/github/account", Value::Null, &jen).await;
     assert_eq!(status, StatusCode::OK);
     assert!(gone["account"].is_null());
     assert_eq!(gone["revoked"], true);
+    assert_eq!(link_of(&app, r, &jen).await["autoPush"], false);
     assert!(hub
         .seen
         .lock()
@@ -1621,4 +1696,306 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
         .traded
         .iter()
         .all(|form| form.get("client_id").map(String::as_str) == Some("Iv1.fixture")));
+}
+
+/// A chat in the project with a folder of its own, whose Syncs go through `synced`.
+async fn chat_of(pool: &PgPool, world: &World, who: &Session, folder: &str) -> (Local, Uuid) {
+    let chat = Uuid::new_v4();
+    sqlx::query("INSERT INTO conversations (id, owner_id, title, model, project_id) VALUES ($1,$2,'Work','m',$3)")
+        .bind(chat)
+        .bind(who.user.id)
+        .bind(world.project)
+        .execute(pool)
+        .await
+        .unwrap();
+    (Local(world.dirs.path().join(folder)), chat)
+}
+
+/// Saves `file` in the chat and syncs it, as the Sync button does.
+async fn synced(
+    pool: &PgPool,
+    world: &World,
+    who: &Session,
+    chat: &(Local, Uuid),
+    file: &str,
+) -> String {
+    let project = world.project;
+    code::sync_chat(pool, &chat.0, &who.user, project, chat.1, None)
+        .await
+        .unwrap();
+    chat.0.write(file, "x\n");
+    let done = code::sync_chat(pool, &chat.0, &who.user, project, chat.1, Some(file))
+        .await
+        .unwrap();
+    code::shared(&world.state, &who.user, project, &done);
+    main_of(pool, project).await
+}
+
+/// The project linked to `jen/first` holding its first file, with `jen/second` empty.
+async fn linked(pool: &PgPool) -> (World, (Local, Uuid)) {
+    let world = world(pool).await;
+    let app_made = json!({"slug":"example-chat-git","clientId":"Iv1.fixture","clientSecret":"fixture-client-secret"});
+    let (status, said) = call(&world.app, "PUT", "/api/github/app", app_made, &world.admin).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    connect(&world.app, &world.jen, "code-jen", "/settings/mcp").await;
+    connect(&world.app, &world.kim, "code-kim", "/settings/mcp").await;
+    world.hub.make(901, "jen/first");
+    world.hub.make(902, "jen/second");
+    let chat = chat_of(pool, &world, &world.jen, "jen").await;
+    synced(pool, &world, &world.jen, &chat, "one.txt").await;
+    let (status, said) = relink(&world, "jen/first").await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    (world, chat)
+}
+
+fn code_path(world: &World) -> String {
+    format!("/api/projects/{}/code", world.project)
+}
+
+async fn relink(world: &World, repository: &str) -> (StatusCode, Value) {
+    call(
+        &world.app,
+        "PUT",
+        &format!("{}/link", code_path(world)),
+        json!({"repository": repository}),
+        &world.jen,
+    )
+    .await
+}
+
+/// The branch's tip on GitHub, or nothing while it has no commits.
+fn holds(hub: &Hub, full: &str) -> String {
+    git(
+        &hub.bare(full),
+        &["for-each-ref", "--format=%(objectname)", "refs/heads/main"],
+    )
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_sync_goes_on_to_github_only_for_who_chose_that(pool: PgPool) {
+    let (world, jens) = linked(&pool).await;
+    let World {
+        hub,
+        app,
+        jen,
+        kim,
+        project,
+        ..
+    } = &world;
+    let link_path = format!("{}/link", code_path(&world));
+    let choose = |who, on: bool| call(app, "PATCH", &link_path, json!({"autoPush": on}), who);
+    let kims = chat_of(&pool, &world, kim, "kim").await;
+
+    // The owner's choice is the owner's: Kim's Sync stays, and nothing is said about it.
+    let (_, on) = choose(jen, true).await;
+    assert_eq!(on["link"]["autoPush"], true, "{on}");
+    assert_eq!(link_of(app, *project, kim).await["autoPush"], false);
+    synced(&pool, &world, kim, &kims, "two.txt").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(holds(hub, "jen/first"), "");
+    let link = link_of(app, *project, kim).await;
+    assert_eq!(
+        (&link["toPush"], &link["pushError"]),
+        (&json!(2), &Value::Null),
+        "{link}"
+    );
+    let main = synced(&pool, &world, jen, &jens, "three.txt").await;
+    until("Jen's push", || holds(hub, "jen/first") == main).await;
+
+    // Kim chooses for herself, without being the owner.
+    let (status, on) = choose(kim, true).await;
+    assert_eq!(status, StatusCode::OK, "{on}");
+    assert_eq!(on["link"]["autoPush"], true, "{on}");
+    let main = synced(&pool, &world, kim, &kims, "four.txt").await;
+    until("Kim's push", || holds(hub, "jen/first") == main).await;
+    let (_, off) = choose(jen, false).await;
+    assert_eq!(off["link"]["autoPush"], false);
+    assert_eq!(link_of(app, *project, kim).await["autoPush"], true);
+
+    // Another repository starts over for everyone, also when the first comes back.
+    for repository in ["jen/second", "jen/first"] {
+        let (status, said) = relink(&world, repository).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        let link = link_of(app, *project, kim).await;
+        assert_eq!(link["autoPush"], false, "{repository}: {link}");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_push_that_waited_goes_where_the_project_is_linked_by_then(pool: PgPool) {
+    let (world, _) = linked(&pool).await;
+    let World {
+        hub,
+        app,
+        kim,
+        project,
+        ..
+    } = &world;
+    let push_path = format!("{}/push", code_path(&world));
+    let main = main_of(&pool, *project).await;
+
+    // Kim presses Push while Jen moves the project to the other repository.
+    let gate = hub.hold("jen/second");
+    let push = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let opened = async {
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            gate.add_permits(10);
+        };
+        tokio::join!(call(app, "POST", &push_path, Value::Null, kim), opened).0
+    };
+    let ((moved, said), (pushed, answer)) = tokio::join!(relink(&world, "jen/second"), push);
+    assert_eq!(moved, StatusCode::OK, "{said}");
+    assert_eq!(pushed, StatusCode::OK, "{answer}");
+    assert_eq!(answer["link"]["repository"], "jen/second", "{answer}");
+    assert_eq!(holds(hub, "jen/first"), "");
+    assert_eq!(holds(hub, "jen/second"), main);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_link_is_removed_at_once_and_stops_a_push_that_has_not_begun(pool: PgPool) {
+    let (world, _) = linked(&pool).await;
+    let World {
+        hub,
+        app,
+        jen,
+        kim,
+        project,
+        ..
+    } = &world;
+    let push_path = format!("{}/push", code_path(&world));
+    let link_path = format!("{}/link", code_path(&world));
+
+    let gate = hub.hold("jen/first");
+    let unlink = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let within = std::time::Duration::from_secs(5);
+        let gone = call(app, "DELETE", &link_path, Value::Null, jen);
+        let (status, _) = tokio::time::timeout(within, gone).await.unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        gate.add_permits(10);
+    };
+    let ((status, said), ()) =
+        tokio::join!(call(app, "POST", &push_path, Value::Null, kim), unlink);
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    let why = said["error"]["message"].as_str().unwrap();
+    assert!(why.contains("no longer linked to jen/first"), "{why}");
+    assert_eq!(holds(hub, "jen/first"), "");
+    assert!(link_of(app, *project, jen).await.is_null());
+}
+
+/// Another server's change to the link, which no turn here holds back, while git sends.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_push_never_writes_on_the_link_that_replaced_its_own(pool: PgPool) {
+    use std::os::unix::fs::PermissionsExt;
+    let (world, _) = linked(&pool).await;
+    let World {
+        hub,
+        app,
+        kim,
+        project,
+        dirs,
+        ..
+    } = &world;
+    let push_path = format!("{}/push", code_path(&world));
+    let main = main_of(&pool, *project).await;
+    let (began, go) = (dirs.path().join("began"), dirs.path().join("go"));
+    let hook = hub.bare("jen/first").join("hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\n",
+            began.display(),
+            go.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let elsewhere = async {
+        until("the push", || began.exists()).await;
+        sqlx::query("UPDATE project_code_links SET repo_id = 902, name = 'second', url = 'https://github.example/jen/second' WHERE project_id = $1")
+            .bind(project)
+            .execute(&pool)
+            .await
+            .unwrap();
+        std::fs::write(&go, "").unwrap();
+    };
+    let ((status, said), ()) =
+        tokio::join!(call(app, "POST", &push_path, Value::Null, kim), elsewhere);
+    // It did happen, so it is no failure; the new link knows nothing of it.
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert_eq!(holds(hub, "jen/first"), main);
+    assert!(
+        said["notice"].as_str().unwrap().contains("jen/first"),
+        "{said}"
+    );
+    assert_eq!(said["link"]["repository"], "jen/second");
+    assert_eq!(said["link"]["toPush"], 1, "{said}");
+    assert!(said["link"]["pushedAt"].is_null(), "{said}");
+}
+
+/// A link of a development install that pushed after every Sync: from now on that is the
+/// choice of the person who linked it.
+#[sqlx::test(migrations = false)]
+async fn an_older_links_switch_becomes_the_choice_of_who_made_it(pool: PgPool) {
+    let up_to = |last: i64| {
+        let mut some = sqlx::migrate!("./migrations");
+        some.migrations = some
+            .iter()
+            .filter(|m| m.version <= last)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        some
+    };
+    up_to(142).run(&pool).await.unwrap();
+    let (jen, kim) = (Uuid::new_v4(), Uuid::new_v4());
+    for (id, name) in [(jen, "jen"), (kim, "kim")] {
+        sqlx::query(
+            "INSERT INTO users(id, username, display_name, role) VALUES($1, $2, $2, 'user')",
+        )
+        .bind(id)
+        .bind(name)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let (on, off, nobody) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    for (project, linked_by, auto) in [
+        (on, Some(jen), true),
+        (off, Some(kim), false),
+        (nobody, None, true),
+    ] {
+        sqlx::query("INSERT INTO projects(id, owner_id, name) VALUES($1, $2, 'Work')")
+            .bind(project)
+            .bind(jen)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO project_code_links(project_id, repo_id, owner, name, branch, url, auto_push, linked_by) VALUES($1, 901, 'jen', 'first', 'main', 'https://github.example/jen/first', $2, $3)")
+            .bind(project)
+            .bind(auto)
+            .bind(linked_by)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    up_to(143).run(&pool).await.unwrap();
+    let choices: Vec<(Uuid, Uuid, i64)> =
+        sqlx::query_as("SELECT project_id, owner_id, repo_id FROM project_code_push_choices")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(choices, [(on, jen, 901)]);
 }

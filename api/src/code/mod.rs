@@ -432,8 +432,8 @@ async fn sync(
     Ok(Json(out))
 }
 
-/// A Sync that moved the project's main goes on to GitHub when the project's link
-/// says so.
+/// A Sync that moved the project's main goes on to GitHub when the person who synced
+/// chose that for the linked repository.
 pub fn shared(s: &AppState, user: &Identity, project: Uuid, outcome: &Value) {
     if outcome["shared"].as_bool() == Some(true) {
         link::after_sync(s, user, project);

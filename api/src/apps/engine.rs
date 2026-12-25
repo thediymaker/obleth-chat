@@ -1530,11 +1530,11 @@ impl Run<'_> {
                 let keeps = !matches!(steps.as_slice(), [one] if one.stands_alone());
                 let (base, list, place) = (&*scope, &list, &place);
                 // The first item to fail ends the loop; the items after it are not run.
-                let results: Vec<Arc<Held>> = stream::iter(0..count)
+                let mut results: Vec<(usize, Arc<Held>)> = stream::iter(0..count)
                     .map(|i| async move {
                         let here = format!("{place}[{i}]");
                         if let Some(value) = self.kept(&here).await? {
-                            return self.keep(step, value).await;
+                            return Ok((i, self.keep(step, value).await?));
                         }
                         let mut each = base.clone();
                         each.item = Some(list.below([i.to_string().as_str()].into_iter()));
@@ -1546,11 +1546,15 @@ impl Run<'_> {
                         if let Some(hold) = self.hold.as_ref().filter(|_| keeps) {
                             hold.item(&here, &result.value).await?;
                         }
-                        Ok::<_, String>(result)
+                        Ok::<_, String>((i, result))
                     })
-                    .buffered(concurrency.unwrap_or(4) as usize)
+                    // As they end, so that one which fails ends the loop at once and
+                    // does not wait for a long copy before it.
+                    .buffer_unordered(concurrency.unwrap_or(4) as usize)
                     .try_collect()
                     .await?;
+                results.sort_unstable_by_key(|(i, _)| *i);
+                let results = results.into_iter().map(|(_, result)| result).collect();
                 Ok((Gave::Went(Flow::Next(Held::list(results))), None))
             }
             Step::Search {

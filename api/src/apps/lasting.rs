@@ -285,8 +285,6 @@ pub async fn sweep(state: &AppState) -> Result<usize, sqlx::Error> {
 enum Left {
     /// It ended, with its result and trace.
     Ended(Result<Arc<Held>, String>, Vec<Value>),
-    /// It cannot go on, so what it started is to be cancelled as this person.
-    Refused(String, Option<Uuid>),
     /// It was stopped or deleted, its person may no longer run apps, another replica has
     /// it, or Chat is shutting down here.
     LetGo,
@@ -297,16 +295,15 @@ async fn carry(state: AppState, taken: Taken, _slot: SemaphorePermit<'static>) {
     let pool = state.store.pool.clone();
     let left = match load(&state, run, claim).await {
         Ok(Ok(work)) => follow(&state, run, claim, work).await,
-        Ok(Err((why, actor))) => Left::Refused(why, actor),
+        Ok(Err(why)) => Left::Ended(Err(why), vec![]),
         // The claim runs out and the run is taken up again.
         Err(error) => {
             tracing::warn!(run = %run, "could not read an app run: {error}");
             return;
         }
     };
-    let (result, trace, cancel) = match left {
-        Left::Ended(result, trace) => (result, trace, None),
-        Left::Refused(why, actor) => (Err(why), vec![], actor),
+    let (result, trace) = match left {
+        Left::Ended(result, trace) => (result, trace),
         // Another replica, or this one, need not wait for the claim to run out. With no
         // claim on it the run was let go, not lost in a crash.
         Left::LetGo => {
@@ -321,9 +318,13 @@ async fn carry(state: AppState, taken: Taken, _slot: SemaphorePermit<'static>) {
         }
     };
     let mut pause = Duration::from_millis(500);
+    let mut ended = None;
     for _ in 0..6 {
         match end(&pool, run, claim, &result, &trace).await {
-            Ok(()) => break,
+            Ok(actor) => {
+                ended = actor;
+                break;
+            }
             Err(error) => {
                 tracing::warn!(run = %run, "could not save how an app run ended: {error}");
                 tokio::time::sleep(pause).await;
@@ -331,7 +332,8 @@ async fn carry(state: AppState, taken: Taken, _slot: SemaphorePermit<'static>) {
             }
         }
     }
-    if let Some(actor) = cancel {
+    // A run that failed in one place may still copy in another, as in a For each.
+    if let (Err(_), Some(actor)) = (&result, ended) {
         if let Err(error) = cancel_transfers(&state, run, actor).await {
             tracing::warn!(run = %run, "could not cancel the transfers of an app run: {error}");
         }
@@ -352,22 +354,24 @@ async fn cancel_transfers(state: &AppState, run: Uuid, actor: Uuid) -> Result<()
     cancelled.map(|_| ())
 }
 
+/// Saves how a run ended and gives the person it ran for, or nothing when it was no
+/// longer this holder's to end.
 async fn end(
     pool: &PgPool,
     run: Uuid,
     claim: Uuid,
     result: &Result<Arc<Held>, String>,
     trace: &[Value],
-) -> Result<(), sqlx::Error> {
+) -> Result<Option<Uuid>, sqlx::Error> {
     let (status, output, error) = match result {
         Ok(held) => ("completed", &held.value, None),
         Err(e) => ("failed", &Value::Null, Some(e)),
     };
     let mut tx = pool.begin().await?;
-    let ended = sqlx::query(&format!(
+    let ended: Option<Option<Uuid>> = sqlx::query_scalar(&format!(
         "UPDATE app_runs r SET status = $3, output = $4, error = $5, finished_at = NOW(), now = NULL, claim = NULL, claimed_until = NULL,
              trace = CASE WHEN $6 = '[]'::jsonb THEN {KEPT_TRACE} ELSE $6 END
-         WHERE id = $1 AND claim = $2 AND status = 'running'"
+         WHERE id = $1 AND claim = $2 AND status = 'running' RETURNING actor_id"
     ))
     .bind(run)
     .bind(claim)
@@ -375,12 +379,13 @@ async fn end(
     .bind(output)
     .bind(error)
     .bind(sqlx::types::Json(trace))
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    if ended.rows_affected() == 1 {
+    if ended.is_some() {
         forget_steps(&mut tx, run).await?;
     }
-    tx.commit().await
+    tx.commit().await?;
+    Ok(ended.flatten())
 }
 
 async fn forget_steps(tx: &mut sqlx::PgConnection, run: Uuid) -> Result<(), sqlx::Error> {
@@ -412,12 +417,12 @@ type Row = (
     chrono::DateTime<chrono::Utc>,
 );
 
-/// What a run needs to go on, or why it cannot and whose transfers to cancel.
+/// What a run needs to go on, or why it cannot.
 async fn load(
     state: &AppState,
     run: Uuid,
     claim: Uuid,
-) -> Result<Result<Work, (String, Option<Uuid>)>, sqlx::Error> {
+) -> Result<Result<Work, String>, sqlx::Error> {
     let pool = &state.store.pool;
     let (app, actor, inputs, definition, crashes, on, started): Row = sqlx::query_as(
         "SELECT app_id, actor_id, inputs, definition, crashes, now->>'title', started_at FROM app_runs WHERE id = $1 AND claim = $2",
@@ -426,7 +431,7 @@ async fn load(
     .bind(claim)
     .fetch_one(pool)
     .await?;
-    let cannot = |why: &str| Ok(Err((why.to_owned(), actor)));
+    let cannot = |why: &str| Ok(Err(why.to_owned()));
     let user = match actor {
         Some(actor) => crate::background::identity_of(pool, actor).await?,
         None => None,

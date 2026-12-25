@@ -2906,6 +2906,54 @@ async fn a_stop_while_a_copy_is_being_sent_cancels_it_too(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_run_that_fails_cancels_the_copies_beside_the_one_that_failed(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    connect(&f, &admin, "code-alice").await;
+    let app = published(
+        &f,
+        &admin,
+        json!({
+            "inputs": [{"name": "data", "type": "folder", "required": true}],
+            "steps": [
+                {"type": "code", "id": "names", "title": "", "code": "return ['one', 'two'];"},
+                {"type": "for_each", "id": "each", "items": "{{steps.names}}", "steps": [
+                    {"type": "copy_files", "id": "copy", "title": "Copy", "from": "{{inputs.data}}", "to": {"collection": DESTINATION, "path": "/scratch"}, "into": "{{item}}"}
+                ]}
+            ]
+        }),
+    )
+    .await;
+    let given = json!({"data": {"collection": SOURCE, "path": "/data/run-7/"}});
+    let run = begin(&f, &admin, &app, given).await;
+    let both = |r: &Value| r["transfers"].as_array().is_some_and(|t| t.len() == 2);
+    until(&f, &admin, &app, &run, both).await;
+    // The second item's copy is the one that fails, and the first is still going.
+    let tasks: Vec<String> = sqlx::query_scalar(
+        "SELECT t.task_id::text FROM globus_transfers t JOIN globus_submissions s ON s.submission_id = t.submission_id
+         WHERE t.app_run_id = $1::uuid ORDER BY s.document::text LIKE '%/scratch/two%' DESC",
+    )
+    .bind(&run)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let task = |i: usize| tasks[i].clone();
+    f.stand.lock().unwrap().tasks.get_mut(&task(0)).unwrap()["status"] = json!("FAILED");
+    nudge(&f, &run).await;
+    let failed = until(&f, &admin, &app, &run, |r| r["status"] != "running").await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let cancel = |i: usize| format!("/v0.10/task/{}/cancel", task(i));
+    for _ in 0..100 {
+        if requests(&f, "POST", &cancel(1)).len() == 1 {
+            assert!(requests(&f, "POST", &cancel(0)).is_empty());
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the other copy went on");
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn two_runs_of_the_same_copy_have_a_transfer_each(pool: PgPool) {
     let f = fixture(pool.clone()).await;
     let admin = set_up(&f).await;

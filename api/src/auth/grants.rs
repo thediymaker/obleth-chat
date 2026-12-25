@@ -671,8 +671,9 @@ impl Grants {
     /// unless another refresh replaced the grant's token meanwhile: then it returns
     /// false and ends nothing. The provider already refused the token, so it is not
     /// queued for revocation.
-    /// `shut_out` says the person's groups no longer let them in at all, which ends the
-    /// tokens of their other single sign-ons too, as a refused sign-in does.
+    /// `shut_out` says the person's groups no longer let them in at all, which ends
+    /// their other single sign-ons and the tokens of those too, as a refused sign-in
+    /// does. Password sign-ins stay.
     async fn end(&self, grant: &GrantRow, reason: &str, shut_out: bool) -> Result<bool, ApiError> {
         let mut tx = self.pool.begin().await?;
         if shut_out {
@@ -692,19 +693,37 @@ impl Grants {
             .bind(grant.id)
             .execute(&mut *tx)
             .await?;
-        end_session(&mut tx, grant.user_id, grant.session_id).await?;
+        let mut details = json!({"userId": grant.user_id, "reason": reason});
         if shut_out {
-            super::tokens::revoke_single_sign_on(&mut tx, grant.user_id).await?;
+            let sessions =
+                sqlx::query("DELETE FROM auth_sessions WHERE user_id = $1 AND single_sign_on")
+                    .bind(grant.user_id)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+            let tokens = super::tokens::revoke_single_sign_on(&mut tx, grant.user_id).await?;
+            if sessions > 0 {
+                details["sessionsEnded"] = json!(sessions);
+            }
+            if tokens > 0 {
+                details["tokensEnded"] = json!(tokens);
+            }
         }
+        end_session(&mut tx, grant.user_id, grant.session_id).await?;
         audit::record(
             &mut *tx,
             None,
             Action::SIGN_IN_ENDED,
             Target::session(grant.session_id),
-            json!({"userId": grant.user_id, "reason": reason}),
+            details,
         )
         .await?;
         tx.commit().await?;
+        if shut_out {
+            // The other sign-ins' grants are live at the provider still.
+            let grants = self.clone();
+            self.tasks.spawn(async move { grants.revoke_ended().await });
+        }
         tracing::info!(reason, "the identity provider ended a sign-in");
         Ok(true)
     }

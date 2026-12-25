@@ -5193,21 +5193,52 @@ async fn a_refresh_that_no_longer_lists_the_person_ends_the_sign_in() {
         );
     }
     assert_eq!(issuer.presented.lock().await.len(), 3);
-    // No longer listed.
-    *issuer.refresh_claims.lock().await = Some(json!({"sub":"student","groups":["students"]}));
-    expire(&db.pool, "1 minute").await;
-    assert_eq!(
-        authenticated(&app, &cookie).await,
-        (StatusCode::OK, json!(false))
-    );
-    let (sessions, reason): (i64, String) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM auth_sessions), \
-         (SELECT metadata->>'reason' FROM audit_events WHERE action = 'sign_in_ended')",
+    // No longer listed. A second browser's sign-in, whose own token lasts, ends with
+    // the first; a password session is another credential and stays.
+    *issuer.refresh_claims.lock().await = None;
+    let other = oidc_cookie(&app, &issuer, "member", "student").await;
+    let others = issuer.refresh.lock().await.last().cloned().unwrap();
+    let password = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO auth_sessions(id,user_id,token_hash,expires_at) \
+         SELECT $1, user_id, $2, NOW() + INTERVAL '1 hour' FROM auth_sessions LIMIT 1",
     )
-    .fetch_one(&db.pool)
+    .bind(password)
+    .bind(digest("a password session"))
+    .execute(&db.pool)
     .await
     .unwrap();
-    assert_eq!((sessions, reason.as_str()), (0, "not_allowed"));
+    sqlx::query(
+        "UPDATE oidc_grants SET access_expires_at = NOW() - INTERVAL '1 minute' \
+         WHERE session_id = (SELECT id FROM auth_sessions WHERE single_sign_on ORDER BY created_at LIMIT 1)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    *issuer.refresh_claims.lock().await = Some(json!({"sub":"student","groups":["students"]}));
+    for cookie in [&cookie, &other] {
+        assert_eq!(
+            authenticated(&app, cookie).await,
+            (StatusCode::OK, json!(false))
+        );
+    }
+    // The other browser was not asked about: the first one's answer ended it.
+    assert_eq!(issuer.presented.lock().await.len(), 4);
+    let left: Vec<Uuid> = sqlx::query_scalar("DELETE FROM auth_sessions RETURNING id")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, [password]);
+    let details: Value =
+        sqlx::query_scalar("SELECT metadata FROM audit_events WHERE action = 'sign_in_ended'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (&details["reason"], &details["sessionsEnded"]),
+        (&json!("not_allowed"), &json!(2)),
+        "{details}"
+    );
     // The token the provider gave with that refresh; checked below, once the
     // refreshes under way have finished.
     let newest = issuer.refresh.lock().await.last().cloned().unwrap();
@@ -5230,7 +5261,8 @@ async fn a_refresh_that_no_longer_lists_the_person_ends_the_sign_in() {
     .unwrap();
     assert_eq!(reasons, ["not_allowed", "claim_missing"]);
     auth.grants().unwrap().finish().await;
-    assert!(issuer.revoked.lock().await.contains(&newest));
+    let revoked = issuer.revoked.lock().await.clone();
+    assert!(revoked.contains(&newest) && revoked.contains(&others));
     task.abort();
     db.close().await;
 }

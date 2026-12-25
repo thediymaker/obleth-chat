@@ -1822,6 +1822,15 @@ async fn a_sync_goes_on_to_github_only_for_who_chose_that(pool: PgPool) {
     assert_eq!(off["link"]["autoPush"], false);
     assert_eq!(link_of(app, *project, kim).await["autoPush"], true);
 
+    // Connecting again as the same account keeps the choice; as another one it does not,
+    // whose rights nobody lent to a Sync.
+    connect(app, kim, "code-kim", "/settings/mcp").await;
+    assert_eq!(link_of(app, *project, kim).await["autoPush"], true);
+    connect(app, kim, "code-kimberly", "/settings/mcp").await;
+    assert_eq!(link_of(app, *project, kim).await["autoPush"], false);
+    let (_, on) = choose(kim, true).await;
+    assert_eq!(on["link"]["autoPush"], true, "{on}");
+
     // Another repository starts over for everyone, also when the first comes back.
     for repository in ["jen/second", "jen/first"] {
         let (status, said) = relink(&world, repository).await;

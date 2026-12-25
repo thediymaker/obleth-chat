@@ -1243,6 +1243,17 @@ async fn save_account(
 ) -> Result<(), ApiError> {
     let connections = connections(s)?;
     let saved = serde_json::to_string(tokens).map_err(|_| ApiError::internal())?;
+    let mut tx = s.store.pool.begin().await?;
+    // Someone may connect again without disconnecting first, and as somebody else on
+    // GitHub: that their Syncs go on to it was chosen for the account they had.
+    sqlx::query(
+        "DELETE FROM project_code_push_choices WHERE owner_id = $1
+            AND NOT EXISTS (SELECT 1 FROM github_accounts WHERE owner_id = $1 AND github_id = $2)",
+    )
+    .bind(user)
+    .bind(who.0)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("INSERT INTO github_accounts(owner_id,kind,github_id,login,name,tokens) VALUES($1,'app',$2,$3,$4,$5)
         ON CONFLICT (owner_id) DO UPDATE SET kind='app', github_id=$2, login=$3, name=$4, tokens=$5, status='connected', connected_at=NOW(), updated_at=NOW()")
         .bind(user)
@@ -1250,8 +1261,9 @@ async fn save_account(
         .bind(&who.1)
         .bind(&who.2)
         .bind(connections.seal_value(&account_aad(user), &saved))
-        .execute(&s.store.pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 

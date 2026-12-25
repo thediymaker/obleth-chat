@@ -89,18 +89,19 @@ fn program(word: &str) -> &str {
 fn command_runs_code(command: &str) -> bool {
     let command = command.to_ascii_lowercase();
     let words: Vec<&str> = command
-        .split(|c: char| c.is_whitespace() || "/;&|()'\"`=$<>".contains(c))
+        .split(|c: char| c.is_whitespace() || "/;&|()'\"`=$<>[]".contains(c))
         .filter(|word| !word.is_empty())
         .map(program)
         .collect();
     words.iter().enumerate().any(|(i, word)| {
-        let does = words[i + 1..].iter().find(|word| !word.starts_with('-'));
+        // Options and their values, extras and versions may stand before what it does.
+        let does = || words[i + 1..].iter().take_while(|word| **word != "run");
         RUNS_CODE.contains(word)
             || word.starts_with("jupyter-")
             || (*word == "notebook" && i > 0 && words[i - 1] == "-m")
             || RUNS_CODE_WITH
                 .iter()
-                .any(|(name, with)| word == name && does.is_some_and(|does| with.contains(does)))
+                .any(|(name, with)| word == name && does().any(|does| with.contains(does)))
     })
 }
 
@@ -112,12 +113,13 @@ fn tool_answer(path: &str, start: &str) -> bool {
     match path {
         // Only a Jupyter server open to anyone lists its kernels unasked.
         "/api/kernelspecs" => has(&["\"kernelspecs\""]),
-        // ttyd's whole answer is one token.
+        // ttyd's whole answer is one token, which is empty when it asks for no password.
+        // An app's own answer here holds a token.
         "/token" => json
             .as_ref()
             .and_then(Value::as_object)
             .is_some_and(|answer| {
-                answer.len() == 1 && answer.get("token").is_some_and(Value::is_string)
+                answer.len() == 1 && answer.get("token").is_some_and(|token| token == "")
             }),
         "/auth_token.js" => has(&["gotty_auth_token"]),
         // code-server
@@ -1544,13 +1546,14 @@ async fn look_or_start(sb: &Sandboxes, sandbox: &Sandbox) -> Result<Look, String
     );
     // One look and start at a time, so two callers never start the server twice.
     let turn = sb.inner.servers.take(&sandbox.slug).await;
+    // Read before the look: another replica's start, which has no turn to wait for here,
+    // must not have its server recorded as the one this look finds.
+    let number = sb.server_starts(sandbox).await.map_err(|e| e.1)?;
     let (out, _, _) = sh(sb, sandbox, &probe, &[], None, Duration::from_secs(15)).await?;
     let port = sandbox.port as u16;
     let mut words = out.split_whitespace();
     let kind = words.next().unwrap_or("none");
     if kind == "running" {
-        // The start this server came from, as no other begins while the turn is held.
-        let number = sb.server_starts(sandbox).await.map_err(|e| e.1)?;
         drop(turn);
         let current = sb.preview_port(sandbox).await.map_err(|e| e.1)?;
         let port = words
@@ -2409,6 +2412,9 @@ mod tests {
             "./code-server-4.96.2-linux-arm64/bin/start",
             "uvx marimo@latest edit nb.py",
             "marimo -y new",
+            "marimo --log-level debug edit nb.py",
+            "uvx 'marimo[recommended]==0.9.1' edit nb.py",
+            "uvx --with pandas jupyterlab[extra] --no-browser",
             "marimo tutorial intro",
             "rstudio-server start",
             "/usr/lib/rstudio-server/bin/rserver",
@@ -2425,6 +2431,7 @@ mod tests {
             "python3 -m http.server 3000 --bind 0.0.0.0",
             "uvicorn jupyter_viewer:app --port 3000",
             "uvx marimo@latest run nb.py",
+            "uvx 'marimo[recommended]' run new",
             "node server-code.js",
             "npx serve@14 dist",
             "./dashboard-v2.x86_64 --port 3000",
@@ -2480,6 +2487,7 @@ mod tests {
                 "<!doctype html><title>An app that answers every path</title>",
             ),
             ("/token", r#"{"token":"abc","expires_in":3600}"#),
+            ("/token", r#"{"token":"abc"}"#),
             ("/token", "ok"),
             ("/healthz", r#"{"status":"alive"}"#),
             ("/healthz", "ok"),

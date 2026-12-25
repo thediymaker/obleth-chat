@@ -1328,7 +1328,7 @@ async fn other_tools_that_run_code_are_found_by_their_answers(pool: PgPool) {
         ("/healthz", r#"{"status":"alive","lastHeartbeat":1}"#, false),
         ("/settings", r#"{"httpNodeRoot":"/"}"#, false),
         ("/healthz", r#"{"status":"ok"}"#, true),
-        ("/token", r#"{"token":"abc","user":"reader"}"#, true),
+        ("/token", r#"{"token":"abc"}"#, true),
     ] {
         let port = serve_answer(path, answer).await;
         sqlx::query("UPDATE sandboxes SET preview_port=$1,owner_only=FALSE")
@@ -3403,6 +3403,56 @@ async fn a_late_look_never_opens_a_newer_servers_preview(pool: PgPool) {
         .await
         .unwrap();
     tools::check_shared(&sandboxes, &old).await.unwrap();
+    let shown: Option<i32> = sqlx::query_scalar("SELECT preview_port FROM sandboxes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(shown, None);
+}
+
+/// A look that found a server running records it only as the start it looked at: another
+/// replica may begin the next one, which this replica holds no turn for, meanwhile.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_look_that_another_start_overtook_records_nothing(pool: PgPool) {
+    use obleth_chat::sandbox::tools;
+    let kube = Arc::new(FakeKube::default());
+    let home = running_pod(&kube);
+    let (app, sandboxes) = app_with(pool.clone(), Some(DOMAIN), Some(kube)).await;
+    login(&app).await;
+    let port = serve_answer("/", "an app").await;
+    workspace(&pool, port, "running").await;
+    std::fs::create_dir_all(home.path().join("workspace").join(SLUG)).unwrap();
+    sqlx::query("UPDATE sandboxes SET preview_port=NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let file = |name: &str| home.path().join(format!("tmp/obleth-{SLUG}.{name}"));
+    std::fs::write(file("port"), port.to_string()).unwrap();
+    std::fs::write(file("kind"), "custom").unwrap();
+    // The look reads the server's process from a pipe, so it waits there for us.
+    let pid = file("pid");
+    let made = std::process::Command::new("mkfifo").arg(&pid).status();
+    assert!(made.unwrap().success());
+    let sandbox = project(&sandboxes, &pool).await;
+    let look = tokio::spawn(async move { tools::ensure_dev_server(&sandboxes, &sandbox).await });
+    // Opening the pipe to write lasts until the look reads it.
+    let opened = tokio::task::spawn_blocking(move || {
+        let pipe = std::fs::OpenOptions::new().write(true).open(&pid).unwrap();
+        (pipe, pid)
+    });
+    let (mut pipe, pid) = tokio::time::timeout(Duration::from_secs(14), opened)
+        .await
+        .expect("the look reads the process")
+        .unwrap();
+    sqlx::query("UPDATE sandboxes SET server_starts=server_starts+1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    std::io::Write::write_all(&mut pipe, std::process::id().to_string().as_bytes()).unwrap();
+    drop(pipe);
+    let found = look.await.unwrap().unwrap().unwrap();
+    std::fs::remove_file(pid).unwrap();
+    assert_eq!((found.port, found.answering), (port, false));
     let shown: Option<i32> = sqlx::query_scalar("SELECT preview_port FROM sandboxes")
         .fetch_one(&pool)
         .await

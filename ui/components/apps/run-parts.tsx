@@ -26,6 +26,7 @@ export function RunNowLine({ now }: { now: RunNow | null | undefined }) {
         <LoaderCircle className="size-3.5 shrink-0 animate-spin text-muted-foreground" aria-hidden="true" />
         <span className="min-w-0">
           {now?.title || "Working"}
+          {now?.paused && <span className="block text-amber">Globus has stopped the transfer until you act there: {now.paused}. The run then goes on by itself.</span>}
           {now?.waiting && !now.need && <span className="block text-amber">Waiting to try again: {now.waiting}</span>}
         </span>
       </p>

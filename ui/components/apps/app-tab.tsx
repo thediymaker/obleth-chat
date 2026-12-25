@@ -4,7 +4,7 @@
 // builder, try the draft, publish it, and hand out keys for its API.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Braces, Copy, ExternalLink, KeyRound, MessageSquare, MousePointerClick, Plus, RefreshCw, Settings2, Trash2 } from "lucide-react";
+import { Braces, Copy, ExternalLink, KeyRound, MessageSquare, MousePointerClick, Plus, RefreshCw, Settings2, Square, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ErrorBox, Eyebrow, Loading } from "@/components/app-shell/page";
@@ -18,6 +18,7 @@ import { when } from "@/lib/format";
 import { keys, useModels } from "@/lib/queries";
 import {
   type App,
+  type AppKey,
   appKeys,
   type AppRun,
   chatPagePath,
@@ -31,6 +32,7 @@ import {
   publishApp,
   revokeKey,
   saveApp,
+  stopAnyRun,
   stopRun,
   tryApp,
   type TryResult,
@@ -38,7 +40,8 @@ import {
 } from "./api";
 import { DRAG_TYPE, FlowCanvas, type Selection } from "./flow-canvas";
 import { traceByStep } from "./layout";
-import { blank, type Definition, usesGlobus, freshId, insertStep, isInside, listAt, moveStep, moveStepTo, pathOf, removeStep, replaceStep, splitPath, staysPut, type Step, stepAt, type StepType, TYPE_HELP, TYPES } from "./model";
+import { blank, type Definition, usesGlobus, freshId, insertStep, isInside, listAt, moveStep, moveStepTo, pathOf, type Place, placeText, removeStep, replaceStep, splitPath, staysPut, type Step, stepAt, type StepType, TYPE_HELP, TYPES } from "./model";
+import { FolderList } from "./place-field";
 import { took } from "./run-parts";
 import { curlExample } from "./step-draft";
 import { StepIcon } from "./step-icon";
@@ -487,9 +490,10 @@ function ChatPageCard({ app }: { app: App }) {
   );
 }
 
-function ApiCard({ app, keys: list, onChanged }: { app: App; keys: { id: string; name: string; createdBy: string | null; lastUsedAt: string | null }[]; onChanged: () => void }) {
+function ApiCard({ app, keys: list, onChanged }: { app: App; keys: Pick<AppKey, "id" | "name" | "createdBy" | "lastUsedAt" | "folders">[]; onChanged: () => void }) {
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
+  const [folders, setFolders] = useState<Place[]>([]);
   const [error, setError] = useState("");
   const [secret, setSecret] = useState("");
   const [revoking, setRevoking] = useState<{ id: string; name: string } | null>(null);
@@ -512,6 +516,7 @@ function ApiCard({ app, keys: list, onChanged }: { app: App; keys: { id: string;
                 <small className="text-xs text-muted-foreground">
                   {k.createdBy || "Unknown"} · {k.lastUsedAt ? `last used ${when(k.lastUsedAt)}` : "never used"}
                 </small>
+                {app.globus && <small className="block text-xs break-all text-muted-foreground">{k.folders?.length ? `On Globus: ${k.folders.map(placeText).join(", ")}` : "Not on Globus"}</small>}
               </span>
               <Button size="xs" variant="outline" className="text-destructive-foreground" onClick={() => setRevoking(k)}>
                 Revoke
@@ -528,6 +533,7 @@ function ApiCard({ app, keys: list, onChanged }: { app: App; keys: { id: string;
         className="justify-self-start"
         onClick={() => {
           setName("");
+          setFolders([]);
           setError("");
           setCreating(true);
         }}
@@ -543,7 +549,7 @@ function ApiCard({ app, keys: list, onChanged }: { app: App; keys: { id: string;
             e.preventDefault();
             setError("");
             try {
-              const r = await createKey(app.id, name.trim());
+              const r = await createKey(app.id, name.trim(), folders);
               setCreating(false);
               setSecret(r.secret);
               onChanged();
@@ -555,6 +561,15 @@ function ApiCard({ app, keys: list, onChanged }: { app: App; keys: { id: string;
           <Field id="app-key-name" label="Name" help="Calls with this key run as you, on your allowance.">
             <Input id="app-key-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={80} required placeholder="Lab pipeline" autoFocus />
           </Field>
+          {app.globus && (
+            <Field
+              id="app-key-folders"
+              label="Folders on Globus"
+              help="Whoever holds the key can have this app read, list and write anything in these folders, as your Globus account. Everywhere else, and with no folder chosen, its Globus steps are refused. Copy files never works with a key. A symbolic link in a folder can lead out of it, so choose folders whose contents you know."
+            >
+              <FolderList id="app-key-folders" value={folders} onChange={setFolders} />
+            </Field>
+          )}
           <FormError message={error} />
           <FormActions>
             <Button type="submit">Create key</Button>
@@ -586,6 +601,7 @@ function ApiCard({ app, keys: list, onChanged }: { app: App; keys: { id: string;
 function RunsCard({ app, runs, onRefresh }: { app: App; runs: AppRun[]; onRefresh: () => void }) {
   const [open, setOpen] = useState<AppRun | null>(null);
   const [detail, setDetail] = useState<AppRun | null>(null);
+  const [stopping, setStopping] = useState(false);
   async function show(r: AppRun) {
     setOpen(r);
     setDetail(null);
@@ -595,6 +611,17 @@ function RunsCard({ app, runs, onRefresh }: { app: App; runs: AppRun[]; onRefres
       setOpen(null);
       toast(messageOf(e));
     }
+  }
+  async function stop(r: AppRun) {
+    setStopping(true);
+    try {
+      await stopAnyRun(app.id, r.id);
+    } catch (e) {
+      toast(messageOf(e));
+    }
+    await show({ ...r, status: "failed" });
+    setStopping(false);
+    onRefresh();
   }
   return (
     <section className="grid gap-3 rounded-lg border bg-card p-4">
@@ -639,6 +666,14 @@ function RunsCard({ app, runs, onRefresh }: { app: App; runs: AppRun[]; onRefres
             <Loading />
           ) : (
             <div className="grid gap-3">
+              {detail.status === "running" && (detail.trigger === "form" || detail.trigger === "test") && (
+                <div className="flex flex-wrap items-center gap-3">
+                  <Button variant="outline" size="sm" disabled={stopping} onClick={() => stop(detail)}>
+                    <Square /> {stopping ? "Stopping…" : "Stop"}
+                  </Button>
+                  <span className="text-xs text-muted-foreground">Whoever started it. Its transfers are cancelled too.</span>
+                </div>
+              )}
               <Eyebrow>Inputs</Eyebrow>
               <Json value={detail.inputs} />
               <Eyebrow>{detail.error ? "Error" : "Output"}</Eyebrow>

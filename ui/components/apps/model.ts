@@ -67,6 +67,7 @@ export interface Step {
   from?: PlaceRef;
   to?: PlaceRef;
   into?: string;
+  replace?: "different" | "newer";
   // list_folder, write_file
   folder?: PlaceRef;
   ending?: string;
@@ -172,7 +173,7 @@ const DEFAULTS = (model: string): Record<StepType, Partial<Step>> => ({
   if: { paths: [{ when: [{ value: "{{inputs.question}}", test: "is_empty" }], steps: [] }], otherwise: [] },
   for_each: { items: "{{inputs.items}}", steps: [], concurrency: 4 },
   http: { method: "GET", url: "https://", headers: {}, body: null },
-  copy_files: { from: "{{inputs.data}}", to: "", into: "" },
+  copy_files: { from: "{{inputs.data}}", to: "", into: "", replace: "different" },
   list_folder: { folder: "{{inputs.data}}", ending: "" },
   read_file: { file: "{{item}}" },
   write_file: { folder: "", name: "result.md", content: "{{steps.agent}}", overwrite: false },

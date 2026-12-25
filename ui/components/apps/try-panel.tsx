@@ -46,7 +46,8 @@ export function Trace({ trace, open = false }: { trace: TraceEntry[]; open?: boo
               </span>
               <span className="shrink-0 text-xs text-faint">{t.ok ? took(t.ms) : "failed"}</span>
             </summary>
-            <div className="px-3 pb-3">
+            <div className="grid gap-2 px-3 pb-3">
+              {t.note && <p className="text-xs text-muted-foreground">{t.note}</p>}
               <Json value={t.ok ? t.output : t.error} />
             </div>
           </details>

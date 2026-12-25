@@ -109,6 +109,31 @@ export function PlaceInput({ id, kind, value, onChange }: { id: string; kind: "f
   );
 }
 
+/** Folders to allow, picked one after the other. */
+export function FolderList({ id, value, onChange }: { id: string; value: Place[]; onChange: (value: Place[]) => void }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="grid gap-1.5">
+      {value.map((place, i) => (
+        <Chosen key={`${place.collection}${place.path}`} place={place} onClear={() => onChange(value.filter((_, j) => j !== i))} />
+      ))}
+      <Button id={id} type="button" variant="outline" size="sm" className="justify-self-start" onClick={() => setOpen(true)}>
+        <Folder /> Add a folder
+      </Button>
+      {open && (
+        <PlaceDialog
+          kind="folder"
+          onClose={() => setOpen(false)}
+          onChoose={(place) => {
+            onChange([...value.filter((p) => p.collection !== place.collection || p.path !== place.path), place]);
+            setOpen(false);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
 /** A step's file or folder: a reference to an input or an earlier step, or one chosen for good. */
 export function PlaceRefField({ id, kind, value, placeholder, onChange }: { id: string; kind: PlaceKind; value: PlaceRef; placeholder?: string; onChange: (value: PlaceRef) => void }) {
   const [open, setOpen] = useState(false);

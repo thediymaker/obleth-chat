@@ -29,7 +29,7 @@ describe("Globus steps and inputs", () => {
   const place = { collection: "c1", path: "/data/run-7/", name: "Campus storage" };
   it("read back the same through the editor, with a chosen place or a reference", () => {
     const steps: Step[] = [
-      { type: "copy_files", id: "copy", title: "", from: "{{inputs.data}}", to: place, into: "{{inputs.sample}}" },
+      { type: "copy_files", id: "copy", title: "", from: "{{inputs.data}}", to: place, into: "{{inputs.sample}}", replace: "newer" },
       { type: "list_folder", id: "list", title: "", folder: "{{steps.copy}}", ending: ".csv" },
       { type: "read_file", id: "read", title: "", file: "{{item}}" },
       { type: "write_file", id: "write", title: "", folder: place, name: "a.md", content: "x", overwrite: true },

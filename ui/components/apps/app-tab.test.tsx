@@ -164,4 +164,53 @@ describe("the App tab", () => {
     await waitFor(() => expect(sent).toHaveLength(2));
     expect(sent[1]![1].definition).toEqual(definition);
   });
+
+  it("a key for an app that works on Globus says what its holder reaches and takes folders", async () => {
+    const answers = request.getMockImplementation() as (path: string, options?: unknown) => Promise<unknown>;
+    const made: unknown[] = [];
+    const folder = { collection: "c1", path: "/lab/in/", name: "Campus storage" };
+    request.mockImplementation(async (path: string, options: { method?: string; body?: never } = {}) => {
+      if (path === "/api/projects/p1/app") return { app: { ...app, globus: true } };
+      if (path.endsWith("/keys") && options.method === "POST") {
+        made.push(options.body);
+        return { key: { id: "k2", name: "Lab" }, secret: "shown once" };
+      }
+      if (path.endsWith("/keys")) return { keys: [{ id: "k1", name: "Old", createdBy: "Ana", lastUsedAt: null, folders: [] }, { id: "k3", name: "New", createdBy: "Ana", lastUsedAt: null, folders: [folder] }] };
+      if (path.startsWith("/api/globus/collections?")) return { collections: [{ id: "c1", name: "Campus storage" }] };
+      if (path.startsWith("/api/globus/collections/c1/folder")) return { folder: { collection: { id: "c1", name: "Campus storage" }, path: "/lab/in/", entries: [], offset: 0, more: 0 } };
+      return answers(path, options);
+    });
+    renderTab();
+    expect(await screen.findByText("Not on Globus")).toBeInTheDocument();
+    expect(screen.getByText("On Globus: /lab/in/ on Campus storage")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Create key" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/symbolic link/i)).toBeInTheDocument();
+    await userEvent.type(within(dialog).getByLabelText("Name"), "Lab");
+    await userEvent.click(within(dialog).getByRole("button", { name: /Folders on Globus|Add a folder/ }));
+    await userEvent.click(await screen.findByRole("button", { name: /Campus storage/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "Choose this folder" }));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Create key" }));
+    await waitFor(() => expect(made).toEqual([{ name: "Lab", folders: [folder] }]));
+  });
+
+  it("the owner stops a run someone else started", async () => {
+    const answers = request.getMockImplementation() as (path: string, options?: unknown) => Promise<unknown>;
+    const going = { id: "r9", trigger: "form", version: 2, status: "running", startedAt: "2026-11-02T10:00:00Z", ms: null, inputs: {}, trace: [] };
+    let stopped = false;
+    request.mockImplementation(async (path: string, options: { method?: string } = {}) => {
+      if (path.endsWith("/runs/r9/stop")) {
+        stopped = options.method === "POST";
+        return null;
+      }
+      if (path.endsWith("/runs/r9")) return { run: stopped ? { ...going, status: "failed", error: "Stopped by the app's owner" } : going };
+      if (path.endsWith("/runs")) return { runs: [going] };
+      return answers(path, options);
+    });
+    renderTab();
+    await userEvent.click(await screen.findByRole("button", { name: /Page · v2/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "Stop" }));
+    expect(await screen.findByText("Stopped by the app's owner")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
+  });
 });

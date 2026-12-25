@@ -189,6 +189,8 @@ export interface TraceEntry {
   output?: string;
   error?: string;
   path?: string;
+  /** Beside the step, such as how many files a copy left as they were. */
+  note?: string;
 }
 export interface StepRun {
   ok: boolean;

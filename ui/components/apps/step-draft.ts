@@ -38,6 +38,7 @@ export interface StepDraft {
   from: PlaceRef;
   to: PlaceRef;
   into: string;
+  replace: "different" | "newer";
   folder: PlaceRef;
   ending: string;
   file: PlaceRef;
@@ -83,6 +84,7 @@ export function toDraft(s: Step): StepDraft {
     from: s.from ?? "",
     to: s.to ?? "",
     into: s.into || "",
+    replace: s.replace || "different",
     folder: s.folder ?? "",
     ending: s.ending || "",
     file: s.file ?? "",
@@ -138,7 +140,7 @@ export function fromDraft(d: StepDraft, old: Step): Step {
     );
     Object.assign(s, { method: d.method, url: d.url.trim(), headers, body: d.body.trim() ? parseLoose(d.body) : null });
   }
-  if (s.type === "copy_files") Object.assign(s, { from: d.from, to: d.to, into: d.into.trim() });
+  if (s.type === "copy_files") Object.assign(s, { from: d.from, to: d.to, into: d.into.trim(), replace: d.replace });
   if (s.type === "list_folder") Object.assign(s, { folder: d.folder, ending: d.ending.trim() });
   if (s.type === "read_file") s.file = d.file;
   if (s.type === "write_file") Object.assign(s, { folder: d.folder, name: d.name.trim(), content: d.content, overwrite: d.overwrite });

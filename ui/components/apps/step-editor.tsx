@@ -215,7 +215,18 @@ function TypeFields({ d, set }: { d: StepDraft & { type: string }; set: (patch: 
           <FormField id="app-step-into" label="In a folder below it (optional)" help="Such as {{inputs.sample}}. It is made when it is not there.">
             <Input id="app-step-into" value={d.into} onChange={(e) => set({ into: e.target.value })} />
           </FormField>
-          <p className="text-xs text-muted-foreground">Waits until everything is there, for as long as it takes. A file that is already there is replaced only by a newer one. For the next steps, <code className="font-mono">{`{{steps.${d.id || "copy"}}}`}</code> is the copy itself, and <code className="font-mono">{`{{steps.${d.id || "copy"}.folder}}`}</code> the folder it is in.</p>
+          <FormField id="app-step-replace" label="Files already there" help={d.replace === "newer" ? "A different file that is as new stays, and the next steps read that one. The run says how many were left." : "What is there afterwards is what was copied. A file changed there since is replaced too."}>
+            <Select value={d.replace} onValueChange={(replace) => set({ replace: replace as StepDraft["replace"] })}>
+              <SelectTrigger id="app-step-replace" className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="different">Replace when the contents differ</SelectItem>
+                <SelectItem value="newer">Replace only with a newer file</SelectItem>
+              </SelectContent>
+            </Select>
+          </FormField>
+          <p className="text-xs text-muted-foreground">Waits until everything is there, for as long as it takes. For the next steps, <code className="font-mono">{`{{steps.${d.id || "copy"}}}`}</code> is the copy itself, and <code className="font-mono">{`{{steps.${d.id || "copy"}.folder}}`}</code> the folder it is in.</p>
         </>
       );
     case "list_folder":

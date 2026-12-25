@@ -13,9 +13,10 @@ import { Markdown } from "@/components/chat/markdown-view";
 import { TransferCard } from "@/components/chat/transfer-card";
 import { FormError, messageOf } from "@/components/manage/kit";
 import { Button } from "@/components/ui/button";
+import { ApiError } from "@/lib/api";
 import { when } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { type AppPage, type AppRun, getMyRun, listMyRuns, myRunKey, myRunsKey, startRun, stopRun } from "./api";
+import { type AppPage, appPageKey, type AppRun, getMyRun, listMyRuns, myRunKey, myRunsKey, startRun, stopRun, type ToldPlace } from "./api";
 import { inputLabel, InputFields } from "./input-fields";
 import { type Field, isPlace, placeText } from "./model";
 import { RunNowLine, took } from "./run-parts";
@@ -65,6 +66,57 @@ export function Answer({ value }: { value: unknown }) {
   );
 }
 
+/** Text with an app's references in words: an input by its label, anything else as what it is. */
+export const inWords = (text: string) =>
+  text.replace(/\{\{\s*([^{}]*?)\s*\}\}/g, (_, path: string) => {
+    const input = path.match(/^inputs\.([a-z0-9_]+)$/)?.[1];
+    return input ? `‹${inputLabel(input)}›` : "‹worked out during the run›";
+  });
+/** What a step does on Globus that the person does not pick, as one line. */
+export function toldLine(t: ToldPlace): string {
+  const write = t.does === "copy_to" || t.does === "write";
+  const at = t.input
+    ? `the ${write ? "folder" : "place"} you choose as ${inputLabel(t.input)}`
+    : isPlace(t.place)
+      ? `${inWords(t.place.path)} on ${t.place.name || t.place.collection}`
+      : t.place != null
+        ? `a ${write || t.does === "list" ? "folder" : "file"} the app works out during the run`
+        : "a folder an earlier step used";
+  const name = inWords(t.name || "");
+  if (t.does === "list") return `Lists ${at}`;
+  if (t.does === "read") return `Reads ${at}`;
+  if (t.does === "copy_from") return `Copies ${at}`;
+  if (t.does === "copy_to") return `Copies into ${name ? `${name} in ` : ""}${at}, and replaces files there ${t.replaces === "older" ? "that are older" : "whose contents differ"}`;
+  return `Writes ${name} in ${at}${t.replaces === "any" ? ", and replaces a file of that name" : ""}`;
+}
+
+/** What the person should know before they run it: what it does with files of its own
+ *  accord, and who reads the runs. */
+function BeforeRunning({ app }: { app: AppPage }) {
+  if (!app.places.length && (!app.owner || app.projectId)) return null;
+  return (
+    <div className="grid gap-2 text-sm text-text-2">
+      {!!app.places.length && (
+        <div className="grid gap-1">
+          <p>As your Globus account, and without asking again, this app also:</p>
+          <ul className="grid list-disc gap-1 pl-5" aria-label="What the app does with files">
+            {app.places.map((t, i) => (
+              <li key={i} className="break-words" title={isPlace(t.place) ? `Collection ${t.place.collection}` : undefined}>
+                {toldLine(t)}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {app.owner && !app.projectId && (
+        <p>
+          {app.owner} owns this app and can read what you enter, the answer and part of what each step gave{app.globus ? ", which includes the text of files it reads" : ""}.
+        </p>
+      )}
+    </div>
+  );
+}
+
 /** One run, followed until it ends. */
 function RunView({ app, id, onAgain }: { app: AppPage; id: string; onAgain: (run: AppRun) => void }) {
   const client = useQueryClient();
@@ -102,7 +154,10 @@ function RunView({ app, id, onAgain }: { app: AppPage; id: string; onAgain: (run
           {run.trace.map((t, i) => (
             <li key={i} className="flex items-center gap-2 text-sm">
               {t.ok ? <CircleCheck className="size-3.5 shrink-0 text-success" aria-label="Done" /> : <CircleAlert className="size-3.5 shrink-0 text-destructive-foreground" aria-label="Failed" />}
-              <span className="min-w-0 grow truncate">{t.title || inputLabel(t.id)}</span>
+              <span className="grid min-w-0 grow">
+                <span className="truncate">{t.title || inputLabel(t.id)}</span>
+                {t.note && <span className="text-xs text-muted-foreground">{t.note}</span>}
+              </span>
               <span className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">{took(t.ms)}</span>
             </li>
           ))}
@@ -147,10 +202,12 @@ export function AppFormPage({ app }: { app: AppPage }) {
     try {
       const missing = app.inputs.find((f) => f.required && f.type !== "boolean" && (values[f.name] == null || values[f.name] === ""));
       if (missing) throw new Error(`${inputLabel(missing.name)} is needed`);
-      setOpen(await startRun(app.id, readTryInputs(app.inputs, values)));
+      setOpen(await startRun(app, readTryInputs(app.inputs, values)));
       await client.invalidateQueries({ queryKey: myRunsKey(app.id), exact: true });
     } catch (e) {
       setError(messageOf(e));
+      // Published again meanwhile: the form becomes the new version's, with what was filled in.
+      if (e instanceof ApiError && e.status === 409) await client.invalidateQueries({ queryKey: appPageKey(app.id) });
     }
     setStarting(false);
   };
@@ -170,6 +227,7 @@ export function AppFormPage({ app }: { app: AppPage }) {
           }}
         >
           <InputFields inputs={app.inputs} values={values} onChange={(name, value) => setValues((v) => ({ ...v, [name]: value }))} prefix="app-form" />
+          <BeforeRunning app={app} />
           <FormError message={error} />
           <div className="flex flex-wrap items-center gap-3">
             <Button type="submit" disabled={starting}>

@@ -5234,3 +5234,105 @@ async fn a_refresh_that_no_longer_lists_the_person_ends_the_sign_in() {
     task.abort();
     db.close().await;
 }
+
+#[tokio::test]
+async fn a_sign_in_notes_its_last_use_and_several_end_together() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let auth = Auth::new(db.pool.clone(), config()).await.unwrap();
+    let app = auth.router();
+    let (ac, at, _) = sign_in(&app, "admin", PASSWORD).await;
+    let user = managed_user(&app, &ac, &at, "many-user", "user", false).await;
+    let user = Uuid::parse_str(user["id"].as_str().unwrap()).unwrap();
+    managed_user(&app, &ac, &at, "other-user", "user", false).await;
+    let (other, other_csrf, _) = sign_in(&app, "other-user", PASSWORD).await;
+    let (one, one_csrf, _) = sign_in(&app, "many-user", PASSWORD).await;
+    let mut cookies = Vec::new();
+    for _ in 0..3 {
+        cookies.push(sign_in(&app, "many-user", PASSWORD).await.0);
+    }
+    let list = |cookie: String| {
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                "GET",
+                "/api/auth/sessions",
+                None,
+                Some(&cookie),
+                None,
+                Value::Null,
+            )
+            .await
+            .2["sessions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        }
+    };
+    // Long unused, or never noted: the next request notes it. A recent use is not written again.
+    let age = |sql: &'static str| sqlx::query(sql).bind(user).execute(&db.pool);
+    age("UPDATE auth_sessions SET last_used_at=NULL, created_at=NOW() - INTERVAL '40 days' WHERE user_id=$1").await.unwrap();
+    let seen = list(one.clone()).await;
+    assert_eq!(seen.len(), 4);
+    assert_eq!(seen[0]["current"], true);
+    assert!(seen[0]["lastUsedAt"].is_string());
+    assert!(seen[1..].iter().all(|s| s["lastUsedAt"].is_null()));
+    age("UPDATE auth_sessions SET last_used_at=NOW() - INTERVAL '5 minutes' WHERE user_id=$1 AND last_used_at IS NOT NULL").await.unwrap();
+    let before = list(one.clone()).await[0]["lastUsedAt"].clone();
+    assert_eq!(list(one.clone()).await[0]["lastUsedAt"], before);
+
+    let revoke = |cookie: String, csrf: String, ids: Value| {
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                "POST",
+                "/api/auth/sessions/revoke",
+                Some(ORIGIN),
+                Some(&cookie),
+                Some(&csrf),
+                json!({"ids":ids}),
+            )
+            .await
+            .0
+        }
+    };
+    let ids: Vec<Value> = seen.iter().map(|s| s["id"].clone()).collect();
+    // Someone else's list ends nothing, and an empty one is refused.
+    assert_eq!(
+        revoke(other, other_csrf, json!(ids)).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(list(one.clone()).await.len(), 4);
+    assert_eq!(
+        revoke(one.clone(), one_csrf.clone(), json!([])).await,
+        StatusCode::BAD_REQUEST
+    );
+    // The picked ones end; this very sign-in stays even when it is among them.
+    assert_eq!(
+        revoke(one.clone(), one_csrf, json!([ids[0], ids[1], ids[2]])).await,
+        StatusCode::NO_CONTENT
+    );
+    let left = list(one.clone()).await;
+    assert_eq!(
+        left.iter().map(|s| s["id"].clone()).collect::<Vec<_>>(),
+        [ids[0].clone(), ids[3].clone()]
+    );
+
+    // The 33rd sign-in ends the one unused for the longest, not the oldest one in use.
+    age("UPDATE auth_sessions SET created_at=NOW() - INTERVAL '60 days', last_used_at=NOW() WHERE user_id=$1").await.unwrap();
+    sqlx::query("INSERT INTO auth_sessions(token_hash,user_id,expires_at,user_agent,last_used_at,created_at) \
+         SELECT sha256(('t' || n)::bytea),$1,NOW() + INTERVAL '1 day','t' || n,NOW() - make_interval(days => n),NOW() - make_interval(days => n) FROM generate_series(1,30) n")
+        .bind(user).execute(&db.pool).await.unwrap();
+    sign_in(&app, "many-user", PASSWORD).await;
+    let agents: Vec<String> = list(one)
+        .await
+        .iter()
+        .map(|s| s["userAgent"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(agents.len(), 32);
+    assert!(!agents.contains(&"t30".to_owned()) && agents.contains(&"t29".to_owned()));
+    db.close().await;
+}

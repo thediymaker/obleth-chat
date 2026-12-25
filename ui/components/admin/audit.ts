@@ -76,7 +76,7 @@ export function auditSentence(e: AuditEvent): Part[] {
     access_link_created: () => [actor, " made a sign-in link for ", target("a person")],
     access_link_redeemed: () => [target("Someone"), " used a sign-in link"],
     session_revoked: () => (m.current ? [actor, " signed out"] : [actor, " signed out one of their sessions"]),
-    other_sessions_revoked: () => [actor, " signed out their other sessions"],
+    other_sessions_revoked: () => (m.picked ? [actor, ` signed out ${Number(m.count)} of their sessions`] : [actor, " signed out their other sessions"]),
     user_sessions_revoked: () => [actor, " signed ", target("a person"), " out everywhere"],
     sign_in_ended: () => [member, ["not_allowed", "claim_missing", "claim_unreadable"].includes(String(m.reason)) ? "’s single sign-on session ended: the provider no longer lists them for Chat" : "’s single sign-on session ended"],
     "sign_in.refused": () => {

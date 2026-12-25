@@ -79,12 +79,12 @@ test("usage has its own page: Personal shows none and asks for none", async () =
 test("signed-in devices can be revoked, but not this one", async () => {
   const calls = page();
   const other = (await screen.findByText("Safari")).closest("li")!;
-  expect(within(screen.getByText("Firefox").closest("li")!).queryByRole("button", { name: "Revoke" })).toBeNull();
-  await userEvent.click(within(other).getByRole("button", { name: "Revoke" }));
-  // Revoking asks first: nothing is sent until the dialog's Revoke.
+  expect(within(screen.getByText("Firefox").closest("li")!).queryByRole("button")).toBeNull();
+  await userEvent.click(within(other).getByRole("button", { name: "Sign out Safari" }));
+  // It asks first: nothing is sent until the dialog's Sign out.
   expect(calls.some((c) => c.method === "DELETE")).toBe(false);
-  await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Revoke" }));
-  await waitFor(() => expect(calls.some((c) => c.method === "DELETE" && c.path === "/api/auth/sessions/s2")).toBe(true));
+  await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Sign out" }));
+  await waitFor(() => expect(calls).toContainEqual({ path: "/api/auth/sessions/revoke", method: "POST", body: { ids: ["s2"] } }));
   expect(screen.getByRole("button", { name: "Sign out other devices" })).toBeInTheDocument();
 });
 

@@ -14,7 +14,8 @@ import { AccentPicker, useAccent } from "@/components/accent";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { Button } from "@/components/ui/button";
 import { CheckField, DetailRow, FormActions, FormDialog, FormError, Note, Pill, Section, SelectField, SwitchField, TextAreaField, TextField, displayName, messageOf, useConfirm, useSubmit, DangerButton } from "@/components/manage/kit";
-import { SecurityCard, TokensCard, type ApiToken, type DeviceSession } from "@/components/settings/account-cards";
+import { SecurityCard, TokensCard, type ApiToken } from "@/components/settings/account-cards";
+import type { DeviceSession } from "@/components/settings/signed-in-devices";
 import { BrowserCard } from "@/components/settings/browser-card";
 import { FilesDialog } from "@/components/settings/files-dialog";
 import { LogSwitchCard } from "@/components/log/log-switch";
@@ -92,8 +93,8 @@ export function PersonalSettings() {
   const account = useQuery({
     queryKey: accountKey,
     queryFn: async () => {
-      const [s, t] = await Promise.all([api.request<{ sessions?: DeviceSession[] }>("/api/auth/sessions"), api.request<{ tokens?: ApiToken[] }>("/api/auth/tokens")]);
-      return { sessions: s.sessions ?? [], tokens: t.tokens ?? [] };
+      const [s, t] = await Promise.all([api.request<{ sessions?: DeviceSession[]; usesNotedSince?: string | null }>("/api/auth/sessions"), api.request<{ tokens?: ApiToken[] }>("/api/auth/tokens")]);
+      return { sessions: s.sessions ?? [], since: s.usesNotedSince, tokens: t.tokens ?? [] };
     },
   });
   const refresh = () => queries.invalidateQueries({ queryKey: accountKey });
@@ -226,7 +227,7 @@ export function PersonalSettings() {
             <LogSwitchCard />
           </Spot>
           <Spot id="security">
-            <SecurityCard sessions={account.data?.sessions ?? []} loading={account.isFetching && !account.data} error={account.error} onRefresh={refresh} />
+            <SecurityCard sessions={account.data?.sessions ?? []} since={account.data?.since} loading={account.isFetching && !account.data} error={account.error} onRefresh={refresh} />
           </Spot>
           <Spot id="access">
             <TokensCard tokens={account.data?.tokens ?? []} onChange={refresh} />

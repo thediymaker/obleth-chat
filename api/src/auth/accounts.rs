@@ -10,6 +10,7 @@ pub(super) fn router() -> Router<Auth> {
         .route("/api/auth/sessions", get(sessions))
         .route("/api/auth/sessions/{id}", delete(revoke_session))
         .route("/api/auth/sessions/revoke-others", post(revoke_others))
+        .route("/api/auth/sessions/revoke", post(revoke_listed))
         .route(
             "/api/admin/users/{id}/revoke-sessions",
             post(admin_revoke_sessions),
@@ -62,6 +63,8 @@ struct SessionView {
     id: Uuid,
     created_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
+    /// To within ten minutes; none for one not used since Chat began to note it.
+    last_used_at: Option<DateTime<Utc>>,
     current: bool,
     user_agent: String,
 }
@@ -70,9 +73,16 @@ async fn sessions(State(auth): State<Auth>, headers: HeaderMap) -> Result<Json<V
     let token = auth
         .session_token(&headers)
         .ok_or_else(ApiError::unauthorized)?;
-    let sessions=sqlx::query_as::<_,SessionView>("SELECT id,created_at,expires_at,token_hash=$2 AS current,user_agent FROM auth_sessions WHERE user_id=$1 AND expires_at>NOW() ORDER BY created_at DESC,id DESC LIMIT 32")
+    let sessions=sqlx::query_as::<_,SessionView>("SELECT id,created_at,expires_at,last_used_at,token_hash=$2 AS current,user_agent FROM auth_sessions WHERE user_id=$1 AND expires_at>NOW() ORDER BY COALESCE(last_used_at,created_at) DESC,id DESC LIMIT 32")
         .bind(user.id).bind(digest(&token)).fetch_all(&auth.pool).await?;
-    Ok(Json(json!({"sessions":sessions})))
+    // One with no last use was not used since Chat began to note it, which it did when
+    // this migration ran.
+    let since: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT installed_on FROM _sqlx_migrations WHERE version=138")
+            .fetch_optional(&auth.pool)
+            .await
+            .unwrap_or_default();
+    Ok(Json(json!({"sessions":sessions,"usesNotedSince":since})))
 }
 async fn revoke_session(
     State(auth): State<Auth>,
@@ -119,13 +129,38 @@ async fn revoke_session(
     }
     Ok(response)
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Listed {
+    ids: Vec<Uuid>,
+}
+/// Signs out the sign-ins the person picked. One that has ended since, or is this very
+/// sign-in, is passed over.
+async fn revoke_listed(
+    State(auth): State<Auth>,
+    headers: HeaderMap,
+    Json(input): Json<Listed>,
+) -> Result<StatusCode, ApiError> {
+    if input.ids.is_empty() || input.ids.len() > 100 {
+        return Err(ApiError::bad("Choose between 1 and 100 sign-ins"));
+    }
+    revoke_where(&auth, &headers, Some(&input.ids)).await
+}
 async fn revoke_others(
     State(auth): State<Auth>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    let user = auth.ending_session(&headers, true, true).await?;
+    revoke_where(&auth, &headers, None).await
+}
+/// Ends the person's sign-ins except the one that asks: those listed, or all.
+async fn revoke_where(
+    auth: &Auth,
+    headers: &HeaderMap,
+    ids: Option<&[Uuid]>,
+) -> Result<StatusCode, ApiError> {
+    let user = auth.ending_session(headers, true, true).await?;
     let token = auth
-        .session_token(&headers)
+        .session_token(headers)
         .ok_or_else(ApiError::unauthorized)?;
     let mut tx = auth.pool.begin().await?;
     sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
@@ -133,19 +168,23 @@ async fn revoke_others(
         .execute(&mut *tx)
         .await?;
     let ended: Vec<Uuid> = sqlx::query_scalar(
-        "DELETE FROM auth_sessions WHERE user_id=$1 AND token_hash<>$2 RETURNING id",
+        "DELETE FROM auth_sessions WHERE user_id=$1 AND token_hash<>$2 AND ($3::uuid[] IS NULL OR id=ANY($3)) RETURNING id",
     )
     .bind(user.id)
     .bind(digest(&token))
+    .bind(ids)
     .fetch_all(&mut *tx)
     .await?;
+    if ended.is_empty() && ids.is_some() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let tokens = super::tokens::revoke_made_in(&mut tx, user.id, &ended).await?;
     audit::record(
         &mut *tx,
         Some(user.id),
         Action::OTHER_SESSIONS_REVOKED,
         Target::user(user.id),
-        json!({"count":ended.len(),"tokens":tokens}),
+        json!({"count":ended.len(),"tokens":tokens,"picked":ids.is_some()}),
     )
     .await?;
     tx.commit().await?;

@@ -12,7 +12,7 @@
 // `cancel={false}` only where the dialog's own button already closes it (Done, Close).
 
 import { Copy, Search } from "lucide-react";
-import { createContext, useCallback, useContext, useState } from "react";
+import { createContext, useCallback, useContext, useRef, useState } from "react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -448,6 +448,9 @@ interface Pending {
   cancel?: string;
   tone?: "danger" | "default";
   action: () => Promise<unknown> | unknown;
+  /** Where focus goes once the action worked and the dialog closed, when the button
+   *  that opened it is gone with what it acted on. Cancel leaves focus to the dialog as before. */
+  focusAfter?: () => HTMLElement | null | undefined;
 }
 
 /**
@@ -473,6 +476,7 @@ export function Confirm({
   cancel = "Cancel",
   tone = "danger",
   action,
+  focusAfter,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -482,9 +486,13 @@ export function Confirm({
   cancel?: string;
   tone?: "danger" | "default";
   action: () => Promise<unknown> | unknown;
+  focusAfter?: () => HTMLElement | null | undefined;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // Kept when the action works: by the time the dialog has closed, useConfirm has
+  // already let go of what it asked.
+  const after = useRef<typeof focusAfter>(undefined);
   return (
     <AlertDialog
       open={open}
@@ -494,7 +502,15 @@ export function Confirm({
         onOpenChange(next);
       }}
     >
-      <AlertDialogContent>
+      <AlertDialogContent
+        onCloseAutoFocus={(event) => {
+          const target = after.current?.();
+          after.current = undefined;
+          if (!target) return;
+          event.preventDefault();
+          target.focus();
+        }}
+      >
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{text}</AlertDialogDescription>
@@ -511,6 +527,7 @@ export function Confirm({
               setError("");
               try {
                 await action();
+                after.current = focusAfter;
                 onOpenChange(false);
               } catch (e) {
                 setError(messageOf(e));
@@ -541,6 +558,7 @@ export function useConfirm() {
       cancel={pending?.cancel}
       tone={pending?.tone}
       action={() => pending?.action()}
+      focusAfter={pending?.focusAfter}
     />
   );
   return { ask, element, clear: () => setPending(null) };

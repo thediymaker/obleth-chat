@@ -3,23 +3,16 @@
 // Security (password, this session, signed-in devices) and API access (personal
 // tokens for an MCP client such as Claude Code).
 
-import { Lock, Plus, RefreshCw, Shield } from "lucide-react";
+import { Lock, Plus, Shield } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { ErrorBox, Loading } from "@/components/app-shell/page";
 import { Button } from "@/components/ui/button";
-import { CheckField, CopyField, FormActions, FormDialog, FormError, Note, Pill, Section, SelectField, TextField, useConfirm, useSubmit, DangerButton } from "@/components/manage/kit";
+import { CheckField, CopyField, FormActions, FormDialog, FormError, Note, Pill, Section, SelectField, TextField, useConfirm, useSubmit } from "@/components/manage/kit";
 import { api, ApiError } from "@/lib/api";
 import { when } from "@/lib/format";
 import { useSession, useUser } from "@/lib/session";
+import { SignedInDevices, type DeviceSession } from "./signed-in-devices";
 
-export interface DeviceSession {
-  id: string;
-  current?: boolean;
-  userAgent?: string;
-  createdAt?: string;
-  expiresAt?: string;
-}
 export interface ApiToken {
   id: string;
   name: string;
@@ -76,27 +69,12 @@ export function PasswordDialog({ open, onOpenChange }: { open: boolean; onOpenCh
   );
 }
 
-export function SecurityCard({ sessions, loading, error, onRefresh }: { sessions: DeviceSession[]; loading: boolean; error: unknown; onRefresh: () => void }) {
+export function SecurityCard({ sessions, since, loading, error, onRefresh }: { sessions: DeviceSession[]; since?: string | null; loading: boolean; error: unknown; onRefresh: () => void }) {
   const user = useUser();
   const { passwords, signOut } = useSession();
   const [password, setPassword] = useState(false);
-  const confirm = useConfirm();
-  /** Asks, then revokes: the sign-in and every API token made on it go together. */
-  const revoke = (title: string, text: string, path: string, method: string, done: string) =>
-    confirm.ask({
-      title,
-      text,
-      label: "Revoke",
-      cancel: "Keep it",
-      action: async () => {
-        await api.request(path, { method });
-        onRefresh();
-        toast(done);
-      },
-    });
   return (
     <Section title="Security" description="Manage your password and active sessions.">
-      {confirm.element}
       <PasswordDialog open={password} onOpenChange={setPassword} />
       {passwords !== false && (
         <Line
@@ -120,50 +98,7 @@ export function SecurityCard({ sessions, loading, error, onRefresh }: { sessions
           </Button>
         }
       />
-      <div className="flex items-center justify-between gap-2 border-t pt-3">
-        <h3 className="text-md font-medium">Signed-in devices</h3>
-        <Button size="sm" variant="ghost" onClick={onRefresh}>
-          <RefreshCw /> Refresh
-        </Button>
-      </div>
-      <ErrorBox compact error={error} onRetry={onRefresh} />
-      {loading ? (
-        <Loading compact label="Loading sessions…" />
-      ) : sessions.length ? (
-        <>
-          <ul className="grid gap-2">
-            {sessions.map((s) => (
-              <li key={s.id} className="flex min-w-0 items-start gap-3 rounded-md border px-3 py-2.5">
-                <div className="min-w-0 grow">
-                  <h3 className="flex items-center gap-2 text-md font-medium">
-                    {s.current ? "This device" : "Other device"} {s.current && <Pill tone="accent">Current</Pill>}
-                  </h3>
-                  <p className="truncate text-sm text-muted-foreground" title={s.userAgent || ""}>
-                    {s.userAgent || "Browser session"}
-                  </p>
-                  <small className="text-xs text-muted-foreground">
-                    Signed in {when(s.createdAt)}
-                    <br />
-                    Expires {when(s.expiresAt)}
-                  </small>
-                </div>
-                {!s.current && (
-                  <DangerButton size="xs" onClick={() => revoke("Revoke this session?", "That device is signed out, and API tokens made on it stop working.", `/api/auth/sessions/${encodeURIComponent(s.id)}`, "DELETE", "Session revoked, and API tokens made on it")}>
-                    Revoke
-                  </DangerButton>
-                )}
-              </li>
-            ))}
-          </ul>
-          {sessions.some((s) => !s.current) && (
-            <DangerButton className="w-fit" onClick={() => revoke("Sign out your other devices?", "Every other sign-in ends, and API tokens made on them stop working.", "/api/auth/sessions/revoke-others", "POST", "Other devices signed out, and API tokens made on them revoked")}>
-              Sign out other devices
-            </DangerButton>
-          )}
-        </>
-      ) : (
-        <Note>No sessions to display.</Note>
-      )}
+      <SignedInDevices sessions={sessions} since={since} loading={loading} error={error} onRefresh={onRefresh} />
     </Section>
   );
 }

@@ -379,6 +379,7 @@ struct SessionIdentity {
     user: Identity,
     password_change_required: bool,
     grant_expired: Option<bool>,
+    unnoted: bool,
 }
 
 impl PasswordUser {
@@ -645,7 +646,8 @@ impl Auth {
         // With passwords off, only sessions that began with single sign-on count.
         let identity = sqlx::query_as::<_, SessionIdentity>(
             "SELECT u.id, u.username, u.display_name, u.role, s.id AS session, u.password_change_required, \
-             g.access_expires_at <= NOW() AS grant_expired FROM auth_sessions s \
+             g.access_expires_at <= NOW() AS grant_expired, \
+             COALESCE(s.last_used_at < NOW() - INTERVAL '10 minutes', TRUE) AS unnoted FROM auth_sessions s \
              JOIN users u ON u.id = s.user_id LEFT JOIN oidc_grants g ON g.session_id = s.id WHERE s.token_hash = $1 \
              AND s.expires_at > NOW() AND u.enabled = TRUE AND (s.single_sign_on OR $2)",
         )
@@ -669,7 +671,26 @@ impl Auth {
         if identity.password_change_required && !allow_password_change {
             return Err(ApiError::denied("Change your password before continuing"));
         }
+        if identity.unnoted {
+            self.note_use(&token).await;
+        }
         Ok((identity.user, identity.grant_expired))
+    }
+
+    /// Notes that a sign-in is in use, once in ten minutes. A row someone else holds is
+    /// left for the next request, and a failure is no reason to refuse this one.
+    async fn note_use(&self, token: &str) {
+        let noted = sqlx::query(
+            "UPDATE auth_sessions SET last_used_at = NOW() WHERE id = (SELECT id FROM auth_sessions \
+             WHERE token_hash = $1 AND COALESCE(last_used_at < NOW() - INTERVAL '10 minutes', TRUE) \
+             FOR NO KEY UPDATE SKIP LOCKED)",
+        )
+        .bind(digest(token))
+        .execute(&self.pool)
+        .await;
+        if let Err(error) = noted {
+            tracing::warn!("could not note that a sign-in is in use: {error}");
+        }
     }
 
     /// In forward mode a sign-in lasts only as long as the provider keeps its grant:
@@ -945,7 +966,9 @@ impl Auth {
         headers: &HeaderMap,
         single_sign_on: bool,
     ) -> Result<Uuid, ApiError> {
-        sqlx::query("DELETE FROM auth_sessions WHERE id IN (SELECT id FROM auth_sessions WHERE user_id=$1 ORDER BY created_at DESC,id DESC OFFSET 31)")
+        // The 33rd sign-in ends the one unused for the longest, not one made long ago and
+        // used every day.
+        sqlx::query("DELETE FROM auth_sessions WHERE id IN (SELECT id FROM auth_sessions WHERE user_id=$1 ORDER BY COALESCE(last_used_at,created_at) DESC,id DESC OFFSET 31)")
             .bind(user_id).execute(&mut **tx).await?;
         let user_agent = headers
             .get(header::USER_AGENT)
@@ -959,7 +982,7 @@ impl Auth {
             .bind(user_id)
             .execute(&mut **tx)
             .await?;
-        Ok(sqlx::query_scalar("INSERT INTO auth_sessions (token_hash, user_id, expires_at, user_agent, single_sign_on) VALUES ($1, $2, NOW() + make_interval(secs => $3), $4, $5) RETURNING id")
+        Ok(sqlx::query_scalar("INSERT INTO auth_sessions (token_hash, user_id, expires_at, user_agent, single_sign_on, last_used_at) VALUES ($1, $2, NOW() + make_interval(secs => $3), $4, $5, NOW()) RETURNING id")
             .bind(digest(token)).bind(user_id).bind(lifetime as f64).bind(user_agent).bind(single_sign_on).fetch_one(&mut **tx).await?)
     }
 }

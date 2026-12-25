@@ -1,4 +1,9 @@
 import "@testing-library/jest-dom/vitest";
+import { configure } from "@testing-library/react";
+
+// Parts loaded on demand, such as the Paper editor, can take longer than the default
+// second to appear while every test file runs at once.
+configure({ asyncUtilTimeout: 5_000 });
 
 // jsdom has the scroll properties but not the methods; components that keep a
 // timeline pinned to its end call scrollTo in an effect.

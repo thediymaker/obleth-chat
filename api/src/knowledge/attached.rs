@@ -76,10 +76,11 @@ impl Knowledge {
             .await?;
             let taken: Option<Uuid> = match mine {
                 Some(id) => Some(id),
+                // Not FOR UPDATE, which the passages being stored for it would hold up.
                 None => sqlx::query_scalar(
                     "UPDATE knowledge_collections SET conversation_id=$3, updated_at=NOW()
                      WHERE id = (SELECT id FROM knowledge_collections WHERE owner_id=$1 AND attachment_id=$2
-                                 AND conversation_id IS NULL LIMIT 1 FOR UPDATE SKIP LOCKED)
+                                 AND conversation_id IS NULL LIMIT 1 FOR NO KEY UPDATE)
                      RETURNING id",
                 )
                 .bind(owner)

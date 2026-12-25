@@ -3627,7 +3627,16 @@ async fn a_long_document_is_searched_by_its_chat_and_goes_with_it(pool: PgPool) 
         "{listed}"
     );
 
+    // Indexing holds this lock on the collection while it stores passages; the chat
+    // takes the collection all the same.
+    let mut storing = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM knowledge_collections WHERE attachment_id=$1 FOR KEY SHARE")
+        .bind(file.parse::<uuid::Uuid>().unwrap())
+        .execute(&mut *storing)
+        .await
+        .unwrap();
     let (id, request) = send_with(&f, &admin, "What is the Carnot limit?", &[&file]).await;
+    storing.commit().await.unwrap();
     let text = user_text(&request);
     assert!(
         text.contains("Attached file \"plant report.docx\" is too long to read whole")

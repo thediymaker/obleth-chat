@@ -30,6 +30,7 @@ Each release's section is also its GitHub Release notes.
 
 **Fixes**
 
+- **A long document sent while it is still being indexed is no longer indexed twice.** The chat did not find the index begun at the upload while passages were being stored in it, and started another; the first one was left behind.
 - **A shared app the model started itself comes back after its workspace slept.** Chat knew how to start Next.js, Vite and plain HTML projects again, but not a server started with a command, such as Flask, Streamlit or a Rust app, so readers waited five minutes for nothing. Chat now keeps the command (in the workspace's record) and runs it again for whoever opens the preview; a server that runs code for whoever opens it, such as Jupyter, is not started for readers. Where there is no app to start, the page says so at once. Migration `132_server_command`.
 - **Opening a sleeping shared app no longer ends in "Your browser may be blocking its cookie".** The page moved on as soon as the app's process ran, before it answered, and was sent back until it gave up. It now waits for the app's first answer. An app that took more than 90 seconds to answer for the first time is found too; before, its preview stayed closed.
 - **Readers of shared apps no longer use up every workspace slot.** Workspaces woken by readers take at most half the slots. When there is no room, the reader is told to try again in a few minutes, and the owner's workspace is no longer marked as failed.

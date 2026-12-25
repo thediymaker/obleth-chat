@@ -1288,7 +1288,14 @@ impl Toolset {
     /// Files a folder call for the browser session that sent the message, before its
     /// step reaches any tab, and counts it against the reply's limits. The folder's
     /// mode is read again here: it may have been set to Read since the reply began.
-    pub async fn file(&mut self, index: usize, call: &str, arguments: &str) -> Result<(), String> {
+    /// `allowed`: the person allowed this change, on its card or for the whole chat.
+    pub async fn file(
+        &mut self,
+        index: usize,
+        call: &str,
+        arguments: &str,
+        allowed: bool,
+    ) -> Result<(), String> {
         let offered = &self.tools[index];
         let server = &self.servers[offered.server];
         let tool = offered.tool.name.clone();
@@ -1330,6 +1337,7 @@ impl Toolset {
             &tool,
             &args,
             Some(session),
+            allowed,
         )
         .await
         .map_err(|e| match e {
@@ -1624,6 +1632,9 @@ impl Toolset {
                             device::Waited::Lapsed => Ok((false, folder::LAPSED.into())),
                             device::Waited::SetToRead => {
                                 Ok((false, folder::set_to_read(&server.name)))
+                            }
+                            device::Waited::AsksFirst => {
+                                Ok((false, folder::asks_first(&server.name)))
                             }
                         }
                     }
@@ -3417,7 +3428,7 @@ mod tests {
         );
         // Nor filed without the browser session that sent the message.
         let refused = set
-            .file(read, "call_3", r#"{"path":"a.tex"}"#)
+            .file(read, "call_3", r#"{"path":"a.tex"}"#, false)
             .await
             .unwrap_err();
         assert_eq!(refused, "thesis can be used only from the browser that sent this message, while it is signed in.");

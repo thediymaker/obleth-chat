@@ -86,13 +86,25 @@
     "cargo.toml",
     "justfile",
     "taskfile.yml",
+    "taskfile.yaml",
     "dockerfile",
     "docker-compose.yml",
     "docker-compose.yaml",
+    "docker-compose.override.yml",
+    "docker-compose.override.yaml",
     "compose.yml",
     "compose.yaml",
+    "compose.override.yml",
+    "compose.override.yaml",
     "sitecustomize.py",
-    "usercustomize.py"
+    "usercustomize.py",
+    "rakefile",
+    "jenkinsfile",
+    "vagrantfile",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts"
   ],
   "protectedSuffixes": [
     ".bat",
@@ -101,7 +113,11 @@
     ".mk",
     ".nix",
     ".desktop",
-    ".pth"
+    ".pth",
+    ".config.js",
+    ".config.cjs",
+    ".config.mjs",
+    ".config.ts"
   ],
   "shortcutNames": [
     "desktop.ini"

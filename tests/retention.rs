@@ -165,6 +165,25 @@ async fn defaults_keep_user_data_forever_but_expired_authentication_is_pruned(po
             .await
             .unwrap();
     }
+    // A call to a folder whose reply is long over may still hold the text of a file.
+    let folder: Uuid = sqlx::query_scalar("INSERT INTO connections(id,owner_id,name,url,kind)VALUES($1,$2,'thesis','browser://folder','folder')RETURNING id")
+        .bind(Uuid::new_v4())
+        .bind(admin.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for (name, hours) in [("yesterday", 25), ("today", 1)] {
+        sqlx::query("INSERT INTO device_calls(generation_id,call_id,conversation_id,owner_id,connection_id,tool_name,ok,output,created_at)VALUES($1,$2,$3,$4,$5,'read',TRUE,'text',NOW()-make_interval(hours=>$6))")
+            .bind(Uuid::new_v4())
+            .bind(name)
+            .bind(chat)
+            .bind(admin.id)
+            .bind(folder)
+            .bind(hours)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     let (status, policy) = call(&app, &admin, "GET", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -173,6 +192,11 @@ async fn defaults_keep_user_data_forever_but_expired_authentication_is_pruned(po
     );
     let report = retention::run_once(&pool).await.unwrap().unwrap();
     assert_eq!(report.old_api_tokens, 2);
+    let calls: Vec<String> = sqlx::query_scalar("SELECT call_id FROM device_calls")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(calls, ["today"]);
     let tokens: Vec<String> = sqlx::query_scalar("SELECT name FROM api_tokens ORDER BY name")
         .fetch_all(&pool)
         .await

@@ -14,7 +14,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -300,6 +300,7 @@ pub async fn run(
         tool,
         arguments,
         None,
+        false,
     )
     .await
     .map_err(|e| match e {
@@ -309,7 +310,7 @@ pub async fn run(
     match wait(pool, generation, call, false, CALL_WAIT).await {
         Waited::Done(ok, output, _) => Ok((ok, output)),
         Waited::Dropped => Err(DROPPED.into()),
-        Waited::TimedOut | Waited::Lapsed | Waited::SetToRead => Err("No browser carried this out within 10 minutes. The device must be attached in the browser tab that shows this chat.".into()),
+        Waited::TimedOut | Waited::Lapsed | Waited::SetToRead | Waited::AsksFirst => Err("No browser carried this out within 10 minutes. The device must be attached in the browser tab that shows this chat.".into()),
     }
 }
 
@@ -330,9 +331,28 @@ pub enum NotFiled {
     Failed,
 }
 
+/// Deletes the calls filed more than a day ago: their replies are long over, and one
+/// that was answered after its reply ended still holds the text of a file.
+pub(crate) async fn delete_old(db: impl PgExecutor<'_>) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM device_calls WHERE created_at < NOW() - INTERVAL '1 day'")
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Whether the reply that filed call `d` still runs. When its server dies nobody waits
+/// for the call any more, and it must not run later, over what the person did since.
+const LIVE: &str = "EXISTS(SELECT 1 FROM conversations v WHERE v.id=d.conversation_id \
+    AND v.active_generation=d.generation_id AND v.generation_expires > clock_timestamp())";
+/// Whether call `d` may change files in its folder `c` as the folder is set now: to
+/// Change, and without asking first unless the person allowed this very change.
+const MAY_CHANGE: &str = "(c.options->>'mode' IS NOT DISTINCT FROM 'change' \
+    AND (d.allowed OR NOT c.confirm_actions))";
+
 /// Files one call for the browser. `session`: the browser session that sent the
-/// message, for a folder call, which only that session's tabs may claim. A call
-/// filed again under the same id starts over, unclaimed.
+/// message, for a folder call, which only that session's tabs may claim. `allowed`: the
+/// person allowed this folder change, on its card or for the whole chat. A call filed
+/// again under the same id starts over, unclaimed.
 #[allow(clippy::too_many_arguments)]
 pub async fn file(
     pool: &PgPool,
@@ -344,12 +364,11 @@ pub async fn file(
     tool: &str,
     arguments: &Value,
     session: Option<Uuid>,
+    allowed: bool,
 ) -> Result<(), NotFiled> {
-    let _ = sqlx::query("DELETE FROM device_calls WHERE created_at < NOW() - INTERVAL '1 day'")
-        .execute(pool)
-        .await;
-    sqlx::query("INSERT INTO device_calls(generation_id,call_id,conversation_id,owner_id,connection_id,tool_name,arguments,session_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (generation_id,call_id) DO UPDATE SET ok=NULL,output=NULL,detail=NULL,connection_id=EXCLUDED.connection_id,tool_name=EXCLUDED.tool_name,arguments=EXCLUDED.arguments,session_id=EXCLUDED.session_id,claimed_by=NULL,claimed_at=NULL,created_at=NOW()")
-        .bind(generation).bind(call).bind(conversation).bind(owner).bind(connection).bind(tool).bind(arguments).bind(session)
+    let _ = delete_old(pool).await;
+    sqlx::query("INSERT INTO device_calls(generation_id,call_id,conversation_id,owner_id,connection_id,tool_name,arguments,session_id,allowed) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (generation_id,call_id) DO UPDATE SET ok=NULL,output=NULL,detail=NULL,connection_id=EXCLUDED.connection_id,tool_name=EXCLUDED.tool_name,arguments=EXCLUDED.arguments,session_id=EXCLUDED.session_id,allowed=EXCLUDED.allowed,claimed_by=NULL,claimed_at=NULL,created_at=NOW()")
+        .bind(generation).bind(call).bind(conversation).bind(owner).bind(connection).bind(tool).bind(arguments).bind(session).bind(allowed)
         .execute(pool).await.map_err(|e| match e.as_database_error() {
             Some(db) if db.is_foreign_key_violation() => {
                 match db.constraint() {
@@ -379,17 +398,28 @@ pub enum Waited {
     Lapsed,
     /// A folder change no tab holds, in a folder set to Read meanwhile: it did not run.
     SetToRead,
+    /// A folder change no tab holds and the person did not allow, in a folder set to ask
+    /// before changes meanwhile: it did not run.
+    AsksFirst,
 }
 
 /// A filed call as `wait` reads it: the browser's result, its output and note,
 /// whether its claim has run out, and whether no tab holds it in a folder that is
-/// set to Read.
-type Answer = (Option<bool>, Option<String>, Option<String>, bool, bool);
+/// set to Read, or that asks before a change the person did not allow.
+type Answer = (
+    Option<bool>,
+    Option<String>,
+    Option<String>,
+    bool,
+    bool,
+    bool,
+);
 
 /// Waits at most `most` for the browser's result of a filed call. `change`: the call
 /// changes something, so a claim that is not renewed in time ends the wait, since the
 /// tab that holds it may have died half way and no other tab may take it over; and a
-/// folder set to Read ends it while no tab holds it, since none may claim it then.
+/// folder set to Read, or to ask first, ends it while no tab holds it, since none may
+/// claim it then.
 ///
 /// The row is removed only while what ends the wait still holds, so a result or a
 /// claim that arrives in between is never lost.
@@ -419,7 +449,8 @@ pub async fn wait(
     while tokio::time::Instant::now() < deadline {
         let done: Result<Option<Answer>, _> = sqlx::query_as(
                 "SELECT d.ok, d.output, d.detail, COALESCE(d.claimed_at < NOW() - make_interval(secs => $3), FALSE), \
-                 (d.claimed_at IS NULL AND c.kind='folder' AND c.options->>'mode' IS DISTINCT FROM 'change') \
+                 (d.claimed_at IS NULL AND c.kind='folder' AND c.options->>'mode' IS DISTINCT FROM 'change'), \
+                 (d.claimed_at IS NULL AND c.kind='folder' AND c.confirm_actions AND NOT d.allowed) \
                  FROM device_calls d JOIN connections c ON c.id=d.connection_id WHERE d.generation_id=$1 AND d.call_id=$2",
             )
             .bind(generation)
@@ -437,14 +468,19 @@ pub async fn wait(
                         .await;
                 return Waited::Done(ok, output.unwrap_or_default(), detail);
             }
-            Ok(Some((None, _, _, true, _))) if change => {
+            Ok(Some((None, _, _, true, ..))) if change => {
                 if removed(true).await {
                     return Waited::Lapsed;
                 }
             }
-            Ok(Some((None, _, _, _, true))) if change => {
+            Ok(Some((None, _, _, _, true, _))) if change => {
                 if removed(false).await {
                     return Waited::SetToRead;
+                }
+            }
+            Ok(Some((None, .., true))) if change => {
+                if removed(false).await {
+                    return Waited::AsksFirst;
                 }
             }
             Ok(Some(_)) => {}
@@ -499,8 +535,8 @@ async fn owned(pool: &PgPool, user: Uuid, conversation: Uuid) -> Result<(), ApiE
     }
 }
 
-/// The calls of a chat still waiting for a browser, oldest first, so a page that
-/// opens or reloads while a response runs can pick them up. A folder call says
+/// The calls of a chat's running reply still waiting for a browser, oldest first, so a
+/// page that opens or reloads meanwhile can pick them up. A folder call says
 /// whether it was sent from this browser session (`here`), which alone may carry
 /// it out, and whether a tab holds it now (`claimedLive`); what it asks for comes
 /// only with the claim.
@@ -524,13 +560,13 @@ pub async fn pending(
         bool,
         bool,
     );
-    let rows: Vec<Pending> = sqlx::query_as(
+    let rows: Vec<Pending> = sqlx::query_as(&format!(
         "SELECT d.generation_id,d.call_id,d.connection_id,d.tool_name,d.arguments,d.created_at,c.kind,d.claimed_at,\
          COALESCE(d.claimed_at > NOW() - make_interval(secs => $2), FALSE),\
          (d.session_id IS NULL OR d.session_id IS NOT DISTINCT FROM $3) \
          FROM device_calls d JOIN connections c ON c.id=d.connection_id \
-         WHERE d.conversation_id=$1 AND d.ok IS NULL ORDER BY d.created_at",
-    )
+         WHERE d.conversation_id=$1 AND d.ok IS NULL AND {LIVE} ORDER BY d.created_at",
+    ))
     .bind(conversation)
     .bind(super::folder::CLAIM_LEASE_SECS as f64)
     .bind(session)
@@ -577,9 +613,10 @@ fn valid_tab(tab: &str) -> bool {
 /// the step that cannot be undone. A read whose tab stopped renewing may be taken
 /// over; a change never is.
 ///
-/// A change is claimed only while its folder is set to Change. When the tab that holds
-/// it asks again and the folder is set to Read, the call is taken from the tab, which
-/// has not made the change yet, and `wait` ends it.
+/// A change is claimed only while its folder is set to Change, and to change without
+/// asking unless the person allowed this change (`MAY_CHANGE`). When the tab that holds
+/// it asks again and that no longer holds, the call is taken from the tab, which has not
+/// made the change yet, and `wait` ends it. No call is claimed once its reply is over.
 ///
 /// With `release`, the tab gives a call back that it has not carried out, because the
 /// folder closed there meanwhile: the call waits again, for this tab or another.
@@ -597,25 +634,26 @@ pub async fn claim(
     }
     owned(&s.store.pool, user.id, conversation).await?;
     let session = s.auth.session_id(&headers).await?;
-    // Takes the call from this tab; without `any`, only a change whose folder is not set
-    // to Change.
-    let give_back = |any: bool| {
-        sqlx::query(
-            "UPDATE device_calls d SET claimed_by=NULL, claimed_at=NULL \
+    // Takes the call from this tab; without `any`, only a change its folder no longer
+    // takes unasked.
+    let taken_back = format!(
+        "UPDATE device_calls d SET claimed_by=NULL, claimed_at=NULL \
                FROM connections c \
               WHERE c.id=d.connection_id AND c.kind='folder' \
                 AND d.conversation_id=$1 AND d.call_id=$2 AND d.owner_id=$3 AND d.generation_id=$4 \
                 AND d.ok IS NULL AND d.claimed_by=$5 AND d.session_id=$6 \
-                AND ($7 OR (d.tool_name NOT IN ('list','read','search') AND c.options->>'mode' IS DISTINCT FROM 'change'))",
-        )
-        .bind(conversation)
-        .bind(&call)
-        .bind(user.id)
-        .bind(body.generation_id)
-        .bind(&body.tab)
-        .bind(session)
-        .bind(any)
-        .execute(&s.store.pool)
+                AND ($7 OR (d.tool_name NOT IN ('list','read','search') AND NOT {MAY_CHANGE}))"
+    );
+    let give_back = |any: bool| {
+        sqlx::query(&taken_back)
+            .bind(conversation)
+            .bind(&call)
+            .bind(user.id)
+            .bind(body.generation_id)
+            .bind(&body.tab)
+            .bind(session)
+            .bind(any)
+            .execute(&s.store.pool)
     };
     if body.release {
         return match give_back(true).await?.rows_affected() {
@@ -623,17 +661,17 @@ pub async fn claim(
             _ => Ok(StatusCode::NO_CONTENT.into_response()),
         };
     }
-    let claimed: Option<(String, Value, Uuid)> = sqlx::query_as(
+    let claimed: Option<(String, Value, Uuid)> = sqlx::query_as(&format!(
         "UPDATE device_calls d SET claimed_by=$5, claimed_at=NOW() \
            FROM connections c \
           WHERE c.id=d.connection_id AND c.kind='folder' \
             AND d.conversation_id=$1 AND d.call_id=$2 AND d.owner_id=$3 AND d.generation_id=$4 \
-            AND d.ok IS NULL AND d.session_id=$6 \
-            AND (d.tool_name IN ('list','read','search') OR c.options->>'mode'='change') \
+            AND d.ok IS NULL AND d.session_id=$6 AND {LIVE} \
+            AND (d.tool_name IN ('list','read','search') OR {MAY_CHANGE}) \
             AND (d.claimed_by IS NULL OR d.claimed_by=$5 \
                  OR (d.claimed_at < NOW() - make_interval(secs => $7) AND d.tool_name IN ('list','read','search'))) \
         RETURNING d.tool_name, d.arguments, d.connection_id",
-    )
+    ))
     .bind(conversation)
     .bind(&call)
     .bind(user.id)
@@ -669,7 +707,7 @@ pub struct Result_ {
 /// what a device printed keeps its newest lines, everything else its start. A
 /// folder call is answered only by the tab that claimed it, in the browser session
 /// that sent the message, and its note is kept to one short line. U+0000, which the
-/// database cannot store, is kept as U+FFFD.
+/// database cannot store, is kept as U+FFFD. Nothing is kept once the reply is over.
 pub async fn resolve(
     State(s): State<crate::AppState>,
     headers: HeaderMap,
@@ -703,7 +741,7 @@ pub async fn resolve(
         true => s.auth.session_id(&headers).await?,
         false => None,
     };
-    let done = sqlx::query("UPDATE device_calls d SET ok=$4,output=$5,detail=$6 FROM connections c WHERE c.id=d.connection_id AND d.conversation_id=$1 AND d.call_id=$2 AND d.owner_id=$3 AND d.generation_id=$7 AND d.ok IS NULL AND (c.kind='device' OR (d.claimed_by=$8 AND d.session_id=$9))")
+    let done = sqlx::query(&format!("UPDATE device_calls d SET ok=$4,output=$5,detail=$6 FROM connections c WHERE c.id=d.connection_id AND d.conversation_id=$1 AND d.call_id=$2 AND d.owner_id=$3 AND d.generation_id=$7 AND d.ok IS NULL AND (c.kind='device' OR (d.claimed_by=$8 AND d.session_id=$9)) AND {LIVE}"))
         .bind(conversation).bind(&call).bind(user.id).bind(body.ok).bind(output).bind(detail).bind(body.generation_id).bind(&body.tab).bind(session)
         .execute(&s.store.pool).await?;
     if done.rows_affected() == 0 {

@@ -2863,6 +2863,8 @@ async fn run_generation(
                                 None => false,
                             });
                     let auto = auto && !after_folder;
+                    // Whether the person answered this very call's card with Allow.
+                    let mut allowed = false;
                     if (asks || always)
                         && (unattended
                             || always
@@ -3011,6 +3013,7 @@ async fn run_generation(
                                 .await;
                                 continue;
                             }
+                            allowed = true;
                             record(&mut activity, &entry, false);
                             // A reloaded page stops showing the question.
                             let _ = lifecycle::save_activity(
@@ -3039,8 +3042,14 @@ async fn run_generation(
                     }
                     if set.is_folder(index) {
                         // Filed before any tab sees the step, so a tab never runs a
-                        // copy of the call: it runs what it claims.
-                        if let Err(error) = set.file(index, &call.id, &call.arguments).await {
+                        // copy of the call: it runs what it claims. "Allow for this
+                        // chat" counts as the person's yes even while nothing asks.
+                        let allowed = allowed
+                            || (!set.reads_folder(index)
+                                && chat_granted(&s, &starter, id, true, set.grant(index)).await);
+                        if let Err(error) =
+                            set.file(index, &call.id, &call.arguments, allowed).await
+                        {
                             entry["status"] = json!("error");
                             entry["detail"] = json!(error);
                             record(&mut activity, &entry, false);

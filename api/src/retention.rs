@@ -192,6 +192,7 @@ pub async fn run_once(pool: &PgPool) -> Result<Option<RunReport>, ApiError> {
         .bind(crate::auth::FAILING_WINDOWS)
         .execute(&mut *tx)
         .await?;
+    crate::connections::device::delete_old(&mut *tx).await?;
     report.batch_rows = crate::batches::expire(&mut tx).await?;
     report.at = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut *tx)

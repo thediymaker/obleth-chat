@@ -520,13 +520,15 @@ impl Store {
             "{} · fork",
             original.title.chars().take(153).collect::<String>()
         );
-        sqlx::query("INSERT INTO conversations (id, owner_id, title, model, reasoning_effort, settings) VALUES ($1,$2,$3,$4,$5,$6)")
+        // The fork carries what the chat read from a folder, and the mark with it.
+        sqlx::query("INSERT INTO conversations (id, owner_id, title, model, reasoning_effort, settings, folder_read_at) VALUES ($1,$2,$3,$4,$5,$6,(SELECT folder_read_at FROM conversations WHERE id=$7))")
             .bind(fork)
             .bind(viewer)
             .bind(title)
             .bind(&original.model)
             .bind(&original.reasoning_effort)
             .bind(shareable_settings(&original.settings))
+            .bind(id)
             .execute(&mut *tx)
             .await?;
         copy_selected_messages(&mut tx, id, fork, &selected, Some(&SHAREABLE_SETTINGS[..])).await?;
@@ -1214,12 +1216,17 @@ async fn recover_expired_in(
 ) -> Result<u64, ApiError> {
     // A reply the person stopped is recorded as stopped, so Auto mode leaves it alone.
     // A folder change that waited for the person ends with the reply, and the text it
-    // would have written is not kept.
+    // would have written is not kept. Neither are the calls it filed for the browser and
+    // the questions it asked, which its own server deletes when it lives.
     let result = sqlx::query(
         "WITH old AS (
-           SELECT id, generation_cancel_requested AS stopped FROM conversations
+           SELECT id, active_generation, generation_cancel_requested AS stopped FROM conversations
            WHERE owner_id = $1 AND active_generation IS NOT NULL AND generation_expires <= clock_timestamp()
            FOR UPDATE
+         ), calls AS (
+           DELETE FROM device_calls WHERE generation_id IN (SELECT active_generation FROM old)
+         ), questions AS (
+           DELETE FROM tool_approvals WHERE generation_id IN (SELECT active_generation FROM old)
          ), expired AS (
            UPDATE conversations c SET active_generation = NULL, generation_expires = NULL,generation_cancel_requested=FALSE,
                   updated_at = clock_timestamp()

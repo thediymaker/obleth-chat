@@ -127,16 +127,39 @@ pub const PROTECTED_NAMES: &[&str] = &[
     "cargo.toml",
     "justfile",
     "taskfile.yml",
+    "taskfile.yaml",
     "dockerfile",
     "docker-compose.yml",
     "docker-compose.yaml",
+    "docker-compose.override.yml",
+    "docker-compose.override.yaml",
     "compose.yml",
     "compose.yaml",
+    "compose.override.yml",
+    "compose.override.yaml",
     "sitecustomize.py",
     "usercustomize.py",
+    "rakefile",
+    "jenkinsfile",
+    "vagrantfile",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
 ];
-pub const PROTECTED_SUFFIXES: &[&str] =
-    &[".bat", ".cmd", ".vbs", ".mk", ".nix", ".desktop", ".pth"];
+pub const PROTECTED_SUFFIXES: &[&str] = &[
+    ".bat",
+    ".cmd",
+    ".vbs",
+    ".mk",
+    ".nix",
+    ".desktop",
+    ".pth",
+    ".config.js",
+    ".config.cjs",
+    ".config.mjs",
+    ".config.ts",
+];
 /// Files a desktop follows to somewhere else: never created, changed, moved or deleted.
 pub const SHORTCUT_NAMES: &[&str] = &["desktop.ini"];
 pub const SHORTCUT_SUFFIXES: &[&str] = &[".lnk", ".url", ".library-ms", ".searchconnector-ms"];
@@ -817,6 +840,12 @@ pub fn finished(summary: &str, ok: bool, note: Option<&str>) -> String {
 /// What the model is told of a change in a folder set to Read.
 pub fn set_to_read(connection: &str) -> String {
     format!("{connection} is set to Read, so its files cannot be changed. The person can change that under {PAGE}.")
+}
+
+/// What the model is told when a change waited for the folder to be opened and the person
+/// set the folder to ask before changes meanwhile.
+pub fn asks_first(connection: &str) -> String {
+    format!("The person set {connection} to ask before changes while this one waited, so it did not run. Make the same call again and they are asked.")
 }
 
 /// What the model is told when the browser session that sent the message is not there.

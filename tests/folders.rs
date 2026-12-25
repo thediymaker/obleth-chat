@@ -1209,7 +1209,7 @@ async fn after_folder(f: &Fixture, chat: &str, session: &Session) -> Value {
 
 /// In Auto mode a change through another service runs without asking, until the chat
 /// has read from a folder. From then on it asks, in that reply and in later ones, and
-/// in a branch of the chat. A read that was refused tells the model nothing and does
+/// in a branch or a fork of the chat. A read that was refused tells the model nothing and does
 /// not count.
 #[sqlx::test(migrations = "./migrations")]
 async fn auto_mode_stops_covering_other_services_once_the_chat_read_a_folder(pool: PgPool) {
@@ -1323,6 +1323,25 @@ async fn auto_mode_stops_covering_other_services_once_the_chat_read_a_folder(poo
     assert_eq!(status, StatusCode::CREATED, "{branched}");
     let branch = branched["conversation"]["id"].as_str().unwrap();
     assert_eq!(after_folder(&f, branch, &admin).await, true);
+
+    // So does a fork of the shared chat.
+    let (status, shared) = call(
+        &f.app,
+        "PUT",
+        &format!("/api/conversations/{chat}/share"),
+        json!({"scope":"signed_in"}),
+        &admin,
+    )
+    .await;
+    assert!(status.is_success(), "{shared}");
+    let path = format!("/api/shared/{chat}/fork");
+    let (status, forked) = call(&f.app, "POST", &path, Value::Null, &admin).await;
+    assert!(status.is_success(), "{forked}");
+    let fork = forked["conversation"]["id"]
+        .as_str()
+        .or(forked["id"].as_str())
+        .unwrap();
+    assert_eq!(after_folder(&f, fork, &admin).await, true);
 
     // Another chat of the same person is not touched.
     let other = new_chat(&f, &admin, "fixture-model").await;
@@ -1947,7 +1966,9 @@ async fn filed_calls_count_against_the_replys_limits(pool: PgPool) {
     let index = set.find("thesis__read").unwrap();
     for n in 0..folder::REPLY_MAX_CALLS {
         assert_eq!(set.precheck(index, read), Ok(()), "read {n}");
-        set.file(index, &format!("read_{n}"), read).await.unwrap();
+        set.file(index, &format!("read_{n}"), read, false)
+            .await
+            .unwrap();
     }
     assert!(refusal(&set, "thesis__read", read).contains("300 calls"));
 
@@ -1955,7 +1976,9 @@ async fn filed_calls_count_against_the_replys_limits(pool: PgPool) {
     let index = set.find("thesis__edit").unwrap();
     for n in 0..folder::REPLY_MAX_CHANGES {
         assert_eq!(set.precheck(index, edit), Ok(()), "edit {n}");
-        set.file(index, &format!("edit_{n}"), edit).await.unwrap();
+        set.file(index, &format!("edit_{n}"), edit, false)
+            .await
+            .unwrap();
     }
     assert!(refusal(&set, "thesis__edit", edit).contains("100 changes"));
     assert_eq!(
@@ -1967,7 +1990,7 @@ async fn filed_calls_count_against_the_replys_limits(pool: PgPool) {
     let index = set.find("thesis__delete").unwrap();
     for n in 0..folder::DELETES_BEFORE_ASKING {
         assert!(!set.always_asks(index, delete), "delete {n}");
-        set.file(index, &format!("delete_{n}"), delete)
+        set.file(index, &format!("delete_{n}"), delete, false)
             .await
             .unwrap();
     }
@@ -1979,7 +2002,7 @@ async fn filed_calls_count_against_the_replys_limits(pool: PgPool) {
     let write = json!({"path":"a.md","content":content}).to_string();
     for n in 0..folder::REPLY_MAX_WRITTEN / folder::WRITE_MAX_BYTES as u64 {
         assert_eq!(set.precheck(index, &write), Ok(()), "write {n}");
-        set.file(index, &format!("write_{n}"), &write)
+        set.file(index, &format!("write_{n}"), &write, false)
             .await
             .unwrap();
     }
@@ -2050,6 +2073,131 @@ async fn a_folder_set_to_read_stops_the_changes_that_wait(pool: PgPool) {
     );
     reply.text().await;
     assert_eq!(result(&f, "call_made"), "Edited a.tex: +1 −1 lines.");
+}
+
+/// A change filed while the folder did not ask is refused once it does: one that waits
+/// for a tab ends, and one a tab holds is taken back at its last step. A change the
+/// person allowed, for the whole chat too, still runs.
+#[sqlx::test(migrations = "./migrations")]
+async fn turning_ask_before_changing_on_stops_the_changes_that_wait(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = login(&f.app, "test-admin").await;
+    let thesis = add_folder(&f, &admin, "change", false).await;
+    let edit = json!({"path":"a.tex","old_text":"a","new_text":"b"});
+    let ask = |on: bool| json!({"confirmActions":on});
+    let asks_first = folder::asks_first("thesis");
+
+    for (id, held) in [("call_waits", false), ("call_held", true)] {
+        patch_folder(&f, &thesis, ask(false), &admin).await;
+        *f.script.lock().unwrap() = tool_script(&[(id, "thesis__edit", edit.clone())]);
+        let reply = send(&f, &admin).await;
+        let chat = reply.chat.clone();
+        let found = waiting(&f, &chat, id, &admin).await;
+        if held {
+            let (status, _) = claim(&f, &chat, &found, TAB_A, &admin).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        patch_folder(&f, &thesis, ask(true), &admin).await;
+        let (status, _) = claim(&f, &chat, &found, TAB_A, &admin).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{id}");
+        reply.text().await;
+        assert_eq!(step(&pool, &chat, id).await["status"], "error");
+        assert_eq!(result(&f, id), asks_first);
+    }
+
+    // Reads are not changes, and what the person allowed on the card runs.
+    let calls = [
+        ("call_read", "thesis__read", json!({"path":"a.tex"})),
+        ("call_allowed", "thesis__edit", edit.clone()),
+    ];
+    *f.script.lock().unwrap() = tool_script(&calls);
+    let reply = send(&f, &admin).await;
+    let chat = reply.chat.clone();
+    carry_out(&f, &chat, "call_read", "1: a", "", &admin).await;
+    let remember = json!({"decision":"allow","remember":true});
+    asked(&pool, "call_allowed").await;
+    decide(&f, &chat, "call_allowed", remember, &admin).await;
+    carry_out(&f, &chat, "call_allowed", "Edited a.tex.", "", &admin).await;
+    reply.text().await;
+    assert_eq!(result(&f, "call_allowed"), "Edited a.tex.");
+
+    // Filed while nothing asks, in a chat where the person allowed every edit.
+    patch_folder(&f, &thesis, ask(false), &admin).await;
+    *f.script.lock().unwrap() = tool_script(&[("call_granted", "thesis__edit", edit)]);
+    let reply = send_in(&f, &admin, &chat, "fixture-model").await;
+    waiting(&f, &chat, "call_granted", &admin).await;
+    patch_folder(&f, &thesis, ask(true), &admin).await;
+    carry_out(&f, &chat, "call_granted", "Edited a.tex.", "", &admin).await;
+    reply.text().await;
+    assert_eq!(result(&f, "call_granted"), "Edited a.tex.");
+}
+
+/// When the server running a reply dies, its folder calls stay behind. No tab may carry
+/// one out any more, and the next request that finds the dead reply deletes them.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_call_whose_reply_is_over_is_not_carried_out(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = login(&f.app, "test-admin").await;
+    add_folder(&f, &admin, "change", false).await;
+    let chat = new_chat(&f, &admin, "fixture-model").await;
+    let id = Uuid::parse_str(&chat).unwrap();
+    let (mut set, generation) = reply_tools(&f, &chat).await;
+    let lease = |live: bool| {
+        sqlx::query("UPDATE conversations SET active_generation=$2,generation_expires=NOW() + make_interval(mins => $3) WHERE id=$1")
+            .bind(id)
+            .bind(generation)
+            .bind(if live { 5 } else { -1 })
+            .execute(&pool)
+    };
+    let write = r#"{"path":"notes.md","content":"old","overwrite":true}"#;
+    let index = set.find("thesis__write").unwrap();
+    lease(true).await.unwrap();
+    for call in ["call_waits", "call_held"] {
+        set.file(index, call, write, false).await.unwrap();
+    }
+    let waits = waiting(&f, &chat, "call_waits", &admin).await;
+    let held = waiting(&f, &chat, "call_held", &admin).await;
+    let (status, _) = claim(&f, &chat, &held, TAB_A, &admin).await;
+    assert_eq!(status, StatusCode::OK);
+
+    lease(false).await.unwrap();
+    let path = format!("/api/conversations/{chat}/device-calls");
+    let (_, listed) = call(&f.app, "GET", &path, Value::Null, &admin).await;
+    assert_eq!(listed["calls"], json!([]));
+    // Neither taken anew, nor renewed just before the change.
+    for found in [&waits, &held] {
+        let (status, _) = claim(&f, &chat, found, TAB_A, &admin).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    let late = json!({"ok":true,"output":"PRIVATE","tab":TAB_A});
+    assert_eq!(
+        resolve(&f, &chat, &held, late, &admin).await,
+        StatusCode::CONFLICT
+    );
+
+    // A newer reply in the chat does not bring them back.
+    sqlx::query("UPDATE conversations SET active_generation=$2,generation_expires=NOW() + INTERVAL '5 minutes' WHERE id=$1")
+        .bind(id)
+        .bind(Uuid::new_v4())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, _) = claim(&f, &chat, &waits, TAB_A, &admin).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    lease(false).await.unwrap();
+    sqlx::query("INSERT INTO tool_approvals(generation_id,call_id,conversation_id,owner_id,tool_name) SELECT generation_id,call_id,conversation_id,owner_id,tool_name FROM device_calls")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let me = user_id(&pool, "test-admin").await;
+    f.state.store.recover_expired(me).await.unwrap();
+    assert_eq!(device_calls(&pool).await, 0);
+    let questions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tool_approvals")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(questions, 0);
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -2300,7 +2448,7 @@ async fn a_change_a_tab_holds_when_the_time_is_up_may_have_run(pool: PgPool) {
         ),
     ] {
         let index = set.find(tool).unwrap();
-        set.file(index, "call_1", args).await.unwrap();
+        set.file(index, "call_1", args, false).await.unwrap();
         if claimed {
             sqlx::query("UPDATE device_calls SET claimed_by=$1,claimed_at=NOW()")
                 .bind(TAB_A)

@@ -22,6 +22,7 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use futures_util::StreamExt;
 use openidconnect::PkceCodeChallenge;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,8 @@ const SIGN_INS_OPEN: i64 = 10;
 /// An access token is refreshed this many seconds before Globus says it expires.
 const EARLY: i64 = 60;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
+/// Revocations asked of Globus at the same time.
+const REVOKING: usize = 8;
 /// The most Chat reads of one Globus Auth answer.
 const AUTH_BODY: usize = 1024 * 1024;
 /// Where a person lands after Globus when nothing else is asked.
@@ -135,6 +138,31 @@ impl Tokens {
         )
         .filter(|t| !t.is_empty())
         .collect()
+    }
+    /// These tokens without the ones `other` holds too, for revoking what is replaced or
+    /// not kept: Globus may hand out one that is in use already.
+    fn without(self, other: &Self) -> Self {
+        let kept = other.secrets();
+        let left = |token: Option<String>| token.filter(|t| !kept.contains(&t.as_str()));
+        Self {
+            access: left(Some(self.access)).unwrap_or_default(),
+            refresh: left(self.refresh),
+            auth_access: left(self.auth_access),
+            auth_refresh: left(self.auth_refresh),
+            files: self
+                .files
+                .into_iter()
+                .map(|(collection, f)| {
+                    let file = FileToken {
+                        access: left(Some(f.access)).unwrap_or_default(),
+                        refresh: left(f.refresh),
+                        ..FileToken::default()
+                    };
+                    (collection, file)
+                })
+                .collect(),
+            ..Self::default()
+        }
     }
 }
 
@@ -483,12 +511,12 @@ impl Connections {
         Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
     }
 
-    /// Revokes every token held at Globus. True when Globus took each one.
+    /// Revokes every token held at Globus, a few at a time: someone may hold two for each
+    /// of many collections. True when Globus took each one.
     pub(super) async fn globus_revoke(&self, app: &App, tokens: &Tokens) -> bool {
         let Ok(url) = self.globus.auth.join("v2/oauth2/token/revoke") else {
             return false;
         };
-        let mut all = true;
         // Refresh tokens first: they are what lasts.
         let order = [
             tokens.refresh.as_deref(),
@@ -501,19 +529,37 @@ impl Connections {
             order.push(file.refresh.as_deref());
             order.push(Some(file.access.as_str()));
         }
-        for token in order.into_iter().flatten().filter(|t| !t.is_empty()) {
-            let response = self
-                .clients
-                .any
-                .post(url.clone())
-                .basic_auth(&app.client_id, Some(&app.secret))
-                .form(&[("token", token)])
-                .timeout(AUTH_TIMEOUT)
-                .send()
-                .await;
-            all &= matches!(response, Ok(response) if response.status().is_success());
+        let requests: Vec<_> = order
+            .into_iter()
+            .flatten()
+            .filter(|t| !t.is_empty())
+            .map(|token| {
+                self.clients
+                    .any
+                    .post(url.clone())
+                    .basic_auth(&app.client_id, Some(&app.secret))
+                    .form(&[("token", token)])
+                    .timeout(AUTH_TIMEOUT)
+                    .send()
+            })
+            .collect();
+        futures_util::stream::iter(requests)
+            .buffer_unordered(REVOKING)
+            .fold(true, |all, answer| async move {
+                all && matches!(answer, Ok(answer) if answer.status().is_success())
+            })
+            .await
+    }
+
+    /// Revokes, in the background, tokens nobody needs any more.
+    fn globus_revoke_soon(&self, app: App, tokens: Tokens) {
+        if tokens.secrets().is_empty() {
+            return;
         }
-        all
+        let connections = self.clone();
+        tokio::spawn(async move {
+            connections.globus_revoke(&app, &tokens).await;
+        });
     }
 
     /// Who the person is at Globus, from Globus Auth's userinfo.
@@ -1293,6 +1339,12 @@ async fn trade(
         "name": text("name"),
         "sub": text("sub"),
     });
+    // What this trip brought, without what the person held before: that stays in use when
+    // the new tokens are not kept.
+    let new = |tokens: Tokens| match &before {
+        Some(before) => tokens.without(before),
+        None => tokens,
+    };
     match save(connections, &app, user.id, state, sealed, &options).await {
         Ok(true) => {}
         Ok(false) => {
@@ -1301,52 +1353,40 @@ async fn trade(
             tracing::info!(
                 "a Globus sign-in ended while its code was traded; its tokens are revoked"
             );
-            let connections = connections.clone();
-            tokio::spawn(async move {
-                connections.globus_revoke(&app, &tokens).await;
-            });
+            connections.globus_revoke_soon(app, new(tokens));
             return "failed";
         }
         Err(error) => {
             tracing::warn!("could not save a Globus sign-in: {error}");
+            if not_saved(connections, state).await {
+                connections.globus_revoke_soon(app, new(tokens));
+            }
             return "failed";
         }
     }
     // The tokens this trip replaced are of no more use: revoke the ones Globus did not
     // hand back again.
     if let Some(before) = before {
-        let kept: Vec<String> = tokens.secrets().into_iter().map(str::to_owned).collect();
-        let old = Tokens {
-            access: Some(before.access)
-                .filter(|t| !kept.contains(t))
-                .unwrap_or_default(),
-            refresh: before.refresh.filter(|t| !kept.contains(t)),
-            auth_access: before.auth_access.filter(|t| !kept.contains(t)),
-            auth_refresh: before.auth_refresh.filter(|t| !kept.contains(t)),
-            files: before
-                .files
-                .into_iter()
-                .map(|(collection, f)| {
-                    let left = FileToken {
-                        access: Some(f.access)
-                            .filter(|t| !kept.contains(t))
-                            .unwrap_or_default(),
-                        refresh: f.refresh.filter(|t| !kept.contains(t)),
-                        ..FileToken::default()
-                    };
-                    (collection, left)
-                })
-                .collect(),
-            ..Tokens::default()
-        };
-        if !old.secrets().is_empty() {
-            let connections = connections.clone();
-            tokio::spawn(async move {
-                connections.globus_revoke(&app, &old).await;
-            });
-        }
+        connections.globus_revoke_soon(app, before.without(&tokens));
     }
     "connected"
+}
+
+/// Whether a save that failed is known to have kept nothing. An error on commit leaves
+/// that open, but a save deletes its sign-in row in the same transaction: with the row
+/// still there once its lock is free, the tokens were not saved.
+async fn not_saved(connections: &Connections, state: &str) -> bool {
+    let look = async {
+        let mut tx = connections.pool.begin().await?;
+        sqlx::query("SET LOCAL lock_timeout='5s'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT 1 FROM globus_sign_ins WHERE state_hash=$1 FOR UPDATE")
+            .bind(digest(state))
+            .fetch_optional(&mut *tx)
+            .await
+    };
+    matches!(look.await, Ok(Some(_)))
 }
 
 /// Saves a sign-in's tokens in one transaction with the checks that its sign-in row is

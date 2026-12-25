@@ -52,6 +52,8 @@ const SUBMISSION: &str = "5b5b5b5b-0000-4000-8000-000000000006";
 const TASK: &str = "7a5c7a5c-0000-4000-8000-000000000007";
 /// A task that finishes the second time it is looked at.
 const FINISHING: &str = "f1f1f1f1-0000-4000-8000-000000000008";
+/// Collections "code-alice-many" grants the files of.
+const MANY: usize = 200;
 /// About 90 characters, as long names and paths are.
 const LONG_NAME: &str =
     "Research Computing Archive · Long-term Storage for Genomics and Imaging Projects (Tier 2)";
@@ -113,6 +115,7 @@ fn grant(stand: &mut Globus, code: &str) -> Option<Value> {
         "code-alice-consent" => ("alice", true, "alice-transfer-consent", 3600),
         "code-alice-files" => ("alice", true, "alice-transfer-files", 3600),
         "code-alice-files-again" => ("alice", true, "alice-transfer-again", 3600),
+        "code-alice-many" => ("alice", true, "alice-transfer-many", 3600),
         "code-alice-later" => ("alice", true, "alice-transfer-later", 3600),
         "code-bob" => ("bob", true, "bob-transfer-1", 3600),
         "code-alice-slow" => ("alice", true, "alice-transfer-slow", 3600),
@@ -127,6 +130,11 @@ fn grant(stand: &mut Globus, code: &str) -> Option<Value> {
     if code == "code-alice-files" {
         stand.live.insert("alice-files-1".into(), who.into());
         others.push(json!({"resource_server":SOURCE,"access_token":"alice-files-1","refresh_token":"alice-files-refresh","expires_in":3600,"scope":format!("https://auth.globus.org/scopes/{SOURCE}/https"),"token_type":"Bearer"}));
+    }
+    if code == "code-alice-many" {
+        for n in 0..MANY {
+            others.push(json!({"resource_server":format!("c0110000-0000-4000-8000-{n:012}"),"access_token":format!("many-{n}-{}", "a".repeat(80)),"refresh_token":format!("many-{n}-{}", "r".repeat(80)),"expires_in":3600,"token_type":"Bearer"}));
+        }
     }
     // Consent given again: a new access token, and the same refresh token as before.
     if code == "code-alice-files-again" {
@@ -2020,6 +2028,99 @@ fn files_scopes() -> Value {
         format!("https://auth.globus.org/scopes/{SOURCE}/https"),
         format!("https://auth.globus.org/scopes/{SOURCE}/data_access")
     ])
+}
+
+/// Reading on from the offset an answer names loses nothing, also where a part ends
+/// inside a character, and a file that itself ends inside one is not read on for ever.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_file_read_in_parts_keeps_every_character(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    let ada = person(&f, &admin, "ada").await;
+    connect_files(&f, &ada).await;
+    // 40,960 bytes is a part, and no multiple of three.
+    let whole: String = ('\u{4E00}'..).take(16_000).collect();
+    let mut cut = whole.clone().into_bytes();
+    cut.truncate(cut.len() - 1);
+    {
+        let mut stand = f.stand.lock().unwrap();
+        stand
+            .files
+            .insert("/data/whole.txt".into(), whole.clone().into_bytes());
+        stand.files.insert("/data/cut.txt".into(), cut);
+    }
+    let read =
+        |path: &str, offset: usize| json!({"collection_id":SOURCE,"path":path,"offset":offset});
+    let (text, _) = run(
+        &f,
+        &ada,
+        &pool,
+        &[
+            ("call_1", "globus__read", read("/data/whole.txt", 0)),
+            ("call_2", "globus__read", read("/data/whole.txt", 40_959)),
+            ("call_3", "globus__read", read("/data/cut.txt", 40_959)),
+        ],
+    )
+    .await;
+    assert!(
+        text.contains("bytes 0 to 40959 of 48000 (read on with offset 40959)"),
+        "{text}"
+    );
+    let (first, second) = whole.split_at(40_959);
+    assert!(text.contains(first) && text.contains(second));
+    assert!(text.contains("bytes 40959 to 47999 of 47999:"), "{text}");
+}
+
+/// Someone may open the files of many collections; disconnecting revokes them all.
+#[sqlx::test(migrations = "./migrations")]
+async fn the_tokens_of_many_collections_are_kept_and_revoked(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    let ada = person(&f, &admin, "ada").await;
+    connect(&f, &ada, "code-alice-many").await;
+    let (status, gone) = call(&f.app, "DELETE", "/api/globus/account", Value::Null, &ada).await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    assert_eq!(gone["revoked"], true);
+    let revoked = f.stand.lock().unwrap().revoked.clone();
+    let many = revoked.iter().filter(|t| t.starts_with("many-")).count();
+    assert_eq!(many, 2 * MANY);
+}
+
+/// A sign-in that could not be saved revokes what it brought and leaves what the person
+/// had.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_sign_in_that_is_not_saved_revokes_only_its_own_tokens(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    let ada = person(&f, &admin, "ada").await;
+    connect_files(&f, &ada).await;
+    sqlx::query(
+        "ALTER TABLE connection_credentials ADD CONSTRAINT refuses CHECK (FALSE) NOT VALID",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let asked = start(&f, &ada, json!({})).await;
+    let query = format!("code=code-alice-later&state={}", asked["state"]);
+    let to = back(&f, &ada, &query).await;
+    assert!(to.ends_with("globus=failed"), "{to}");
+    let revoked = || f.stand.lock().unwrap().revoked.clone();
+    for _ in 0..100 {
+        if revoked().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut gone: Vec<String> = revoked()
+        .into_iter()
+        .filter(|t| t != "app-check-token")
+        .collect();
+    gone.sort();
+    assert_eq!(
+        gone,
+        ["alice-transfer-later", "alice-transfer-later-refresh"]
+    );
 }
 
 /// Connects with consent to SOURCE's files, as the card's button does.

@@ -522,7 +522,7 @@ impl Client {
             _ => return Err(self.file_refused(answer, &at).await),
         };
         let part = window(answer, skip, READ).await?;
-        let text = text(&part, start > 0).ok_or_else(|| {
+        let (cut, text) = text(&part, start > 0).ok_or_else(|| {
             Failure::Refused(format!(
                 "{at} is not a text file{}. Transfer it to where it can be worked on.",
                 total
@@ -530,7 +530,12 @@ impl Client {
                     .unwrap_or_default()
             ))
         })?;
-        let end = start + part.len();
+        // The next part starts with the character this one leaves out at its end. At the
+        // end of the file nothing follows, so there is nothing to read on for.
+        let end = match total {
+            Some(total) if start + part.len() >= total => total,
+            _ => start + cut + text.len(),
+        };
         let whole = start == 0 && total.is_some_and(|t| end >= t);
         Ok(format!(
             "{at} on {}{}:\n{text}",
@@ -633,8 +638,8 @@ async fn window(
 }
 
 /// A part of a file as text, or nothing when it is not text. A character cut at either
-/// end of the part is left out.
-fn text(part: &[u8], middle: bool) -> Option<String> {
+/// end of the part is left out; the bytes left out at its start are counted.
+fn text(part: &[u8], middle: bool) -> Option<(usize, String)> {
     let mut start = 0;
     if middle {
         while start < part.len().min(4) && part[start] & 0b1100_0000 == 0b1000_0000 {
@@ -647,7 +652,7 @@ fn text(part: &[u8], middle: bool) -> Option<String> {
         Err(e) if e.error_len().is_none() => std::str::from_utf8(&part[..e.valid_up_to()]).ok()?,
         Err(_) => return None,
     };
-    (!text.contains('\0')).then(|| text.to_owned())
+    (!text.contains('\0')).then(|| (start, text.to_owned()))
 }
 
 /// The person's Globus, for a request of the page itself.
@@ -834,12 +839,27 @@ mod tests {
 
     #[test]
     fn a_part_of_a_file_is_text_or_nothing() {
-        assert_eq!(text("é\nb".as_bytes(), false).as_deref(), Some("é\nb"));
+        let whole = |cut: usize, text: &str| Some((cut, text.to_owned()));
+        assert_eq!(text("é\nb".as_bytes(), false), whole(0, "é\nb"));
         // Cut through a character at the end, then at the start.
-        assert_eq!(text(&"aé".as_bytes()[..2], false).as_deref(), Some("a"));
-        assert_eq!(text(&"éa".as_bytes()[1..], true).as_deref(), Some("a"));
+        assert_eq!(text(&"aé".as_bytes()[..2], false), whole(0, "a"));
+        assert_eq!(text(&"éa".as_bytes()[1..], true), whole(1, "a"));
         assert_eq!(text(b"a\0b", false), None);
         assert_eq!(text(&[0x89, b'P', b'N', b'G'], false), None);
+    }
+
+    #[test]
+    fn a_read_goes_on_where_the_text_before_it_ended() {
+        // Three bytes each, in parts that end inside a character.
+        let (whole, mut read, mut at) = ("測定値µ".repeat(9), String::new(), 0);
+        while at < whole.len() {
+            let part = &whole.as_bytes()[at..whole.len().min(at + 16)];
+            let (cut, part) = text(part, at > 0).unwrap();
+            assert_eq!(cut, 0);
+            read.push_str(&part);
+            at += cut + part.len();
+        }
+        assert_eq!(read, whole);
     }
 
     #[test]

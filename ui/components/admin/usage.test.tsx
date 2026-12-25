@@ -1,7 +1,10 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { vi } from "vitest";
-import { UsageView, type UsageState } from "./usage-tab";
+import { mockApi } from "@/components/manage/test-utils";
+import { ApiError } from "@/lib/api";
+import { UsageTab, UsageView, type UsageState } from "./usage-tab";
 import { buckets, limitsLine, purposeCount, purposeName } from "./usage";
 import { change } from "./insights";
 import { ChangeNote } from "./parts";
@@ -248,4 +251,19 @@ test("every day or hour of the period is drawn, with zeros where nothing was use
 test("the default limits read as one line", () => {
   expect(limitsLine({ concurrentRequests: 12 })).toBe("unlimited requests and tokens a day, 12 replies at once");
   expect(limitsLine({ dailyRequests: 1, dailyTokens: null, concurrentRequests: 1 })).toBe("1 request and unlimited tokens a day, 1 reply at once");
+});
+
+test("an overview that took too long is not asked for again, and says what to do", async () => {
+  const slow = new ApiError("Reading the usage took too long. Choose a shorter period.", 503);
+  const calls = mockApi((path) => (path.startsWith("/api/admin/usage/overview") ? slow : {}));
+  // The page asks for most things a second time, as the app's client does.
+  const client = new QueryClient({ defaultOptions: { queries: { retry: 1, retryDelay: 0 } } });
+  render(
+    <QueryClientProvider client={client}>
+      <UsageTab />
+    </QueryClientProvider>,
+  );
+  await screen.findByText(/Choose a shorter period/);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(calls.filter((c) => c.path.startsWith("/api/admin/usage/overview"))).toHaveLength(1);
 });

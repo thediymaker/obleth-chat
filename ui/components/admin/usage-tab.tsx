@@ -638,8 +638,11 @@ export function UsageTab() {
   if (query) params.set("q", query);
   const overview = useQuery({
     queryKey: ["admin", "usage", String(params)],
-    queryFn: () => api.request<UsageOverview>(`/api/admin/usage/overview?${params}`),
+    // A filter chosen meanwhile gives up this one's place in the server's line.
+    queryFn: ({ signal }) => api.request<UsageOverview>(`/api/admin/usage/overview?${params}`, { signal }),
     placeholderData: (old) => old,
+    // On a large server this reads for a while, and one that took too long does so again.
+    retry: false,
   });
   const limits = useQuery({ queryKey: ["admin", "limits"], queryFn: () => api.request<LimitsResponse>("/api/admin/limits") });
   const state: UsageState = { days, group, model, query, sort, metric, split };

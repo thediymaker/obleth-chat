@@ -49,6 +49,7 @@ Each release's section is also its GitHub Release notes.
 - **A tool reply that reaches two hours of work pauses instead of failing.** It ends with "Paused at the 2-hour limit of work for one reply" and goes on when the person says "continue".
 - **A release no longer fails because GitHub did not answer once.** The wait for ci tries again, and gives up after ten failed calls in a row.
 - **Time zones Chrome and Edge report by an older name are accepted.** On databases without the old names, routines and the project log refused a browser in India, Vietnam, Ukraine and other places that reported, for example, `Asia/Calcutta`.
+- **Usage & limits no longer slows Chat down on a server with a lot of use.** It read the whole period many times at once, and a few views could take every database connection a server had. One view is now read at a time on each server, over two connections and for at most 20 seconds; one that takes longer asks for a shorter period, and one that comes while another is still being read may ask to try again in a moment.
 
 ## v1.14.0
 

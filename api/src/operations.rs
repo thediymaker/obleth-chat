@@ -23,8 +23,9 @@ use sqlx::{
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap},
-    time::Duration,
+    time::{Duration, Instant},
 };
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 const QUOTA_BASIS: &str =
@@ -1005,6 +1006,43 @@ where
         .bind(group)
         .bind(model)
 }
+/// The administrators' overview being read on this replica: one at a time, since each
+/// reads the whole period several times over.
+static OVERVIEWS: Semaphore = Semaphore::const_new(1);
+/// How long an overview waits for the one before it, and how long its statements may take
+/// in all. Together less than the 30 seconds the page waits for an answer.
+const OVERVIEW_WAIT: Duration = Duration::from_secs(8);
+const OVERVIEW_TIME: Duration = Duration::from_secs(20);
+
+/// A connection for some of an overview's statements, one after another, each stopped by
+/// the database at the overview's deadline.
+struct Lane {
+    tx: Transaction<'static, Postgres>,
+    until: Instant,
+}
+impl Lane {
+    async fn open(pool: &PgPool, until: Instant) -> Result<Self, sqlx::Error> {
+        let tx = pool.begin().await?;
+        Ok(Self { tx, until })
+    }
+    /// The connection for the next statement. Zero would mean no limit.
+    async fn next(&mut self) -> Result<&mut PgConnection, sqlx::Error> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        let left = left.as_millis().max(1);
+        sqlx::query(&format!("SET LOCAL statement_timeout={left}"))
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(&mut self.tx)
+    }
+}
+fn overview_error(error: sqlx::Error) -> ApiError {
+    match error.as_database_error().and_then(|e| e.code()).as_deref() {
+        Some("57014") => {
+            ApiError::unavailable("Reading the usage took too long. Choose a shorter period.")
+        }
+        _ => error.into(),
+    }
+}
 const PERIODS: [i32; 4] = [1, 7, 28, 90];
 const OVERVIEW_PEOPLE: i64 = 100;
 /// Share of a daily allowance from which someone counts as close to it.
@@ -1012,7 +1050,7 @@ const NEAR_LIMIT: f64 = 0.8;
 /// Usage for administrators over a period: totals against the period before, a day-by-day
 /// (or, for today, hour-by-hour) series, models, what requests were for, the people who used
 /// the most, who is near a daily limit, what failed, and, when insights are on, what the
-/// tokens went to.
+/// tokens went to. One is read at a time on each replica, within `OVERVIEW_TIME`.
 async fn admin_overview(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1031,36 +1069,108 @@ async fn admin_overview(
     {
         return Err(ApiError::not_found());
     }
-    let (group, model) = (query.group, model.as_deref());
+    let asked = Overview {
+        days,
+        group: query.group,
+        model,
+        search,
+        groups,
+    };
+    overview_in_turn(pool.clone(), asked, OVERVIEW_WAIT, OVERVIEW_TIME).await
+}
+/// What an administrator chose to see.
+struct Overview {
+    days: i32,
+    group: Option<Uuid>,
+    model: Option<String>,
+    search: String,
+    groups: Vec<(Uuid, String)>,
+}
+/// Reads an overview once the one before it is done, waiting `wait` for that.
+async fn overview_in_turn(
+    pool: PgPool,
+    asked: Overview,
+    wait: Duration,
+    time: Duration,
+) -> Result<Json<Value>, ApiError> {
+    let Ok(Ok(turn)) = tokio::time::timeout(wait, OVERVIEWS.acquire()).await else {
+        return Err(ApiError::too_many(
+            "Another usage overview is still being read. Try again in a moment.",
+        ));
+    };
+    // Read to its end even when the page has gone: Postgres does not stop then, so the
+    // next overview waits until these statements are over.
+    tokio::spawn(async move {
+        let _turn = turn;
+        read_overview(&pool, asked, Instant::now() + time).await
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
+}
+async fn read_overview(
+    pool: &PgPool,
+    asked: Overview,
+    until: Instant,
+) -> Result<Json<Value>, ApiError> {
+    let Overview {
+        days,
+        group,
+        ref model,
+        ref search,
+        ref groups,
+    } = asked;
+    let model = model.as_deref();
     let span = Span::new(days, Utc::now());
     let start = span.start;
     let before = start - chrono::Duration::days(i64::from(days));
     let totals_sql = format!("SELECT {AGGREGATES},COUNT(DISTINCT g.user_id) AS people FROM generation_usage g WHERE {SCOPE}");
     let cells_sql = span.cells_sql(SCOPE);
-    let (cells, previous, counted, active, mut people, choices) = tokio::try_join!(
-        scoped::<Cell>(&cells_sql, start, None, group, model).fetch_all(pool),
-        scoped::<Totals>(&totals_sql, before, Some(start), group, model).fetch_one(pool),
-        people_counts(pool, start, group, model),
-        people_by_bucket(pool, span, group, model),
-        heaviest(pool, start, group, model, &search, OVERVIEW_PEOPLE + 1),
-        sqlx::query_scalar::<_, String>("SELECT DISTINCT model FROM generation_usage WHERE model IS NOT NULL AND created_at >= NOW()-INTERVAL '90 days' ORDER BY model").fetch_all(pool)
-    )?;
+    // Two connections share the statements, so the rest of the pool stays free.
+    let (mut one, mut two) = tokio::try_join!(Lane::open(pool, until), Lane::open(pool, until))?;
+    let ((cells, previous, choices), (counted, active, mut people, searched)) = tokio::try_join!(
+        async {
+            let cells = scoped::<Cell>(&cells_sql, start, None, group, model)
+                .fetch_all(one.next().await?)
+                .await?;
+            let previous = scoped::<Totals>(&totals_sql, before, Some(start), group, model)
+                .fetch_one(one.next().await?)
+                .await?;
+            let choices: Vec<String> = sqlx::query_scalar("SELECT DISTINCT model FROM generation_usage WHERE model IS NOT NULL AND created_at >= NOW()-INTERVAL '90 days' ORDER BY model")
+                .fetch_all(one.next().await?)
+                .await?;
+            Ok((cells, previous, choices))
+        },
+        async {
+            let counted = people_counts(two.next().await?, start, group, model).await?;
+            let active = people_by_bucket(two.next().await?, span, group, model).await?;
+            let most = OVERVIEW_PEOPLE + 1;
+            let people = heaviest(two.next().await?, start, group, model, search, most).await?;
+            // The search narrows the table of people, never the chart.
+            let top = if search.is_empty() {
+                None
+            } else {
+                let most = SPLIT_PARTS as i64;
+                Some(heaviest(two.next().await?, start, group, model, "", most).await?)
+            };
+            Ok((counted, active, people, top))
+        }
+    )
+    .map_err(overview_error)?;
     let has_more = people.len() > OVERVIEW_PEOPLE as usize;
     people.truncate(OVERVIEW_PEOPLE as usize);
-    // The search narrows the table of people, never the chart.
-    let top = if search.is_empty() {
-        None
-    } else {
-        Some(heaviest(pool, start, group, model, "", SPLIT_PARTS as i64).await?)
-    };
-    let top = top.as_deref().unwrap_or(&people);
+    let top = searched.as_deref().unwrap_or(&people);
     let top = &top[..top.len().min(SPLIT_PARTS)];
     let ids: Vec<Uuid> = people.iter().chain(top).map(|p| p.id).collect();
-    let (lines, allowances, mix) = tokio::try_join!(
-        person_lines(pool, span, group, model, &ids),
-        Allowances::load(pool, group),
-        async { Ok(crate::insights::usage_mix(pool, start, group, model).await?) }
-    )?;
+    let (lines, (used_today, mix)) = tokio::try_join!(
+        async { person_lines(one.next().await?, span, group, model, &ids).await },
+        async {
+            let today = used_today(two.next().await?, group).await?;
+            let mix = crate::insights::usage_mix(two.next().await?, start, group, model).await?;
+            Ok((today, mix))
+        }
+    )
+    .map_err(overview_error)?;
+    let allowances = Allowances::load(one.next().await?, used_today).await?;
     let (model_groups, purpose_groups) = (by_model_of(&cells, span), by_purpose_of(&cells, span));
     let all = all_of(&cells, span);
     let series = series_of(&cells, &active, span);
@@ -1116,7 +1226,7 @@ async fn admin_overview(
             Ok(value)
         })
         .collect::<Result<_, ApiError>>()?;
-    let limited = allowances.limited(pool).await?;
+    let limited = allowances.limited(one.next().await?).await?;
     Ok(Json(json!({
         "days": days, "group": group, "model": model, "timezone": "UTC", "quotaBasis": QUOTA_BASIS,
         "start": start, "step": span.step(), "groups": groups.iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>(),
@@ -1138,14 +1248,14 @@ struct PeopleCounts {
 /// Counted from the distinct combinations, which is far quicker than distinct people over
 /// every request.
 async fn people_counts(
-    pool: &PgPool,
+    db: &mut PgConnection,
     start: DateTime<Utc>,
     group: Option<Uuid>,
     model: Option<&str>,
 ) -> Result<PeopleCounts, sqlx::Error> {
     let sql = format!("WITH used AS (SELECT g.model,g.purpose,g.user_id FROM generation_usage g WHERE {SCOPE} GROUP BY 1,2,3) SELECT FALSE,model,COUNT(DISTINCT user_id) FROM used GROUP BY model UNION ALL SELECT TRUE,purpose,COUNT(DISTINCT user_id) FROM used GROUP BY purpose UNION ALL SELECT NULL,NULL,COUNT(DISTINCT user_id) FROM used");
     let rows = scoped::<(Option<bool>, Option<String>, i64)>(&sql, start, None, group, model)
-        .fetch_all(pool)
+        .fetch_all(db)
         .await?;
     let mut out = PeopleCounts {
         all: 0,
@@ -1163,14 +1273,14 @@ async fn people_counts(
 }
 /// How many people used Chat in each bucket that has requests.
 async fn people_by_bucket(
-    pool: &PgPool,
+    db: &mut PgConnection,
     span: Span,
     group: Option<Uuid>,
     model: Option<&str>,
 ) -> Result<HashMap<i32, i64>, sqlx::Error> {
     let sql = format!("SELECT bucket,COUNT(*) FROM (SELECT {} AS bucket,g.user_id FROM generation_usage g WHERE {SCOPE} GROUP BY 1,2) used GROUP BY bucket", span.bucket_sql());
     let rows = scoped::<(i32, i64)>(&sql, span.start, None, group, model)
-        .fetch_all(pool)
+        .fetch_all(db)
         .await?;
     Ok(rows.into_iter().collect())
 }
@@ -1193,7 +1303,7 @@ fn series_of(cells: &[Cell], people: &HashMap<i32, i64>, span: Span) -> Vec<Buck
 }
 /// The people in scope who used the most tokens, most first, narrowed to a search.
 async fn heaviest(
-    pool: &PgPool,
+    db: &mut PgConnection,
     start: DateTime<Utc>,
     group: Option<Uuid>,
     model: Option<&str>,
@@ -1204,7 +1314,7 @@ async fn heaviest(
     scoped::<Heavy>(&sql, start, None, group, model)
         .bind(search)
         .bind(limit)
-        .fetch_all(pool)
+        .fetch_all(db)
         .await
 }
 #[derive(FromRow)]
@@ -1217,16 +1327,16 @@ struct PersonCell {
 /// What each of these people used, bucket by bucket. Only the people on the page are read,
 /// however many others used Chat.
 async fn person_lines(
-    pool: &PgPool,
+    db: &mut PgConnection,
     span: Span,
     group: Option<Uuid>,
     model: Option<&str>,
     ids: &[Uuid],
-) -> Result<HashMap<Uuid, Line>, ApiError> {
+) -> Result<HashMap<Uuid, Line>, sqlx::Error> {
     let sql = format!("SELECT g.user_id,{} AS bucket,{AGGREGATES} FROM generation_usage g WHERE {SCOPE} AND g.user_id=ANY($5) GROUP BY 1,2", span.bucket_sql());
     let cells = scoped::<PersonCell>(&sql, span.start, None, group, model)
         .bind(ids)
-        .fetch_all(pool)
+        .fetch_all(db)
         .await?;
     let mut lines: HashMap<Uuid, Line> = HashMap::new();
     for cell in cells {
@@ -1285,18 +1395,28 @@ struct Allowances {
     at_limit: Vec<Uuid>,
     near_limit: Vec<Uuid>,
 }
+/// Requests, tokens and reserved tokens of everyone in the group who used Chat today.
+/// Tokens as admission counts them: reported, or estimated when a provider did not say.
+async fn used_today(
+    db: &mut PgConnection,
+    group: Option<Uuid>,
+) -> Result<Vec<(Uuid, i64, i64, i64)>, sqlx::Error> {
+    let sql = format!("SELECT t.user_id,t.requests,t.charged,t.reserved_tokens FROM (SELECT g.user_id,COALESCE(SUM(COALESCE(g.charged_tokens,g.total_tokens)),0)::bigint AS charged,{AGGREGATES} FROM generation_usage g WHERE {SCOPE} GROUP BY g.user_id) t");
+    let today = Span::new(1, Utc::now()).start;
+    scoped(&sql, today, None, group, None).fetch_all(db).await
+}
 impl Allowances {
-    async fn load(pool: &PgPool, group: Option<Uuid>) -> Result<Self, ApiError> {
-        // Tokens as admission counts them: reported, or estimated when a provider did not say.
-        let today_sql = format!("SELECT t.user_id,t.requests,t.charged,t.reserved_tokens FROM (SELECT g.user_id,COALESCE(SUM(COALESCE(g.charged_tokens,g.total_tokens)),0)::bigint AS charged,{AGGREGATES} FROM generation_usage g WHERE {SCOPE} GROUP BY g.user_id) t");
-        let today = Span::new(1, Utc::now()).start;
-        let (used_today, overrides, defaults) = tokio::try_join!(
-            scoped::<(Uuid, i64, i64, i64)>(&today_sql, today, None, group, None).fetch_all(pool),
-            sqlx::query_as::<_, (Uuid, Value)>("SELECT user_id,limits FROM user_limit_overrides")
-                .fetch_all(pool),
-            sqlx::query_scalar::<_, Value>("SELECT limits FROM site_limits WHERE id=TRUE")
-                .fetch_one(pool)
-        )?;
+    async fn load(
+        db: &mut PgConnection,
+        used_today: Vec<(Uuid, i64, i64, i64)>,
+    ) -> Result<Self, ApiError> {
+        let overrides: Vec<(Uuid, Value)> =
+            sqlx::query_as("SELECT user_id,limits FROM user_limit_overrides")
+                .fetch_all(&mut *db)
+                .await?;
+        let defaults: Value = sqlx::query_scalar("SELECT limits FROM site_limits WHERE id=TRUE")
+            .fetch_one(db)
+            .await?;
         let mut all = Self {
             defaults,
             overrides: overrides.into_iter().collect(),
@@ -1336,10 +1456,10 @@ impl Allowances {
         )
     }
     /// The people at or near a daily limit, by name.
-    async fn limited(&self, pool: &PgPool) -> Result<Vec<Value>, ApiError> {
+    async fn limited(&self, db: &mut PgConnection) -> Result<Vec<Value>, ApiError> {
         let named: Vec<(Uuid, String, String)> = sqlx::query_as("SELECT id,username,display_name FROM users WHERE id=ANY($1) ORDER BY display_name,username")
             .bind(self.at_limit.iter().chain(&self.near_limit).copied().collect::<Vec<_>>())
-            .fetch_all(pool)
+            .fetch_all(db)
             .await?;
         Ok(named
             .into_iter()
@@ -1521,6 +1641,58 @@ mod tests {
                 ..Counts::default()
             },
         }
+    }
+
+    /// A slow overview ends at its deadline with something to do about it, holds two
+    /// connections and no more, and lets no other one start, even once nobody waits for it.
+    #[tokio::test]
+    async fn an_overview_ends_in_time_and_the_next_one_waits_for_it() {
+        let Some(db) = crate::test_support::Database::new().await else {
+            return;
+        };
+        let read = |wait: u64, time: u64| {
+            let asked = Overview {
+                days: 90,
+                group: None,
+                model: None,
+                search: String::new(),
+                groups: Vec::new(),
+            };
+            let (wait, time) = (Duration::from_millis(wait), Duration::from_millis(time));
+            tokio::spawn(overview_in_turn(db.pool.clone(), asked, wait, time))
+        };
+        let waiting = || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND relation='generation_usage'::regclass")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap()
+        };
+        assert!(read(5000, 5000).await.unwrap().is_ok());
+
+        let mut lock = db.pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE generation_usage IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let slow = read(5000, 3000);
+        for _ in 0..40 {
+            if waiting().await == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(waiting().await, 2);
+        slow.abort();
+        let busy = read(300, 3000).await.unwrap().unwrap_err();
+        assert_eq!(busy.0, StatusCode::TOO_MANY_REQUESTS);
+        assert!(busy.1.contains("still being read"), "{}", busy.1);
+
+        let late = read(6000, 300).await.unwrap().unwrap_err();
+        assert_eq!(late.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(late.1.contains("Choose a shorter period"), "{}", late.1);
+        lock.rollback().await.unwrap();
+        assert!(read(5000, 5000).await.unwrap().is_ok());
+        db.close().await;
     }
 
     #[test]

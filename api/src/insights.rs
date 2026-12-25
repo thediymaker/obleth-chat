@@ -31,7 +31,7 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgConnection, PgExecutor, PgPool};
 use std::{collections::BTreeMap, time::Duration};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -248,9 +248,9 @@ pub struct Settings {
     pub report_model: Option<String>,
 }
 
-pub async fn settings(pool: &PgPool) -> Result<Settings, sqlx::Error> {
+pub async fn settings(db: impl PgExecutor<'_>) -> Result<Settings, sqlx::Error> {
     sqlx::query_as("SELECT enabled, titles, model, report_model FROM insights WHERE id")
-        .fetch_one(pool)
+        .fetch_one(db)
         .await
 }
 
@@ -980,12 +980,12 @@ const MIX_MODELS: usize = 8;
 /// the model the chats mostly used, and for the people who used the most tokens against
 /// everyone else. Counts only, and only for groups of at least `MIN_PEOPLE`.
 pub async fn usage_mix(
-    pool: &PgPool,
+    db: &mut PgConnection,
     start: DateTime<Utc>,
     group: Option<Uuid>,
     model: Option<&str>,
 ) -> Result<Value, sqlx::Error> {
-    if !settings(pool).await?.enabled {
+    if !settings(&mut *db).await?.enabled {
         return Ok(json!({"enabled": false}));
     }
     let (sessions, people, tokens): (i64, i64, i64) = sqlx::query_as(&format!(
@@ -995,7 +995,7 @@ pub async fn usage_mix(
     .bind(start)
     .bind(group)
     .bind(model)
-    .fetch_one(pool)
+    .fetch_one(&mut *db)
     .await?;
     let mut out = json!({"enabled": true, "sessions": sessions, "people": people, "tokens": tokens, "minPeople": MIN_PEOPLE});
     if group.is_some() && people < MIN_PEOPLE {
@@ -1009,7 +1009,7 @@ pub async fn usage_mix(
     .bind(start)
     .bind(group)
     .bind(model)
-    .fetch_all(pool)
+    .fetch_all(&mut *db)
     .await?;
     // Chats and tokens per kind of use.
     type Kinds = BTreeMap<String, (i64, i64)>;
@@ -1053,7 +1053,7 @@ pub async fn usage_mix(
         .bind(group)
         .bind(model)
         .bind(heavy)
-        .fetch_all(pool)
+        .fetch_all(&mut *db)
         .await?;
         let side = |top: bool| {
             let rows: Vec<_> = sides.iter().filter(|s| s.0 == top).collect();

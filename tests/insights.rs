@@ -350,7 +350,7 @@ async fn a_first_reply_labels_and_names_a_chat_and_a_deleted_chat_still_counts(p
     assert_eq!(summary["tokens"], 240);
     // The usage page splits the chats' tokens by the model they used, deleted chat included.
     let mix = insights::usage_mix(
-        &pool,
+        &mut pool.acquire().await.unwrap(),
         chrono::Utc::now() - chrono::Duration::days(1),
         None,
         None,
@@ -365,7 +365,7 @@ async fn a_first_reply_labels_and_names_a_chat_and_a_deleted_chat_still_counts(p
     );
     assert!(mix["heavy"].is_null(), "too few people to split");
     let other = insights::usage_mix(
-        &pool,
+        &mut pool.acquire().await.unwrap(),
         chrono::Utc::now() - chrono::Duration::days(1),
         None,
         Some("other"),

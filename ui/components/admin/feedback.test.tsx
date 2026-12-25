@@ -35,7 +35,7 @@ test("the Feedback tab lists sent feedback, filters it, marks it done and sets t
   await userEvent.click(within(problem).getByRole("button", { name: "Mark done" }));
   await waitFor(() => expect(calls.find((c) => c.method === "PATCH")).toEqual({ path: "/api/admin/feedback/sent/f1", method: "PATCH", body: { done: true } }));
 
-  expect(await screen.findByRole("button", { name: "In the sidebar" })).toHaveAttribute("aria-pressed", "true");
+  expect(await screen.findByRole("button", { name: "In the account menu" })).toHaveAttribute("aria-pressed", "true");
   await userEvent.click(screen.getByRole("button", { name: "Highlighted" }));
   await waitFor(() => expect(calls.find((c) => c.method === "PUT")).toEqual({ path: "/api/admin/feedback/button", method: "PUT", body: { mode: "highlighted" } }));
   expect(await screen.findByRole("button", { name: "Highlighted" })).toHaveAttribute("aria-pressed", "true");

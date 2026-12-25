@@ -4,7 +4,7 @@ import { beforeEach, vi } from "vitest";
 import { AdminPage, adminLocation } from "@/components/admin/admin-page";
 import { Sidebar } from "@/components/app-shell/sidebar";
 import { mockApi, renderPage } from "@/components/manage/test-utils";
-import { ApiError } from "@/lib/api";
+import { ApiError, api, type RequestOptions } from "@/lib/api";
 import { hashPath } from "@/lib/hash-links";
 import { TokensCard } from "./account-cards";
 import { SettingsFrame } from "./settings-frame";
@@ -86,6 +86,41 @@ test("outside Settings the sidebar keeps the chat list and no settings menu", ()
   sidebar("/projects");
   expect(screen.getByRole("button", { name: /New chat/ })).toBeInTheDocument();
   expect(screen.queryByRole("searchbox", { name: "Find a setting" })).toBeNull();
+});
+
+test("Settings and Feedback are in the account menu only, and close the phone's drawer", async () => {
+  nav.path = "/projects";
+  mockApi((p) => (p === "/api/conversations" ? [] : {}));
+  const base = vi.mocked(api.request).getMockImplementation()!;
+  let mode = "sidebar";
+  vi.mocked(api.request).mockImplementation((async (path: string, options?: RequestOptions) => (path === "/api/capabilities" ? { features: {}, feedback: mode } : base(path, options))) as typeof api.request);
+  const onNavigate = vi.fn();
+  const onFeedback = vi.fn();
+  const show = () => renderPage(<Sidebar onNavigate={onNavigate} onSearch={() => {}} onFeedback={onFeedback} />);
+  const first = show();
+  const account = () => userEvent.click(screen.getByRole("button", { name: /Ana/ }));
+  await account();
+  await userEvent.click(await screen.findByRole("menuitem", { name: "Feedback" }));
+  await waitFor(() => expect(onFeedback).toHaveBeenCalledTimes(1));
+  expect(onNavigate).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("link", { name: "Settings" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Feedback" })).toBeNull();
+  await account();
+  const settings = await screen.findByRole("menuitem", { name: "Settings" });
+  expect(settings).toHaveAttribute("href", "/settings");
+  settings.addEventListener("click", (event) => event.preventDefault());
+  await userEvent.click(settings);
+  expect(onNavigate).toHaveBeenCalledTimes(2);
+  first.unmount();
+
+  // Highlighted keeps its card, and is not in the menu a second time.
+  mode = "highlighted";
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: /Send feedback/ }));
+  expect(onFeedback).toHaveBeenCalledTimes(2);
+  await account();
+  expect(await screen.findByRole("menuitem", { name: "Sign out" })).toBeInTheDocument();
+  expect(screen.queryByRole("menuitem", { name: "Feedback" })).toBeNull();
 });
 
 test("Back to Chat returns to the chat page last open in this tab", () => {

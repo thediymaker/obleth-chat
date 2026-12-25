@@ -127,7 +127,7 @@ export function auditSentence(e: AuditEvent): Part[] {
     "memory.update": () => [actor, m.enabled === false ? " turned memory off" : " changed the memory settings"],
     "log.update": () => [actor, m.enabled === false ? " turned the project log off" : " changed the project log settings"],
     "routines.update": () => [actor, m.enabled === false ? " turned routines off" : " changed the routines settings"],
-    "feedback.button": () => [actor, m.mode === "off" ? " turned the Feedback button off" : m.mode === "sidebar" ? " put the Feedback button in the sidebar" : " highlighted the Feedback button"],
+    "feedback.button": () => [actor, m.mode === "off" ? " turned the Feedback button off" : m.mode === "sidebar" ? " put the Feedback button in the account menu" : " highlighted the Feedback button"],
     "knowledge.embedding.update": () => [actor, " changed the knowledge search model"],
     "retention.update": () => [actor, " changed data retention"],
     "sign_ins.update": () => [actor, m.idleDays == null ? " set sign-ins to last until they expire" : ` set unused sign-ins to end after ${Number(m.idleDays) === 1 ? "1 day" : `${Number(m.idleDays)} days`}`],

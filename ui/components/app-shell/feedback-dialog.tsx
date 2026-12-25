@@ -1,6 +1,6 @@
 "use client";
 
-// The sidebar's Feedback button opens this: a problem, an idea or anything else, sent
+// The Feedback button opens this: a problem, an idea or anything else, sent
 // to the site's administrators with the page it came from. Administration › Feedback
 // lists what people sent; a name shows there only when they ticked the contact box.
 

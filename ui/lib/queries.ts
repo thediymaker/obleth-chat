@@ -24,7 +24,7 @@ export interface Capabilities {
   mode: "connected" | "preview";
   liveExecution?: boolean;
   adminGatewayUrl?: string;
-  /** How the sidebar shows the Feedback button. */
+  /** Where the Feedback button shows: "sidebar" is the account menu, "highlighted" a card above it. */
   feedback?: "off" | "sidebar" | "highlighted";
   integrations?: Record<string, { configured: boolean }>;
   features: {

@@ -3,6 +3,7 @@
 import { Bookmark, Brain, CalendarClock, ChevronDown, ChevronRight, Folder, Layers, LogOut, MessageSquare, MessageSquarePlus, MoreHorizontal, Plus, Search, Server, Settings, Users } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
+import { useRef } from "react";
 import { Brand } from "@/components/brand";
 import { useRoutineBadge } from "@/components/routines/api";
 import { SettingsMenu } from "@/components/settings/settings-menu";
@@ -62,10 +63,12 @@ export function Sidebar({ onNavigate, onSearch, onFeedback }: { onNavigate?: () 
   ].filter((item) => item.on);
   const chatId = path.startsWith("/chat/") ? decodeURIComponent(path.split("/")[2] ?? "") : "";
   const projectId = path.startsWith("/projects/") ? decodeURIComponent(path.split("/")[2] ?? "") : "";
-  // Settings has its own menu in this place, with no Settings link of its own.
+  // Settings has its own menu in this place.
   const inSettings = path === "/settings" || path.startsWith("/settings/");
-  // Administration › Feedback sets how the button shows; highlighted suits a site in development.
+  // Administration › Feedback sets where people send it from: the account menu, or a card
+  // above it (highlighted), which suits a site in development.
   const feedback = capabilities?.feedback ?? "off";
+  const feedbackChosen = useRef(false);
   const openFeedback = () => {
     onNavigate?.();
     onFeedback();
@@ -87,32 +90,14 @@ export function Sidebar({ onNavigate, onSearch, onFeedback }: { onNavigate?: () 
           </span>
         </button>
       )}
-      {feedback === "sidebar" && (
-        <button
-          type="button"
-          onClick={openFeedback}
-          className="flex items-center gap-2.5 rounded-md px-3 py-2 text-left text-base leading-[normal] text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
-        >
-          <MessageSquarePlus className="size-4 opacity-80" /> Feedback
-        </button>
-      )}
-      {!inSettings && (
-        <Link
-          href="/settings"
-          onClick={onNavigate}
-          className="mb-1.5 flex items-center gap-2.5 rounded-md px-3 py-2 text-base leading-[normal] text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
-        >
-          <Settings className="size-4 opacity-80" /> Settings
-        </Link>
-      )}
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <button
             type="button"
             className={cn(
               "group/profile flex w-full min-w-0 items-center gap-2.5 border-t border-sidebar-border px-1.5 pt-3 pb-3.5 text-left",
-              // With nothing above it in Settings, the foot's own rule is enough.
-              inSettings && feedback === "off" && "border-t-0 pt-1",
+              // With no card above it, the foot's own rule is enough.
+              feedback !== "highlighted" && "border-t-0 pt-1",
             )}
           >
             <PersonAvatar name={name} className="size-7" />
@@ -123,7 +108,18 @@ export function Sidebar({ onNavigate, onSearch, onFeedback }: { onNavigate?: () 
             <ChevronDown className="size-[15px] text-muted-foreground" />
           </button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="w-52">
+        <DropdownMenuContent
+          align="start"
+          className="w-52"
+          // The dialog opens once the menu is gone: a closing menu takes the focus back to
+          // its button, away from the dialog's message box.
+          onCloseAutoFocus={(event) => {
+            if (!feedbackChosen.current) return;
+            feedbackChosen.current = false;
+            event.preventDefault();
+            openFeedback();
+          }}
+        >
           <DropdownMenuLabel>
             <span className="block">{name}</span>
             <span className="block text-xs font-normal text-muted-foreground">
@@ -132,10 +128,15 @@ export function Sidebar({ onNavigate, onSearch, onFeedback }: { onNavigate?: () 
           </DropdownMenuLabel>
           <DropdownMenuSeparator />
           <DropdownMenuItem asChild>
-            <Link href="/settings">
+            <Link href="/settings" onClick={onNavigate}>
               <Settings /> Settings
             </Link>
           </DropdownMenuItem>
+          {feedback === "sidebar" && (
+            <DropdownMenuItem onSelect={() => (feedbackChosen.current = true)}>
+              <MessageSquarePlus /> Feedback
+            </DropdownMenuItem>
+          )}
           <DropdownMenuItem onSelect={() => signOut()}>
             <LogOut /> Sign out
           </DropdownMenuItem>

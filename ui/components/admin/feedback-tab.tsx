@@ -1,6 +1,6 @@
 "use client";
 
-// Administration › Feedback: what people sent with the sidebar's Feedback button, and
+// Administration › Feedback: what people sent with the Feedback button, and
 // what they thought of replies, per model. Ratings show no conversation or person; sent
 // feedback names its sender only when they said they may be contacted.
 
@@ -104,7 +104,7 @@ export const FEEDBACK_PAGE = 200;
 type ButtonMode = "off" | "sidebar" | "highlighted";
 const MODES = [
   ["highlighted", "Highlighted"],
-  ["sidebar", "In the sidebar"],
+  ["sidebar", "In the account menu"],
   ["off", "Off"],
 ] as const;
 const STATES = [
@@ -135,7 +135,7 @@ function ButtonCard() {
   return (
     <Section
       title="Feedback button"
-      description="Where people send a problem or an idea from. Highlighted makes it stand out at the bottom of the sidebar, as while Chat is in development."
+      description="Where people send a problem or an idea from. The account menu opens from your name at the bottom of the sidebar. Highlighted shows a card above it instead, as while Chat is in development."
       actions={button.data && <Chips label="Feedback button" options={MODES} value={button.data.mode} onChange={(mode) => !busy && save(mode)} />}
     >
       <ErrorBox error={button.error} onRetry={() => button.refetch()} />
@@ -144,7 +144,7 @@ function ButtonCard() {
 }
 
 export function SentFeedbackView({ data, onDone }: { data: SentFeedbackList; onDone: (item: SentFeedback, done: boolean) => void }) {
-  if (!data.items.length) return <EmptyState title="Nothing here" text="Feedback people send from the sidebar shows here." />;
+  if (!data.items.length) return <EmptyState title="Nothing here" text="Feedback people send shows here." />;
   return (
     <ul className="grid gap-3">
       {data.items.map((f) => (

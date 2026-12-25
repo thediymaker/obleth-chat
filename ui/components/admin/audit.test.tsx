@@ -41,7 +41,7 @@ test("each event reads as one sentence, with names in bold", () => {
   expect(sentenceText(auditSentence(e("source_check.update", { metadata: { enabled: true, model: "judge", dailyLimit: 200 } })))).toBe("Ana set source checks to use judge");
   expect(sentenceText(auditSentence(e("source_check.update", { metadata: { enabled: true, model: null, dailyLimit: 50 } })))).toBe("Ana changed the source check settings");
   expect(sentenceText(auditSentence(e("source_check.update", { metadata: { enabled: false, model: "judge" } })))).toBe("Ana turned source checks off");
-  expect(sentenceText(auditSentence(e("feedback.button", { metadata: { mode: "sidebar" } })))).toBe("Ana put the Feedback button in the sidebar");
+  expect(sentenceText(auditSentence(e("feedback.button", { metadata: { mode: "sidebar" } })))).toBe("Ana put the Feedback button in the account menu");
   expect(sentenceText(auditSentence(e("something_new")))).toBe("Ana · Something New");
 });
 

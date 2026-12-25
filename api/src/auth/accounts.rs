@@ -82,7 +82,14 @@ async fn sessions(State(auth): State<Auth>, headers: HeaderMap) -> Result<Json<V
             .fetch_optional(&auth.pool)
             .await
             .unwrap_or_default();
-    Ok(Json(json!({"sessions":sessions,"usesNotedSince":since})))
+    // Said only to someone with a sign-in that lasts longer than that.
+    let idle_days = idle::days(&auth.pool).await?.filter(|days| {
+        let limit = chrono::Duration::days(i64::from(*days));
+        sessions.iter().any(|s| s.expires_at - s.created_at > limit)
+    });
+    Ok(Json(
+        json!({"sessions":sessions,"usesNotedSince":since,"idleDays":idle_days}),
+    ))
 }
 async fn revoke_session(
     State(auth): State<Auth>,

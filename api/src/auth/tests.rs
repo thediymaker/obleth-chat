@@ -5336,3 +5336,189 @@ async fn a_sign_in_notes_its_last_use_and_several_end_together() {
     assert!(!agents.contains(&"t30".to_owned()) && agents.contains(&"t29".to_owned()));
     db.close().await;
 }
+
+#[tokio::test]
+async fn sign_ins_unused_for_the_days_set_end_by_themselves() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let mut cfg = config();
+    cfg.session_hours = 168;
+    let auth = Auth::new(db.pool.clone(), cfg).await.unwrap();
+    let app = auth.router();
+    let (admin, csrf, _) = sign_in(&app, "admin", PASSWORD).await;
+    let settings = |method: &'static str, cookie: String, csrf: String, body: Value| {
+        let app = app.clone();
+        async move {
+            let (status, _, body) = call(
+                &app,
+                method,
+                "/api/admin/sign-ins",
+                Some(ORIGIN),
+                Some(&cookie),
+                Some(&csrf),
+                body,
+            )
+            .await;
+            (status, body)
+        }
+    };
+    let set = |days: Value| settings("PUT", admin.clone(), csrf.clone(), json!({"idleDays":days}));
+    let told = || async {
+        call(
+            &app,
+            "GET",
+            "/api/auth/sessions",
+            None,
+            Some(&admin),
+            None,
+            Value::Null,
+        )
+        .await
+        .2["idleDays"]
+            .clone()
+    };
+    // 30 days as installed. People hear of a limit only when it comes before the expiry.
+    assert_eq!(
+        settings("GET", admin.clone(), csrf.clone(), Value::Null).await,
+        (StatusCode::OK, json!({"idleDays":30,"sessionHours":168}))
+    );
+    assert_eq!(told().await, Value::Null);
+    for wrong in [json!(0), json!(366), json!(-1), json!("5"), json!(1.5)] {
+        assert!(set(wrong).await.0.is_client_error());
+    }
+    // Left out is not "never".
+    assert!(settings("PUT", admin.clone(), csrf.clone(), json!({}))
+        .await
+        .0
+        .is_client_error());
+    let user = managed_user(&app, &admin, &csrf, "plain-user", "user", false).await;
+    let user = Uuid::parse_str(user["id"].as_str().unwrap()).unwrap();
+    let (plain, plain_csrf, _) = sign_in(&app, "plain-user", PASSWORD).await;
+    for method in ["GET", "PUT"] {
+        assert_eq!(
+            settings(
+                method,
+                plain.clone(),
+                plain_csrf.clone(),
+                json!({"idleDays":null})
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(set(json!(5)).await.0, StatusCode::OK);
+    assert_eq!(told().await, json!(5));
+
+    // Everyone's sign-ins, by what used them last.
+    sqlx::query("DELETE FROM auth_sessions WHERE user_id=$1")
+        .bind(user)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let made = |name: &'static str, used: Option<i32>, made: i32| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>("INSERT INTO auth_sessions(token_hash,user_id,expires_at,user_agent,last_used_at,created_at) \
+                VALUES(sha256($1::bytea),$2,NOW() + INTERVAL '1 day',$1,NOW() - make_interval(days => $3),NOW() - make_interval(days => $4)) RETURNING id")
+                .bind(name).bind(user).bind(used).bind(made).fetch_one(&pool).await.unwrap()
+        }
+    };
+    made("used", Some(4), 60).await;
+    made("unused", Some(6), 60).await;
+    made("never noted", None, 60).await;
+    let token = |session: Uuid, used: Option<i32>| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query("INSERT INTO api_tokens(id,user_id,name,token_hash,prefix,scopes,expires_at,session_id,last_used_at) \
+                VALUES($1,$2,'t',$3,'p',ARRAY['chats:read'],NOW() + INTERVAL '1 day',$4,NOW() - make_interval(days => $5))")
+                .bind(Uuid::new_v4()).bind(user).bind(Uuid::new_v4().as_bytes().to_vec()).bind(session).bind(used)
+                .execute(&pool).await.unwrap();
+        }
+    };
+    token(made("used by a token", Some(6), 60).await, Some(1)).await;
+    let stale = made("token unused too", Some(6), 60).await;
+    token(stale, Some(6)).await;
+    token(stale, None).await;
+    // Refreshed that many days ago, with an access token good until so many days ago.
+    for (name, days, good) in [
+        ("grant refreshed", 1, 1),
+        ("grant good for days", 6, 1),
+        ("grant unused too", 6, 6),
+    ] {
+        sqlx::query("INSERT INTO oidc_grants(id,user_id,session_id,issuer,subject,access_token,refresh_token,access_expires_at,refreshed_at) \
+            VALUES($1,$2,$3,'i','s','a','r',NOW() - make_interval(days => $5),NOW() - make_interval(days => $4))")
+            .bind(Uuid::new_v4()).bind(user).bind(made(name, Some(6), 60).await).bind(days).bind(good)
+            .execute(&db.pool).await.unwrap();
+    }
+    let clean = || async {
+        sqlx::query("UPDATE retention_policy SET last_run=NULL")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let report = crate::retention::run_once(&db.pool).await.unwrap().unwrap();
+        let mut left: Vec<String> =
+            sqlx::query_scalar("SELECT user_agent FROM auth_sessions WHERE user_id=$1")
+                .bind(user)
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        left.sort();
+        (report.idle_sessions, left)
+    };
+    // Never: nothing ends, however long unused.
+    assert_eq!(set(Value::Null).await.0, StatusCode::OK);
+    assert_eq!(told().await, Value::Null);
+    let (ended, left) = clean().await;
+    assert_eq!((ended, left.len()), (0, 8));
+    assert_eq!(set(json!(5)).await.0, StatusCode::OK);
+    let (ended, left) = clean().await;
+    assert_eq!(ended, 3);
+    assert_eq!(
+        left,
+        [
+            "grant good for days",
+            "grant refreshed",
+            "never noted",
+            "used",
+            "used by a token"
+        ]
+    );
+    // The provider hears that the grant's sign-in ended, and the token stays, as when a
+    // sign-in expires.
+    let (revocations, tokens): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM oidc_revocations),(SELECT COUNT(*) FROM api_tokens WHERE revoked_at IS NULL)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!((revocations, tokens), (1, 3));
+    // Six days after Chat began to note uses, one without any was unused for as long.
+    sqlx::query(
+        "UPDATE _sqlx_migrations SET installed_on=NOW() - INTERVAL '6 days' WHERE version=138",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let (ended, left) = clean().await;
+    assert_eq!(ended, 1);
+    assert!(!left.contains(&"never noted".to_owned()));
+    // The administrator's own sign-in is in use throughout, and each change is on record.
+    assert_eq!(told().await, json!(5));
+    let changes: Vec<Value> = sqlx::query_scalar(
+        "SELECT metadata FROM audit_events WHERE action='sign_ins.update' ORDER BY created_at",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        changes,
+        [
+            json!({"idleDays":5}),
+            json!({"idleDays":null}),
+            json!({"idleDays":5})
+        ]
+    );
+    db.close().await;
+}

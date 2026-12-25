@@ -5,7 +5,7 @@
 // (?show=<id>). The guides for everything set where Chat runs are linked underneath.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Archive, ArrowLeft, ArrowLeftRight, BookOpen, Brain, CalendarClock, Check, Columns3, GitBranch, Info, Megaphone, NotebookPen, Quote, Search, Split } from "lucide-react";
+import { Archive, ArrowLeft, ArrowLeftRight, BookOpen, Brain, CalendarClock, Check, Columns3, GitBranch, Info, Megaphone, MonitorSmartphone, NotebookPen, Quote, Search, Split } from "lucide-react";
 import { useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ErrorBox, Loading } from "@/components/app-shell/page";
@@ -34,6 +34,7 @@ import { MemoryCard, type MemorySettings } from "./memory-card";
 import { NotebookCard, type NotebookSettings } from "./notebook-card";
 import { RetentionCard, type Retention } from "./retention-card";
 import { RoutinesCard, type RoutineSettings } from "./routines-card";
+import { SignInsCard, type SignInSettings } from "./sign-ins-card";
 import { SourceCheckCard, type SourceCheckSettings } from "./source-check-card";
 import { SystemPanel } from "./system-panel";
 
@@ -94,6 +95,7 @@ export function SystemTab() {
   const capabilities = useCapabilities();
   const confirm = useConfirm();
   const retention = useQuery({ queryKey: ["admin", "retention"], queryFn: () => api.request<Retention>("/api/admin/retention") });
+  const signIns = useQuery({ queryKey: ["admin", "sign-ins"], queryFn: () => api.request<SignInSettings>("/api/admin/sign-ins") });
   const embedding = useQuery({ queryKey: ["admin", "embedding"], queryFn: () => api.request<Embedding>("/api/admin/knowledge/embedding"), enabled: knowledge });
   const health = useQuery({ queryKey: ["admin", "health"], queryFn: () => api.request<Health>("/api/admin/health").catch(() => null) });
   const decisions = useQuery({ queryKey: ["admin", "decisions"], queryFn: () => api.request<Decisions>("/api/admin/decisions") });
@@ -238,6 +240,12 @@ export function SystemTab() {
             form: () => <RetentionCard retention={r} onSaved={saved<Retention>("retention", "retention")} confirm={confirm.ask} />,
           };
         }),
+        part({ id: "sign-ins", name: "Sign-ins", icon: MonitorSmartphone }, signIns, (s) => ({
+          state: s.idleDays ? `End after ${count(s.idleDays, "day")} unused` : "Last until they expire",
+          on: !!s.idleDays,
+          saved: JSON.stringify([s.idleDays]),
+          form: () => <SignInsCard signIns={s} onSaved={saved<SignInSettings>("sign-ins", "sign-ins")} />,
+        })),
       ],
     ],
     [

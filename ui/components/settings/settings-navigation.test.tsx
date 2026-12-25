@@ -121,7 +121,7 @@ test("Find a setting matches names and synonyms, and only what the person can op
   expect(found("globus", { admin: true, features: {} })).toEqual([]);
   expect(findSettings("e", user).every((s) => !s.admin && !s.href.startsWith("/settings/admin"))).toBe(true);
   const ids = SETTINGS.flatMap((s) => s.href.match(/system\?show=(.+)$/)?.[1] ?? []);
-  expect(ids).toEqual(["about", "banner", "retention", "github", "globus", "search", "source", "decisions", "memory", "routines", "log", "notebook", "compare"]);
+  expect(ids).toEqual(["about", "banner", "retention", "sign-ins", "github", "globus", "search", "source", "decisions", "memory", "routines", "log", "notebook", "compare"]);
 });
 
 test("typing shows links, Enter opens the first and Escape clears", async () => {

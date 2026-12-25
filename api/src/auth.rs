@@ -44,6 +44,7 @@ use crate::{error::ApiError, secrets::SecretKey};
 pub(crate) mod accounts;
 pub mod grants;
 mod group_policy;
+pub(crate) mod idle;
 mod oidc;
 #[cfg(test)]
 mod tests;
@@ -560,6 +561,7 @@ impl Auth {
             .route("/api/auth/oidc/login", get(oidc::login))
             .route("/api/auth/oidc/callback", get(oidc::callback))
             .merge(accounts::router())
+            .merge(idle::router())
             .merge(tokens::router())
             .with_state(self.clone())
     }
@@ -671,26 +673,10 @@ impl Auth {
         if identity.password_change_required && !allow_password_change {
             return Err(ApiError::denied("Change your password before continuing"));
         }
-        if identity.unnoted {
-            self.note_use(&token).await;
+        if let (true, Some(session)) = (identity.unnoted, identity.user.session) {
+            note_use(&self.pool, session).await;
         }
         Ok((identity.user, identity.grant_expired))
-    }
-
-    /// Notes that a sign-in is in use, once in ten minutes. A row someone else holds is
-    /// left for the next request, and a failure is no reason to refuse this one.
-    async fn note_use(&self, token: &str) {
-        let noted = sqlx::query(
-            "UPDATE auth_sessions SET last_used_at = NOW() WHERE id = (SELECT id FROM auth_sessions \
-             WHERE token_hash = $1 AND COALESCE(last_used_at < NOW() - INTERVAL '10 minutes', TRUE) \
-             FOR NO KEY UPDATE SKIP LOCKED)",
-        )
-        .bind(digest(token))
-        .execute(&self.pool)
-        .await;
-        if let Err(error) = noted {
-            tracing::warn!("could not note that a sign-in is in use: {error}");
-        }
     }
 
     /// In forward mode a sign-in lasts only as long as the provider keeps its grant:
@@ -1251,6 +1237,22 @@ fn random_token() -> String {
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Notes that a sign-in is in use, once in ten minutes. A row someone else holds is left
+/// for the next request, and a failure is no reason to refuse this one.
+pub(crate) async fn note_use(pool: &PgPool, session: Uuid) {
+    let noted = sqlx::query(
+        "UPDATE auth_sessions SET last_used_at = NOW() WHERE id = (SELECT id FROM auth_sessions \
+         WHERE id = $1 AND COALESCE(last_used_at < NOW() - INTERVAL '10 minutes', TRUE) \
+         FOR NO KEY UPDATE SKIP LOCKED)",
+    )
+    .bind(session)
+    .execute(pool)
+    .await;
+    if let Err(error) = noted {
+        tracing::warn!("could not note that a sign-in is in use: {error}");
+    }
 }
 
 /// The person signed in by session `id`, while the session is unexpired, the

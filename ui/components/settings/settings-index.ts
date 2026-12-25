@@ -107,6 +107,7 @@ export const SETTINGS: Setting[] = [
   system("about", "About", "version release database migration replica images"),
   system("banner", "Banner", "announcement notice message warning"),
   system("retention", "Data retention", "retention delete cleanup expire keep"),
+  system("sign-ins", "Sign-ins", "sessions unused idle inactive devices sign out"),
   system("github", "GitHub", "git repositories app connect", "connections"),
   system("globus", "Globus", "data transfer storage connect", "connections"),
   system("search", "Knowledge search", "embedding index reindex vectors rag", "knowledge"),

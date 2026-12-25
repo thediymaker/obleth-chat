@@ -157,8 +157,8 @@ fn verify_until(key: &[u8], token: &str, purpose: &str, slug: &str) -> Option<(G
     ))
 }
 
-/// Whether the sign-in behind a grant is still live. Who may see which preview is
-/// `Sandboxes::viewable`'s answer, asked on every request.
+/// Whether the sign-in behind a grant is still live, noting its use if so. Who may see
+/// which preview is `Sandboxes::viewable`'s answer, asked on every request.
 async fn still_signed_in(sb: &Sandboxes, grant: Grant) -> Result<bool, ApiError> {
     if let Some(grants) = sb.inner.grants.get() {
         if !grants.confirm(grant.session).await? {
@@ -170,7 +170,12 @@ async fn still_signed_in(sb: &Sandboxes, grant: Grant) -> Result<bool, ApiError>
         .password_sessions
         .load(std::sync::atomic::Ordering::Relaxed);
     let owner = crate::auth::session_owner(&sb.inner.pool, grant.session, passwords).await?;
-    Ok(owner.is_some_and(|who| who.id == grant.user))
+    let live = owner.is_some_and(|who| who.id == grant.user);
+    if live {
+        // A preview left open on its own, page or WebSocket, is a use of the sign-in.
+        crate::auth::note_use(&sb.inner.pool, grant.session).await;
+    }
+    Ok(live)
 }
 
 /// `still_signed_in`, trusting a confirmation for `SIGN_IN_CHECK`.

@@ -803,12 +803,23 @@ async fn preview_access_ends_with_the_sign_in(pool: PgPool) {
     let port = serve_app().await;
     let conversation = workspace(&pool, port, "running").await;
     let cookie = enter_preview(&app, &admin, conversation).await;
+    // A preview left open on its own keeps the sign-in it came from in use.
+    sqlx::query("UPDATE auth_sessions SET last_used_at=NOW()-interval '3 days'")
+        .execute(&pool)
+        .await
+        .unwrap();
     let response = app
         .clone()
         .oneshot(preview_request("/", Some(&cookie)))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    let noted: bool =
+        sqlx::query_scalar("SELECT last_used_at > NOW()-interval '1 minute' FROM auth_sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(noted);
 
     let response = app
         .clone()

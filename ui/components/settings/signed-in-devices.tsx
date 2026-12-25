@@ -98,7 +98,7 @@ function Browser({ name, list, since, onSignOut }: { name: string; list: DeviceS
   );
 }
 
-export function SignedInDevices({ sessions, since, loading, error, onRefresh }: { sessions: DeviceSession[]; since?: string | null; loading: boolean; error: unknown; onRefresh: () => void }) {
+export function SignedInDevices({ sessions, since, idleDays, loading, error, onRefresh }: { sessions: DeviceSession[]; since?: string | null; /** After how many days unused one ends by itself; none when it only expires. */ idleDays?: number | null; loading: boolean; error: unknown; onRefresh: () => void }) {
   const confirm = useConfirm();
   const heading = useRef<HTMLHeadingElement>(null);
   const current = sessions.find((s) => s.current);
@@ -158,7 +158,12 @@ export function SignedInDevices({ sessions, since, loading, error, onRefresh }: 
               <Browser key={g.name} name={g.name} list={g.list} since={since} onSignOut={signOut} />
             ))}
           </ul>
-          {others.length > groups.length && <Note>Every sign-in stays here until it ends or you sign it out. Private windows and cleared cookies leave one behind each time.</Note>}
+          {(others.length > groups.length || !!idleDays) && (
+            <Note>
+              {others.length > groups.length && "Every sign-in stays here until it ends or you sign it out. Private windows and cleared cookies leave one behind each time. "}
+              {!!idleDays && `A sign-in not used for ${count(idleDays, "day")} ends by itself, unless an API token or a routine still uses it.`}
+            </Note>
+          )}
           {others.length > 0 && (
             <div className="flex flex-wrap gap-2">
               {idle.length > 0 && idle.length < others.length && (

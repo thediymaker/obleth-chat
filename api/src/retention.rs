@@ -28,6 +28,8 @@ pub struct RunReport {
     pub unused_files: u64,
     pub audit_events: u64,
     pub expired_sessions: u64,
+    /// Sign-ins not used for the days an administrator set.
+    pub idle_sessions: u64,
     pub expired_access_tokens: u64,
     /// Batch spreadsheets and labels kept past the batch retention.
     #[serde(default)]
@@ -174,6 +176,7 @@ pub async fn run_once(pool: &PgPool) -> Result<Option<RunReport>, ApiError> {
             .bind(days).execute(&mut *tx).await?.rows_affected();
     }
     report.expired_sessions=sqlx::query("DELETE FROM auth_sessions WHERE token_hash IN(SELECT token_hash FROM auth_sessions WHERE expires_at<NOW() ORDER BY expires_at LIMIT 500 FOR UPDATE SKIP LOCKED)").execute(&mut *tx).await?.rows_affected();
+    report.idle_sessions = crate::auth::idle::end_unused(&mut tx).await?;
     report.expired_access_tokens=sqlx::query("DELETE FROM account_access_tokens WHERE token_hash IN(SELECT token_hash FROM account_access_tokens WHERE expires_at<NOW() ORDER BY expires_at LIMIT 500 FOR UPDATE SKIP LOCKED)").execute(&mut *tx).await?.rows_affected();
     report.old_api_tokens=sqlx::query("DELETE FROM api_tokens WHERE id IN(SELECT id FROM api_tokens WHERE COALESCE(revoked_at,expires_at)<NOW()-make_interval(days=>$1) AND (revoked_at IS NOT NULL OR expires_at<NOW()) ORDER BY id LIMIT 500 FOR UPDATE SKIP LOCKED)")
         .bind(API_TOKEN_DAYS).execute(&mut *tx).await?.rows_affected();
@@ -205,6 +208,7 @@ pub async fn run_once(pool: &PgPool) -> Result<Option<RunReport>, ApiError> {
         + report.unused_files
         + report.audit_events
         + report.expired_sessions
+        + report.idle_sessions
         + report.expired_access_tokens
         + report.batch_rows
         + report.old_api_tokens

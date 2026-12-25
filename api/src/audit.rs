@@ -113,6 +113,7 @@ actions! {
     COMPARE_UPDATE => "compare.update", Settings;
     KNOWLEDGE_EMBEDDING_UPDATE => "knowledge.embedding.update", Settings;
     RETENTION_UPDATE => "retention.update", Settings;
+    SIGN_INS_UPDATE => "sign_ins.update", Settings;
     INSIGHTS_UPDATE => "insights.update", Settings;
     INSIGHTS_REPORT => "insights.report", Settings;
     MEMORY_UPDATE => "memory.update", Settings;

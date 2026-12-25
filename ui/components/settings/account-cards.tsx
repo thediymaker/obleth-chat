@@ -69,7 +69,7 @@ export function PasswordDialog({ open, onOpenChange }: { open: boolean; onOpenCh
   );
 }
 
-export function SecurityCard({ sessions, since, loading, error, onRefresh }: { sessions: DeviceSession[]; since?: string | null; loading: boolean; error: unknown; onRefresh: () => void }) {
+export function SecurityCard({ sessions, since, idleDays, loading, error, onRefresh }: { sessions: DeviceSession[]; since?: string | null; idleDays?: number | null; loading: boolean; error: unknown; onRefresh: () => void }) {
   const user = useUser();
   const { passwords, signOut } = useSession();
   const [password, setPassword] = useState(false);
@@ -98,7 +98,7 @@ export function SecurityCard({ sessions, since, loading, error, onRefresh }: { s
           </Button>
         }
       />
-      <SignedInDevices sessions={sessions} since={since} loading={loading} error={error} onRefresh={onRefresh} />
+      <SignedInDevices sessions={sessions} since={since} idleDays={idleDays} loading={loading} error={error} onRefresh={onRefresh} />
     </Section>
   );
 }

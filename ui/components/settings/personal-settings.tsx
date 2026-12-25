@@ -93,8 +93,8 @@ export function PersonalSettings() {
   const account = useQuery({
     queryKey: accountKey,
     queryFn: async () => {
-      const [s, t] = await Promise.all([api.request<{ sessions?: DeviceSession[]; usesNotedSince?: string | null }>("/api/auth/sessions"), api.request<{ tokens?: ApiToken[] }>("/api/auth/tokens")]);
-      return { sessions: s.sessions ?? [], since: s.usesNotedSince, tokens: t.tokens ?? [] };
+      const [s, t] = await Promise.all([api.request<{ sessions?: DeviceSession[]; usesNotedSince?: string | null; idleDays?: number | null }>("/api/auth/sessions"), api.request<{ tokens?: ApiToken[] }>("/api/auth/tokens")]);
+      return { sessions: s.sessions ?? [], since: s.usesNotedSince, idleDays: s.idleDays, tokens: t.tokens ?? [] };
     },
   });
   const refresh = () => queries.invalidateQueries({ queryKey: accountKey });
@@ -227,7 +227,7 @@ export function PersonalSettings() {
             <LogSwitchCard />
           </Spot>
           <Spot id="security">
-            <SecurityCard sessions={account.data?.sessions ?? []} since={account.data?.since} loading={account.isFetching && !account.data} error={account.error} onRefresh={refresh} />
+            <SecurityCard sessions={account.data?.sessions ?? []} since={account.data?.since} idleDays={account.data?.idleDays} loading={account.isFetching && !account.data} error={account.error} onRefresh={refresh} />
           </Spot>
           <Spot id="access">
             <TokensCard tokens={account.data?.tokens ?? []} onChange={refresh} />

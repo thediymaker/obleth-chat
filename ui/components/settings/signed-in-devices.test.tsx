@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { vi } from "vitest";
 import { mockApi, renderPage } from "@/components/manage/test-utils";
@@ -79,4 +79,9 @@ test("one not used since the server began to note it says so, and counts as unus
   expect(screen.getByRole("button", { name: "Sign out 2 not used for 30 days" })).toBeInTheDocument();
   expect(isIdle(sessions[1]!, ago(10))).toBe(false);
   expect(isIdle(sessions[1]!)).toBe(false);
+});
+
+test("it says after how many days an unused sign-in ends by itself", () => {
+  const { container } = render(<SignedInDevices sessions={many} idleDays={30} loading={false} error={null} onRefresh={() => {}} />);
+  expect(container).toHaveTextContent("leave one behind each time. A sign-in not used for 30 days ends by itself, unless an API token or a routine still uses it.");
 });

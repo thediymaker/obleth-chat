@@ -57,6 +57,7 @@ export function auditSentence(e: AuditEvent): Part[] {
       ["unusedFiles", "unused file"],
       ["auditEvents", "old activity entry", "old activity entries"],
       ["expiredSessions", "expired sign-in"],
+      ["idleSessions", "unused sign-in"],
       ["expiredAccessTokens", "expired sign-in link"],
       ["batchRows", "old batch"], // a spreadsheet's rows or labels kept past the batch retention
       ["oldApiTokens", "old API token"],
@@ -129,6 +130,7 @@ export function auditSentence(e: AuditEvent): Part[] {
     "feedback.button": () => [actor, m.mode === "off" ? " turned the Feedback button off" : m.mode === "sidebar" ? " put the Feedback button in the sidebar" : " highlighted the Feedback button"],
     "knowledge.embedding.update": () => [actor, " changed the knowledge search model"],
     "retention.update": () => [actor, " changed data retention"],
+    "sign_ins.update": () => [actor, m.idleDays == null ? " set sign-ins to last until they expire" : ` set unused sign-ins to end after ${Number(m.idleDays) === 1 ? "1 day" : `${Number(m.idleDays)} days`}`],
     "retention.cleanup": () => [removed.length ? `Automatic cleanup removed ${removed.join(", ")}` : "Automatic cleanup ran"],
     "connection.create": () => trim([actor, " added the shared connection ", target("")]),
     "connection.update": () => trim([actor, " changed the shared connection ", target("")]),

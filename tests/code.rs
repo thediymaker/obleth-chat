@@ -43,7 +43,11 @@ impl Shell for Local {
             .map_err(|e| e.to_string())?;
         let mut input = child.stdin.take().unwrap();
         if let Some(data) = stdin {
-            input.write_all(data).await.map_err(|e| e.to_string())?;
+            // A script may be done before it has read everything.
+            match input.write_all(data).await {
+                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => return Err(e.to_string()),
+                _ => {}
+            }
         }
         drop(input);
         let out = child.wait_with_output().await.map_err(|e| e.to_string())?;

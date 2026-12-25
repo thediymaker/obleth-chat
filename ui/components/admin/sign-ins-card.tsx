@@ -36,7 +36,7 @@ export function SignInsCard({ signIns: s, onSaved }: { signIns: SignInSettings; 
           step={1}
           placeholder="Never"
           defaultValue={s.idleDays ?? ""}
-          help="The person signs in again; their chats and files stay. A sign-in that an API token or a routine still uses counts as used."
+          help="The person signs in again; their chats and files stay. A sign-in that an API token or a routine still uses counts as used, and a single sign-on one can stay until the API tokens made in it expire."
         />
         {s.sessionHours > 0 && (
           <Note>

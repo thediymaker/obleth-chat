@@ -26,6 +26,10 @@ fn answer(auth: &Auth, idle_days: Option<i32>) -> Json<Value> {
 /// such as a routine: that is not written down, so a grant whose access token was good
 /// within those days counts as used. One with no last use was not used since Chat began
 /// to note it, so its days count from then.
+///
+/// A sign-in with a provider grant also stays while an API token made in it can be used:
+/// the token is checked at the provider through that grant, so without it someone removed
+/// there could go on reading with the token until it expires.
 pub(crate) async fn end_unused(tx: &mut Transaction<'_, Postgres>) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(
         "WITH unused AS (SELECT NOW() - make_interval(days => idle_days) AS since FROM sign_in_settings \
@@ -35,7 +39,8 @@ pub(crate) async fn end_unused(tx: &mut Transaction<'_, Postgres>) -> Result<u64
          (SELECT installed_on FROM _sqlx_migrations WHERE version = 138))) < unused.since \
          AND NOT EXISTS (SELECT 1 FROM api_tokens t WHERE t.session_id = s.id AND t.last_used_at >= unused.since) \
          AND NOT EXISTS (SELECT 1 FROM oidc_grants g WHERE g.session_id = s.id \
-         AND GREATEST(g.refreshed_at, g.access_expires_at) >= unused.since) \
+         AND (GREATEST(g.refreshed_at, g.access_expires_at) >= unused.since \
+         OR EXISTS (SELECT 1 FROM api_tokens t WHERE t.session_id = s.id AND t.revoked_at IS NULL AND t.expires_at > NOW()))) \
          ORDER BY s.id LIMIT $1 FOR UPDATE OF s SKIP LOCKED)",
     )
     .bind(BATCH)

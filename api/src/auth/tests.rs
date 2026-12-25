@@ -5452,6 +5452,28 @@ async fn sign_ins_unused_for_the_days_set_end_by_themselves() {
             .bind(Uuid::new_v4()).bind(user).bind(made(name, Some(6), 60).await).bind(days).bind(good)
             .execute(&db.pool).await.unwrap();
     }
+    // An API token is checked at the provider through its sign-in's grant, so that sign-in
+    // stays for as long as the token can be used.
+    let grant = |name: &'static str| {
+        let pool = db.pool.clone();
+        let session = made(name, Some(6), 60);
+        async move {
+            let session = session.await;
+            sqlx::query("INSERT INTO oidc_grants(id,user_id,session_id,issuer,subject,access_token,refresh_token,access_expires_at,refreshed_at) \
+                VALUES($1,$2,$3,'i','s','a','r',NOW() - INTERVAL '6 days',NOW() - INTERVAL '6 days')")
+                .bind(Uuid::new_v4()).bind(user).bind(session)
+                .execute(&pool).await.unwrap();
+            session
+        }
+    };
+    token(grant("grant of a live token").await, None).await;
+    let over = grant("grant of ended tokens").await;
+    token(over, None).await;
+    token(over, None).await;
+    sqlx::query("UPDATE api_tokens SET revoked_at=NOW() WHERE id=(SELECT id FROM api_tokens WHERE session_id=$1 LIMIT 1)")
+        .bind(over).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE api_tokens SET created_at=NOW() - INTERVAL '2 days',expires_at=NOW() - INTERVAL '1 hour' WHERE session_id=$1 AND revoked_at IS NULL")
+        .bind(over).execute(&db.pool).await.unwrap();
     let clean = || async {
         sqlx::query("UPDATE retention_policy SET last_run=NULL")
             .execute(&db.pool)
@@ -5471,14 +5493,15 @@ async fn sign_ins_unused_for_the_days_set_end_by_themselves() {
     assert_eq!(set(Value::Null).await.0, StatusCode::OK);
     assert_eq!(told().await, Value::Null);
     let (ended, left) = clean().await;
-    assert_eq!((ended, left.len()), (0, 8));
+    assert_eq!((ended, left.len()), (0, 10));
     assert_eq!(set(json!(5)).await.0, StatusCode::OK);
     let (ended, left) = clean().await;
-    assert_eq!(ended, 3);
+    assert_eq!(ended, 4);
     assert_eq!(
         left,
         [
             "grant good for days",
+            "grant of a live token",
             "grant refreshed",
             "never noted",
             "used",
@@ -5493,7 +5516,7 @@ async fn sign_ins_unused_for_the_days_set_end_by_themselves() {
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    assert_eq!((revocations, tokens), (1, 3));
+    assert_eq!((revocations, tokens), (2, 5));
     // Six days after Chat began to note uses, one without any was unused for as long.
     sqlx::query(
         "UPDATE _sqlx_migrations SET installed_on=NOW() - INTERVAL '6 days' WHERE version=138",

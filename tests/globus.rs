@@ -82,6 +82,12 @@ struct Globus {
     lose_submits: usize,
     /// Takes a second and a half over each transfer submission.
     slow_submits: bool,
+    /// Asks for consent before it takes a transfer.
+    consent_submits: bool,
+    /// Does not say how many entries a folder holds.
+    no_totals: bool,
+    /// Loses the answer to the next read of this file.
+    lose_read: Option<String>,
     /// Globus Auth answers everything with 503.
     auth_down: bool,
     submitted: HashMap<String, String>,
@@ -269,6 +275,11 @@ async fn globus(
             stand.files.insert(path, body.to_vec());
             return StatusCode::CREATED.into_response();
         }
+        if method == "GET" && stand.lose_read.as_deref() == Some(path.as_str()) {
+            stand.lose_read = None;
+            drop(stand);
+            panic!("stand-in: the answer to this read is lost in transit");
+        }
         let Some(file) = stand.files.get(&path).cloned() else {
             return StatusCode::NOT_FOUND.into_response();
         };
@@ -320,7 +331,7 @@ async fn globus(
                 let offset: usize = query.get("offset").and_then(|o| o.parse().ok()).unwrap_or(0);
                 let limit: usize = query.get("limit").and_then(|o| o.parse().ok()).unwrap_or(100_000);
                 let entries: Vec<Value> = (offset..1500).take(limit).map(|i| json!({"name":format!("frame-{i:05}.tif"),"type":"file","size":1_048_576,"last_modified":"2026-12-01 10:15:00+00:00"})).collect();
-                Json(json!({"DATA_TYPE":"file_list","path":"/~/frames/","absolute_path":"/home/alice/frames/","DATA":entries,"total":1500})).into_response()
+                Json(json!({"DATA_TYPE":"file_list","path":"/~/frames/","absolute_path":"/home/alice/frames/","DATA":entries,"total":(!stand.no_totals).then_some(1500)})).into_response()
             }
             CONSENT if token != "alice-transfer-consent" => fail(403, json!({"code":"ConsentRequired","message":"Missing required data_access consent","request_id":"r1","required_scopes":[data_scope(CONSENT)]})),
             CONSENT_GENERAL => fail(403, json!({"errors":[{"code":"ConsentRequired","detail":"Consent is required","authorization_parameters":{"required_scopes":[data_scope(CONSENT_GENERAL)]}}]})),
@@ -349,6 +360,7 @@ async fn globus(
             };
             Json(json!({"value":id})).into_response()
         }
+        ("POST", ["transfer"]) if stand.consent_submits => fail(403, json!({"code":"ConsentRequired","message":"Missing required data_access consent","required_scopes":[data_scope(DESTINATION)]})),
         ("POST", ["transfer"]) => {
             let document: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let submission = document["submission_id"].as_str().unwrap_or("").to_owned();
@@ -2791,7 +2803,9 @@ async fn a_run_waits_for_consent_then_reads_and_writes_files(pool: PgPool) {
     assert_eq!(done["output"], json!({"file": "/data/summary.md"}));
     let written = f.stand.lock().unwrap().files["/data/summary.md"].clone();
     assert_eq!(written, b"Read: beam 12 keV");
-    // A run started over after a restart finds its own file there: that is the step done.
+    // A run started over after a restart finds its own file there: that is the step done,
+    // also when the collection does not answer the first look at it.
+    f.stand.lock().unwrap().lose_read = Some("/data/summary.md".into());
     let run = begin(&f, &admin, &app, folder.clone()).await;
     let again = until(&f, &admin, &app, &run, |r| r["status"] != "running").await;
     assert_eq!(again["status"], "completed", "{again}");
@@ -2903,6 +2917,108 @@ async fn a_stop_while_a_copy_is_being_sent_cancels_it_too(pool: PgPool) {
         stopped["error"],
         "Stopped. A transfer it started could not be cancelled: see Globus"
     );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_stop_before_globus_has_consent_leaves_nothing_to_look_for(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    connect(&f, &admin, "code-alice").await;
+    let app = published(&f, &admin, copy_app()).await;
+    let given = json!({"data": {"collection": SOURCE, "path": "/data/run-7/"}, "sample": "S-12"});
+    f.stand.lock().unwrap().consent_submits = true;
+    let run = begin(&f, &admin, &app, given).await;
+    until(&f, &admin, &app, &run, |r| !r["now"]["need"].is_null()).await;
+    // Globus turned the transfer down, so nothing of it can be moving.
+    let stop = format!("/api/apps/{app}/mine/{run}/stop");
+    let (status, _) = call(&f.app, "POST", &stop, Value::Null, &admin).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let stopped = until(&f, &admin, &app, &run, |r| r["status"] != "running").await;
+    assert_eq!(stopped["error"], "Stopped");
+}
+
+/// Until Globus has been asked to cancel a task this often.
+async fn cancelled(f: &Fixture, task: &str, times: usize) {
+    let cancel = format!("/v0.10/task/{task}/cancel");
+    for _ in 0..200 {
+        if requests(f, "POST", &cancel).len() == times {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the transfer went on");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_stop_is_seen_through_when_the_page_goes_away(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    connect(&f, &admin, "code-alice").await;
+    let app = published(&f, &admin, copy_app()).await;
+    let given = json!({"data": {"collection": SOURCE, "path": "/data/run-7/"}, "sample": "S-12"});
+    f.stand.lock().unwrap().slow_submits = true;
+    let run = begin(&f, &admin, &app, given).await;
+    sending(&pool).await;
+    let stop = format!("/api/apps/{app}/mine/{run}/stop");
+    let stopping = call(&f.app, "POST", &stop, Value::Null, &admin);
+    // The page is closed while Globus is still being asked.
+    let left = tokio::time::timeout(Duration::from_millis(700), stopping).await;
+    assert!(left.is_err());
+    cancelled(&f, TASK, 1).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn deleting_an_app_or_its_project_cancels_its_transfers(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    connect(&f, &admin, "code-alice").await;
+    let given = json!({"data": {"collection": SOURCE, "path": "/data/run-7/"}, "sample": "S-12"});
+    for whole in [false, true] {
+        let app = published(&f, &admin, copy_app()).await;
+        let run = begin(&f, &admin, &app, given.clone()).await;
+        let going = until(&f, &admin, &app, &run, |r| !r["transfers"][0].is_null()).await;
+        let task = going["transfers"][0]["transfer"]["taskId"]
+            .as_str()
+            .unwrap();
+        let project: Uuid = sqlx::query_scalar("SELECT project_id FROM apps WHERE id = $1")
+            .bind(&app)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let path = match whole {
+            true => format!("/api/projects/{project}"),
+            false => format!("/api/apps/{app}"),
+        };
+        let (status, _) = call(&f.app, "DELETE", &path, Value::Null, &admin).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        cancelled(&f, task, 1).await;
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_copy_chat_could_not_record_is_recorded_later_not_started_again(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = set_up(&f).await;
+    connect(&f, &admin, "code-alice").await;
+    let app = published(&f, &admin, copy_app()).await;
+    let given = json!({"data": {"collection": SOURCE, "path": "/data/run-7/"}, "sample": "S-12"});
+    // The database takes no record of a transfer for a moment.
+    sqlx::query("ALTER TABLE globus_transfers ADD CONSTRAINT away CHECK (FALSE)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let run = begin(&f, &admin, &app, given).await;
+    let waiting = until(&f, &admin, &app, &run, |r| {
+        !r["now"]["waiting"].is_null() || r["status"] != "running"
+    })
+    .await;
+    assert_eq!(waiting["status"], "running", "{waiting}");
+    sqlx::query("ALTER TABLE globus_transfers DROP CONSTRAINT away")
+        .execute(&pool)
+        .await
+        .unwrap();
+    until(&f, &admin, &app, &run, |r| !r["transfers"][0].is_null()).await;
+    assert_eq!(f.stand.lock().unwrap().submitted.len(), 1);
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -3197,6 +3313,11 @@ async fn a_large_folder_is_gone_through_a_thousand_at_a_time(pool: PgPool) {
     let listings = requests(&f, "GET", &format!("/v0.10/operation/endpoint/{BIG}/ls"));
     let offsets: Vec<&Value> = listings.iter().map(|r| &r["query"]["offset"]).collect();
     assert_eq!(offsets, ["0", "1000"]);
+    // A full page is not taken for the whole folder when Globus gives no total.
+    f.stand.lock().unwrap().no_totals = true;
+    let run = begin(&f, &admin, &app, json!({"ending": "7.TIF"})).await;
+    let done = until(&f, &admin, &app, &run, |r| r["status"] != "running").await;
+    assert_eq!(done["output"], json!([150, "frame-01497.tif"]), "{done}");
 }
 
 #[sqlx::test(migrations = "./migrations")]

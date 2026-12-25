@@ -275,7 +275,9 @@ async fn main() -> Result<()> {
             let _ = maintenance.await;
         }
     };
-    tokio::join!(refreshes, rest);
+    // Runs of apps are given back before the pool closes, for another replica to go on.
+    let runs = obleth_chat::apps::lasting::handed_over(Duration::from_secs(10));
+    tokio::join!(refreshes, rest, runs);
     pool.close().await;
     Ok(())
 }

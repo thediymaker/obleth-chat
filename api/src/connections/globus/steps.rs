@@ -86,7 +86,12 @@ impl Spot {
         if parts.starts_with('~') {
             return Err("name the whole path, without ~".into());
         }
-        if !parts.is_empty() && parts.split('/').any(|p| matches!(p, "" | "." | "..")) {
+        // A backslash separates folders too, on a personal collection on Windows.
+        if !parts.is_empty()
+            && parts
+                .split(['/', '\\'])
+                .any(|p| matches!(p, "" | "." | ".."))
+        {
             return Err("its path must not have . or .. or // in it".into());
         }
         Ok(())
@@ -361,7 +366,10 @@ impl Client {
         let recorded = find().await.map_err(unread)?;
         recorded.map(|task| task.to_string()).ok_or_else(|| {
             tracing::warn!(run = %run, "an app's transfer has no record: {started}");
-            Failure::Refused("The transfer was started, but Chat could not record it. Look for it on Globus before running this again.".into())
+            // Asked again, it is sent under the same id, which gives the same task.
+            Failure::Unavailable(
+                "The transfer was started, but Chat could not record it yet".into(),
+            )
         })
     }
 
@@ -458,9 +466,16 @@ impl Client {
         });
         let mut written = self.write(&args).await;
         if lasts && matches!(written, Err(Failure::Refused(_) | Failure::Unavailable(_))) {
-            let there = self.whole(&folder.collection, &at).await;
-            if there.is_ok_and(|text| text == content) {
-                written = Ok(String::new());
+            match self.whole(&folder.collection, &at).await {
+                Ok(text) if text == content => written = Ok(String::new()),
+                // What is there could not be read, which may be this step's own file, so
+                // the run looks again later rather than fail on it.
+                Err(failure @ Failure::Unavailable(_))
+                    if matches!(written, Err(Failure::Refused(_))) =>
+                {
+                    return Err(self.trouble(failure, &args));
+                }
+                _ => {}
             }
         }
         match written {
@@ -497,7 +512,10 @@ impl Client {
         for (submission, document, task, call) in sent {
             let task = match task {
                 Some(task) => Ok(task),
-                None => self.submit(submission, &document).await.map(|(t, _)| t),
+                None => self
+                    .submit(submission, &document, true)
+                    .await
+                    .map(|(t, _)| t),
             };
             let task = match task {
                 Ok(task) => task,
@@ -639,6 +657,7 @@ mod tests {
             "/lab/in/..",
             "/lab/in/./x",
             "/lab/in//x",
+            "/lab/in/..\\secret",
             "/lab//in/x",
             "//lab/in/x",
             "/~/lab/in/x",

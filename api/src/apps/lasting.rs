@@ -29,7 +29,8 @@ const LONGEST_DAYS: i64 = 7;
 /// Runs one person may have going at once, over every app.
 const EACH_PERSON: i64 = 5;
 /// Runs this replica carries at once. Most of a run is waiting.
-static CARRIED: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(64));
+const CARRY: usize = 64;
+static CARRIED: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(CARRY));
 /// How long a claim lasts, and how often it is renewed.
 const CLAIM_SECONDS: i64 = 90;
 const RENEW: Duration = Duration::from_secs(20);
@@ -296,26 +297,15 @@ async fn carry(state: AppState, taken: Taken, _slot: SemaphorePermit<'static>) {
     let left = match load(&state, run, claim).await {
         Ok(Ok(work)) => follow(&state, run, claim, work).await,
         Ok(Err(why)) => Left::Ended(Err(why), vec![]),
-        // The claim runs out and the run is taken up again.
+        // The run is taken up again.
         Err(error) => {
             tracing::warn!(run = %run, "could not read an app run: {error}");
-            return;
+            Left::LetGo
         }
     };
     let (result, trace) = match left {
         Left::Ended(result, trace) => (result, trace),
-        // Another replica, or this one, need not wait for the claim to run out. With no
-        // claim on it the run was let go, not lost in a crash.
-        Left::LetGo => {
-            let _ = sqlx::query(
-                "UPDATE app_runs SET claim = NULL, claimed_until = NOW() WHERE id = $1 AND claim = $2 AND status = 'running'",
-            )
-            .bind(run)
-            .bind(claim)
-            .execute(&pool)
-            .await;
-            return;
-        }
+        Left::LetGo => return let_go(&pool, run, claim).await,
     };
     let mut pause = Duration::from_millis(500);
     let mut ended = None;
@@ -338,6 +328,36 @@ async fn carry(state: AppState, taken: Taken, _slot: SemaphorePermit<'static>) {
             tracing::warn!(run = %run, "could not cancel the transfers of an app run: {error}");
         }
     }
+}
+
+/// Takes the claim off a run, so another replica, or this one, need not wait for it to
+/// run out. With no claim on it the run was let go, not lost in a crash; so this goes on
+/// trying for a while when it is the database that went away.
+async fn let_go(pool: &PgPool, run: Uuid, claim: Uuid) {
+    for _ in 0..24 {
+        let done = sqlx::query(
+            "UPDATE app_runs SET claim = NULL, claimed_until = NOW() WHERE id = $1 AND claim = $2 AND status = 'running'",
+        )
+        .bind(run)
+        .bind(claim)
+        .execute(pool)
+        .await;
+        if done.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// Waits until this replica, shutting down, has let go of the runs it carried, so none of
+/// them counts as lost in a crash; `most` at the longest.
+pub async fn handed_over(most: Duration) {
+    let _ = tokio::time::timeout(most, async {
+        while CARRIED.available_permits() < CARRY {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
 }
 
 /// Cancels what an ended run still has moving. When that may not have worked, the run
@@ -581,9 +601,37 @@ pub(super) async fn stop(
     };
     forget_steps(&mut tx, run).await?;
     tx.commit().await?;
-    state.wakeups.send(pool, &wake_key(run)).await;
-    if let Some(person) = person {
-        cancel_transfers(state, run, person).await?;
-    }
+    // A task of its own, since Globus may take longer than the caller stays.
+    let state = state.clone();
+    tokio::spawn(async move {
+        let pool = &state.store.pool;
+        state.wakeups.send(pool, &wake_key(run)).await;
+        match person {
+            Some(person) => cancel_transfers(&state, run, person).await,
+            None => Ok(()),
+        }
+    })
+    .await
+    .map_err(|_| ApiError::internal())??;
+    Ok(())
+}
+
+/// Stops the runs of a project's app before it is deleted. Their transfers go with them:
+/// nothing would show them any more, nor stop them. A Globus that does not answer holds
+/// the deletion up only so long.
+pub async fn stop_all(state: &AppState, project: Uuid) -> Result<(), ApiError> {
+    let going: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT r.app_id, r.id FROM app_runs r JOIN apps a ON a.id = r.app_id
+         WHERE a.project_id = $1 AND r.status = 'running' AND r.definition IS NOT NULL",
+    )
+    .bind(project)
+    .fetch_all(&state.store.pool)
+    .await?;
+    let stops = going.iter().map(|(app, run)| stop(state, app, *run, None));
+    let _ = tokio::time::timeout(
+        Duration::from_secs(20),
+        futures_util::future::join_all(stops),
+    )
+    .await;
     Ok(())
 }

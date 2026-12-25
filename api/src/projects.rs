@@ -414,6 +414,7 @@ async fn remove(
 ) -> Result<StatusCode, ApiError> {
     let user = s.auth.require(&headers, true).await?;
     owned(&s.store.pool, user.id, id).await?;
+    crate::apps::lasting::stop_all(&s, id).await?;
     sqlx::query("DELETE FROM projects WHERE id = $1 AND owner_id = $2")
         .bind(id)
         .bind(user.id)

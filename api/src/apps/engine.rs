@@ -53,6 +53,8 @@ const PASSING_WAIT: Duration = Duration::from_secs(30 * 60);
 /// How long such a run waits for the others here to leave it room. Runs that wait for
 /// each other all have some, so this ends it.
 const ROOM_WAIT: Duration = Duration::from_secs(10 * 60);
+/// How long any other run waits: often it is its own steps, side by side, that fill it.
+const ROOM_WAIT_SHORT: Duration = Duration::from_secs(60);
 /// Between looks at a transfer: soon at first, then once a minute.
 const LOOK_FIRST: Duration = Duration::from_secs(5);
 const LOOK_LONGEST: Duration = Duration::from_secs(60);
@@ -1007,12 +1009,16 @@ impl Run<'_> {
         }
     }
 
-    /// Room to keep or to send something, waiting for other runs' when this one lasts.
+    /// Room to keep or to send something, waiting a while for what others here hold.
     async fn make_room(
         &self,
         step: &Step,
         take: impl Fn(&Room) -> Result<Share, Full> + Send,
     ) -> Result<Share, String> {
+        let most = match self.hold {
+            Some(_) => ROOM_WAIT,
+            None => ROOM_WAIT_SHORT,
+        };
         let mut since: Option<Instant> = None;
         loop {
             match take(&self.room) {
@@ -1029,14 +1035,15 @@ impl Run<'_> {
                     ))
                 }
                 Err(Full::Replica) => {
-                    if self.hold.is_none()
-                        || since.get_or_insert_with(Instant::now).elapsed() >= ROOM_WAIT
-                    {
+                    if since.is_none() {
+                        let waiting =
+                            "the runs of apps under way hold as much as Chat gives them";
+                        self.on(step, json!({"waiting": waiting})).await;
+                    }
+                    if since.get_or_insert_with(Instant::now).elapsed() >= most {
                         return Err("the runs of apps under way hold as much as Chat gives them. Try again shortly".into());
                     }
-                    let waiting = "other runs hold as much as Chat gives them";
-                    self.on(step, json!({"waiting": waiting})).await;
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             }
         }

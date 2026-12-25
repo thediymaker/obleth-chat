@@ -1066,16 +1066,60 @@ async fn a_replica_that_shuts_down_hands_its_runs_over_uncounted(pool: PgPool) {
     let run = Uuid::parse_str(started["runId"].as_str().unwrap()).unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     closing.shutdown.cancel();
-    for _ in 0..100 {
-        if apps::lasting::sweep(&next).await.unwrap() == 1 {
-            assert_eq!(crashes(&pool, run).await, 0);
-            let done = ended(&app, &admin, &id, &run.to_string()).await;
-            assert!(done["error"].as_str().unwrap().contains("5 seconds"));
+    // Chat waits for this before it closes the database, so none is left to run out.
+    apps::lasting::handed_over(std::time::Duration::from_secs(10)).await;
+    let claim: Option<Uuid> = sqlx::query_scalar("SELECT claim FROM app_runs WHERE id = $1")
+        .bind(run)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(claim, None);
+    assert_eq!(apps::lasting::sweep(&next).await.unwrap(), 1);
+    assert_eq!(crashes(&pool, run).await, 0);
+    let done = ended(&app, &admin, &id, &run.to_string()).await;
+    assert!(done["error"].as_str().unwrap().contains("5 seconds"));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_run_the_database_could_not_give_is_not_counted_as_a_crash(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let state = state(&pool).await;
+    let admin = session(&pool, "admin").await;
+    let definition =
+        json!({"inputs": [], "steps": [{"type": "code", "id": "one", "code": "return 1;"}]});
+    let id = published(&app, &pool, &admin, definition.clone()).await;
+    let run = left(&pool, &id, admin.id, &definition).await;
+    // Its last holder died. Those after it only cannot read what the run needs.
+    sqlx::query("ALTER TABLE project_collections RENAME TO away")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut taken = 0;
+    for _ in 0..200 {
+        taken += apps::lasting::sweep(&state).await.unwrap();
+        if taken == 4 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!((taken, crashes(&pool, run).await), (4, 1));
+    sqlx::query("ALTER TABLE away RENAME TO project_collections")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        apps::lasting::sweep(&state).await.unwrap();
+        let status: String = sqlx::query_scalar("SELECT status FROM app_runs WHERE id = $1")
+            .bind(run)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if status == "completed" {
             return;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    panic!("the run was not handed over");
+    panic!("the run did not go on");
 }
 
 #[sqlx::test(migrations = "./migrations")]

@@ -81,7 +81,9 @@ export function toldLine(t: ToldPlace): string {
       ? `${inWords(t.place.path)} on ${t.place.name || t.place.collection}`
       : t.place != null
         ? `a ${write || t.does === "list" ? "folder" : "file"} the app works out during the run`
-        : "a folder an earlier step used";
+        : write || t.does === "list"
+          ? `a folder from the step “${t.from}”`
+          : `files from the step “${t.from}”`;
   const name = inWords(t.name || "");
   if (t.does === "list") return `Lists ${at}`;
   if (t.does === "read") return `Reads ${at}`;

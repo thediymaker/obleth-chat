@@ -2,8 +2,9 @@
 -- restart, for as long as a transfer takes. claim is the replica's hold on the run,
 -- renewed while it works; a run whose hold ran out is taken up again from the steps it
 -- has finished. crashes counts the holders that went without letting go of the run since
--- it last finished a step; one that lets go sets claim to NULL. definition is the steps as the run started with them, so publishing
--- in the meantime changes nothing. now is the step under way, for the page.
+-- it last finished a step; one that lets go sets claim to NULL. definition is the steps
+-- as the run started with them, so publishing in the meantime changes nothing. now is the
+-- step under way, for the page.
 -- A run without a definition is one that ends within its request, as before.
 ALTER TABLE app_runs DROP CONSTRAINT app_runs_trigger_check;
 ALTER TABLE app_runs ADD CONSTRAINT app_runs_trigger_check CHECK (trigger IN ('api', 'test', 'chat', 'form'));
@@ -46,4 +47,4 @@ CREATE INDEX globus_submissions_app_run_id_idx ON globus_submissions (app_run_id
 -- The folders on Globus a call with the key may work in, each {"collection", "path",
 -- "name"}. With none, the app's Globus steps are refused for it.
 ALTER TABLE app_keys ADD COLUMN folders JSONB NOT NULL DEFAULT '[]'::jsonb
-    CHECK (jsonb_typeof(folders) = 'array' AND OCTET_LENGTH(folders::text) <= 65536);
+    CHECK (jsonb_typeof(folders) = 'array' AND OCTET_LENGTH(folders::text) <= 131072);

@@ -1337,6 +1337,7 @@ impl Client {
             .await,
         };
         let earlier = earlier.map_err(|_| Failure::Unavailable(UNRECORDED.into()))?;
+        let again = earlier.is_some();
         let (submission, document) = match earlier {
             Some(earlier) => earlier,
             None => {
@@ -1352,7 +1353,7 @@ impl Client {
                 (submission, document)
             }
         };
-        let (task, started) = self.submit(submission, &document).await?;
+        let (task, started) = self.submit(submission, &document, again).await?;
         let recorded = self.keep_transfer(&plan, place, submission, task).await;
         // Its first look, for the card; the card follows it from here.
         let mut state = String::new();
@@ -1423,12 +1424,13 @@ impl Client {
     }
 
     /// Sends a saved transfer to Globus: its task, and Globus's answer. Sent again with
-    /// the same submission id when it fails in transit, or by a later call, it is not
-    /// started twice.
+    /// the same submission id when it fails in transit, or by a later call (`again`), it
+    /// is not started twice.
     async fn submit(
         &mut self,
         submission: Uuid,
         document: &Value,
+        again: bool,
     ) -> Result<(Uuid, Value), Failure> {
         let pool = self.connections.pool.clone();
         let started = match self
@@ -1437,10 +1439,16 @@ impl Client {
         {
             Ok(started) => started,
             Err(failure) => {
-                // Globus turned it down, so nothing was started under this id. After any
-                // other failure that is not known: the saved submission stays for a
-                // later try to look up.
-                if matches!(failure, Failure::Refused(_)) {
+                // Globus turned it down, so nothing was started under this id. That is not
+                // known when it did not answer, now or, when it now only asks for
+                // consent, an earlier time: the saved submission then stays for a later
+                // try to look up.
+                let unknown = match failure {
+                    Failure::Refused(_) => false,
+                    Failure::Unavailable(_) => true,
+                    _ => again,
+                };
+                if !unknown {
                     let _ = sqlx::query("DELETE FROM globus_submissions WHERE submission_id=$1")
                         .bind(submission)
                         .execute(&pool)

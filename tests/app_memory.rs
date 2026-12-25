@@ -220,4 +220,35 @@ async fn a_run_holds_what_its_steps_gave_once_and_only_so_much_of_it(pool: PgPoo
     println!("100 texts of 1 MB, one after the other: {status}, at most {most} MB held");
     assert_eq!((status.as_str(), error.as_str()), ("completed", ""));
     assert!(most < 80, "{most} MB");
+
+    // Steps side by side that together take more than a replica gives wait for each
+    // other, also in a run that ends within its request.
+    let app = f
+        .published(json!({
+            "inputs": [{"name": "files", "type": "json"}, {"name": "eight", "type": "json"}],
+            "steps": [
+                {"type": "for_each", "id": "texts", "items": "{{inputs.files}}", "steps": [
+                    {"type": "code", "id": "read", "code": "return 'x'.repeat(1000000);"}
+                ]},
+                {"type": "for_each", "id": "sizes", "items": "{{inputs.eight}}", "concurrency": 8, "steps": [
+                    {"type": "code", "id": "size", "code": "return steps.texts.length;"}
+                ]}
+            ]
+        }))
+        .await;
+    let files: Vec<usize> = (0..18).collect();
+    let path = format!("/api/apps/{app}/test");
+    let (_, done) = f
+        .call(
+            "POST",
+            &path,
+            json!({"inputs": {"files": files, "eight": [1, 2, 3, 4, 5, 6, 7, 8]}}),
+        )
+        .await;
+    assert_eq!(
+        done["output"],
+        json!([18, 18, 18, 18, 18, 18, 18, 18]),
+        "{}",
+        done["error"]
+    );
 }

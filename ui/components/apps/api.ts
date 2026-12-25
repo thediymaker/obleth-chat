@@ -104,6 +104,8 @@ export interface ToldPlace {
   does: "list" | "read" | "copy_from" | "copy_to" | "write";
   /** The input it is, when the person picks it. */
   input?: string;
+  /** The step before it that gave the place, by its name. */
+  from?: string;
   /** The place the app names, or a reference it works out during the run. */
   place?: PlaceRef;
   /** The folder below it, or the file's name. */

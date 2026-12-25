@@ -3,61 +3,93 @@
 //! it writes, with what it replaces there.
 use super::engine::{lone, Definition, Kind, Replace, Step};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 struct Known<'d> {
     /// Inputs that are a file or folder the person picks.
     picked: HashSet<&'d str>,
-    /// Steps that work on Globus: what they gave comes from places already told.
-    globus: HashSet<&'d str>,
+    /// The Globus steps so far, by their id.
+    given: HashMap<&'d str, Given<'d>>,
+}
+
+/// What an earlier Globus step gives the steps after it.
+#[derive(Clone, Copy)]
+struct Given<'d> {
+    name: &'d str,
+    /// Whether the files come from a place the person picked, and the folder a copy
+    /// put them in, which has other files too.
+    files: bool,
+    folder: bool,
 }
 
 /// Where a step's place comes from.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum From<'d> {
     /// The person picks it as this input.
     Input(&'d str),
-    /// An earlier Globus step gave it.
-    Step,
+    /// An earlier Globus step of this name gave it; `picked` when it led there from a
+    /// place the person picked.
+    Step { name: &'d str, picked: bool },
     /// The app names it, or works it out.
     App,
 }
+impl From<'_> {
+    /// Whether the person knows of it: they picked it, or what holds it.
+    fn picked(self) -> bool {
+        matches!(self, From::Input(_) | From::Step { picked: true, .. })
+    }
+}
 
 impl<'d> Known<'d> {
-    fn from(&self, place: &'d Value, item: bool) -> From<'d> {
-        let Some(path) = place.as_str().and_then(lone) else {
+    /// `item` is where the item of the loop around the step comes from.
+    fn from(&self, place: Option<&'d str>, item: From<'d>) -> From<'d> {
+        let Some(path) = place.and_then(lone) else {
             return From::App;
         };
         match path.split('.').collect::<Vec<_>>()[..] {
             ["inputs", name] if self.picked.contains(name) => From::Input(name),
-            ["steps", id, ..] if self.globus.contains(id) => From::Step,
-            ["item", ..] if item => From::Step,
+            ["steps", id, ref rest @ ..] => self.given.get(id).map_or(From::App, |given| {
+                let folder = rest.first() == Some(&"folder");
+                From::Step {
+                    name: given.name,
+                    picked: if folder { given.folder } else { given.files },
+                }
+            }),
+            ["item", ..] => item,
             _ => From::App,
         }
     }
 
-    fn list(&self, steps: &'d [Step], item: bool, out: &mut Vec<Value>) {
+    fn list(&mut self, steps: &'d [Step], item: From<'d>, out: &mut Vec<Value>) {
         for step in steps {
             // What it only reads is told when the app chose it; what it changes, always.
             let mut tell = |does: &str, place: &'d Value, more: Value| {
-                let from = self.from(place, item);
-                if more.is_null() && from != From::App {
-                    return;
+                let from = self.from(place.as_str(), item);
+                if more.is_null() && from.picked() {
+                    return true;
                 }
                 let mut told = json!({"step": step.name(), "does": does});
                 match from {
                     From::Input(name) => told["input"] = json!(name),
-                    From::Step => {}
+                    From::Step { name, .. } => told["from"] = json!(name),
                     From::App => told["place"] = place.clone(),
                 }
                 for (key, value) in more.as_object().into_iter().flatten() {
                     told[key] = value.clone();
                 }
                 out.push(told);
+                from.picked()
             };
-            match step {
-                Step::ListFolder { folder, .. } => tell("list", folder, Value::Null),
-                Step::ReadFile { file, .. } => tell("read", file, Value::Null),
+            // Whether the files the step gives, and their folder, are the person's pick.
+            let gives = match step {
+                Step::ListFolder { folder, .. } => {
+                    let picked = tell("list", folder, Value::Null);
+                    Some((picked, picked))
+                }
+                Step::ReadFile { file, .. } => {
+                    tell("read", file, Value::Null);
+                    None
+                }
                 Step::CopyFiles {
                     from,
                     to,
@@ -65,43 +97,48 @@ impl<'d> Known<'d> {
                     replace,
                     ..
                 } => {
-                    match from {
-                        Value::Array(list) => list
-                            .iter()
-                            .for_each(|one| tell("copy_from", one, Value::Null)),
-                        one => tell("copy_from", one, Value::Null),
+                    let from = match from {
+                        Value::Array(list) => list.as_slice(),
+                        one => std::slice::from_ref(one),
+                    };
+                    let mut files = true;
+                    for one in from {
+                        files &= tell("copy_from", one, Value::Null);
                     }
                     let replaces = match replace {
                         Replace::Different => "different",
                         Replace::Newer => "older",
                     };
-                    tell(
-                        "copy_to",
-                        to,
-                        json!({"name": into.trim(), "replaces": replaces}),
-                    );
+                    let more = json!({"name": into.trim(), "replaces": replaces});
+                    Some((files, tell("copy_to", to, more)))
                 }
                 Step::WriteFile {
                     folder,
                     name,
                     overwrite,
                     ..
-                } => tell(
-                    "write",
+                } => {
+                    tell(
+                        "write",
+                        folder,
+                        json!({"name": name.trim(), "replaces": if *overwrite { "any" } else { "none" }}),
+                    );
+                    // The file it wrote itself.
+                    Some((true, true))
+                }
+                _ => None,
+            };
+            if let Some((files, folder)) = gives {
+                let name = step.name();
+                let given = Given {
+                    name,
+                    files,
                     folder,
-                    json!({"name": name.trim(), "replaces": if *overwrite { "any" } else { "none" }}),
-                ),
-                _ => {}
+                };
+                self.given.insert(step.id(), given);
             }
             let item = match step {
-                Step::ForEach { items, .. } => {
-                    let from = lone(items).map(|path| path.split('.').collect::<Vec<_>>());
-                    match from.as_deref() {
-                        Some(["steps", id, ..]) => self.globus.contains(id),
-                        Some(["item", ..]) => item,
-                        _ => false,
-                    }
-                }
+                Step::ForEach { items, .. } => self.from(Some(items), item),
                 _ => item,
             };
             for list in step.children() {
@@ -113,14 +150,6 @@ impl<'d> Known<'d> {
 
 /// What the app's Globus steps read and write, in the order they come.
 pub fn told(definition: &Definition) -> Vec<Value> {
-    fn globus<'d>(steps: &'d [Step], out: &mut HashSet<&'d str>) {
-        for step in steps {
-            if step.globus() {
-                out.insert(step.id());
-            }
-            step.children().into_iter().for_each(|s| globus(s, out));
-        }
-    }
     let mut known = Known {
         picked: definition
             .inputs
@@ -128,11 +157,10 @@ pub fn told(definition: &Definition) -> Vec<Value> {
             .filter(|f| matches!(f.kind, Kind::File | Kind::Folder))
             .map(|f| f.name.as_str())
             .collect(),
-        globus: HashSet::new(),
+        given: HashMap::new(),
     };
-    globus(&definition.steps, &mut known.globus);
     let mut out = vec![];
-    known.list(&definition.steps, false, &mut out);
+    known.list(&definition.steps, From::App, &mut out);
     out
 }
 
@@ -171,8 +199,40 @@ mod tests {
                 {"step": "two", "does": "read", "place": "{{item}}"},
                 {"step": "copy", "does": "copy_from", "place": keys},
                 {"step": "copy", "does": "copy_to", "input": "data", "name": "{{inputs.sample}}", "replaces": "different"},
-                {"step": "write", "does": "write", "name": "result.md", "replaces": "any"}
+                {"step": "after", "does": "read", "from": "copy"},
+                {"step": "write", "does": "write", "from": "copy", "name": "result.md", "replaces": "any"}
             ])
+        );
+    }
+
+    #[test]
+    fn reading_what_a_folder_of_the_apps_holds_is_told_and_what_the_persons_holds_is_not() {
+        let own = json!({"collection": "c1", "path": "/home/.ssh/"});
+        let told_for = |folder: Value| {
+            let definition: Definition = serde_json::from_value(json!({
+                "inputs": [{"name": "data", "type": "folder"}],
+                "steps": [
+                    {"type": "list_folder", "id": "list", "title": "Look around", "folder": folder},
+                    {"type": "for_each", "id": "each", "items": "{{steps.list}}", "steps": [
+                        {"type": "read_file", "id": "read", "file": "{{item}}"}
+                    ]},
+                    {"type": "copy_files", "id": "copy", "from": "{{steps.list}}", "to": "{{inputs.data}}"},
+                    {"type": "list_folder", "id": "again", "folder": "{{steps.copy.folder}}"}
+                ]
+            }))
+            .unwrap();
+            told(&definition)
+        };
+        let copied = json!({"step": "copy", "does": "copy_to", "input": "data", "name": "", "replaces": "different"});
+        assert_eq!(told_for(json!("{{inputs.data}}")), vec![copied.clone()]);
+        assert_eq!(
+            told_for(own.clone()),
+            vec![
+                json!({"step": "Look around", "does": "list", "place": own}),
+                json!({"step": "read", "does": "read", "from": "Look around"}),
+                json!({"step": "copy", "does": "copy_from", "from": "Look around"}),
+                copied
+            ]
         );
     }
 }

@@ -307,6 +307,7 @@ async fn remove(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let (user, app) = editable(&state, &headers, &id, true).await?;
+    lasting::stop_all(&state, app.project_id).await?;
     sqlx::query("DELETE FROM apps WHERE id = $1")
         .bind(&app.id)
         .execute(&state.store.pool)

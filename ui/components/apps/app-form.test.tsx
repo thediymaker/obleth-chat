@@ -111,6 +111,7 @@ describe("an app's form page", () => {
       owner: "Ana",
       places: [
         { step: "Settings", does: "read", place: { collection: "c1", path: "/home/.ssh/config", name: "Cluster" } },
+        { step: "Look", does: "read", from: "List settings" },
         { step: "Copy", does: "copy_to", input: "data", name: "{{inputs.sample_id}}", replaces: "different" },
         { step: "Write", does: "write", place: { collection: "c1", path: "/out/", name: "Cluster" }, name: "{{steps.x}}.md", replaces: "any" },
       ],
@@ -118,6 +119,7 @@ describe("an app's form page", () => {
     const list = await screen.findByRole("list", { name: "What the app does with files" });
     expect(within(list).getAllByRole("listitem").map((l) => l.textContent)).toEqual([
       "Reads /home/.ssh/config on Cluster",
+      "Reads files from the step “List settings”",
       "Copies into ‹Sample id› in the folder you choose as Data, and replaces files there whose contents differ",
       "Writes ‹worked out during the run›.md in /out/ on Cluster, and replaces a file of that name",
     ]);

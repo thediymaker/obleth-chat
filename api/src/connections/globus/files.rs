@@ -70,7 +70,8 @@ impl Folder {
     }
     /// Whether the folder has entries after these.
     pub(super) fn goes_on(&self) -> bool {
-        self.more > 0
+        // Without a total, a full page of all Globus sends may not be the last.
+        self.more > 0 || self.at_least
     }
 
     /// The card a reply shows, and what the page gets when it opens a folder itself.

@@ -149,7 +149,25 @@ test("a folder is its own kind, listed in the chat's tools with its icon, beside
   expect(screen.getByText(note).textContent).toMatch(/you won’t be watching\. Changes in your folders still ask\.$/);
   page.unmount();
   // A folder whose changes run without asking adds nothing, nor does one set to Read.
-  await chooser([server(), loose, readOnly]);
+  page = await chooser([server(), loose, readOnly]);
+  expect(screen.getByText(note).textContent).toMatch(/you won’t be watching\.$/);
+  page.unmount();
+  resetToolsDraft();
+  // A chat that has read from a folder: Auto mode says its other tools' changes ask too.
+  const inChat = [{ id: "k1", kind: "kubernetes", name: "prod", shared: false, tools: 9, on: true, confirmActions: true }];
+  // The folder is read after the page loaded its list: opening the dialog reads it again.
+  let read = false;
+  mockApi(() => ({ connections: inChat, auto: true, afterFolder: read }), { connections: true, clusters: true, folders: true, autoMode: true });
+  page = renderPage(<ToolsButton chatId="c1" />);
+  const tools = await screen.findByRole("button", { name: "Tools: 1 of 1 on, Auto mode" });
+  read = true;
+  await userEvent.click(tools);
+  await screen.findByText(/so changes through its other tools ask too/);
+  expect(screen.getByText(note).textContent).toMatch(/you won’t be watching\. This chat has read from a folder on your computer, so changes through its other tools ask too\.$/);
+  page.unmount();
+  mockApi(() => ({ connections: inChat, auto: true, afterFolder: false }), { connections: true, clusters: true, folders: true, autoMode: true });
+  renderPage(<ToolsButton chatId="c2" />);
+  await userEvent.click(await screen.findByRole("button", { name: "Tools: 1 of 1 on, Auto mode" }));
   expect(screen.getByText(note).textContent).toMatch(/you won’t be watching\.$/);
   resetToolsDraft();
 });

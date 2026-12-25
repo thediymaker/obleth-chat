@@ -13,7 +13,7 @@
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Link2, Zap } from "lucide-react";
 import Link from "next/link";
-import { useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { Eyebrow } from "@/components/app-shell/page";
 import { Button } from "@/components/ui/button";
@@ -58,11 +58,11 @@ export function useChatTools(chatId: string | null) {
   const query = useQuery({
     queryKey: chatToolsKey(chatId),
     enabled,
-    queryFn: async (): Promise<{ list: ChatTool[]; auto: boolean }> => {
+    queryFn: async (): Promise<{ list: ChatTool[]; auto: boolean; afterFolder?: boolean }> => {
       try {
         if (chatId) {
-          const r = await api.request<{ connections?: ChatTool[]; auto?: boolean }>(chatToolsPath(chatId));
-          return { list: r.connections ?? [], auto: !!r.auto };
+          const r = await api.request<{ connections?: ChatTool[]; auto?: boolean; afterFolder?: boolean }>(chatToolsPath(chatId));
+          return { list: r.connections ?? [], auto: !!r.auto, afterFolder: !!r.afterFolder };
         }
         const r = await api.request<{ connections?: Connection[] }>("/api/connections");
         return { list: (r.connections ?? []).filter((c) => c.active).map((c) => ({ id: c.id, kind: c.kind, name: c.name, shared: c.shared, tools: c.tools.length, on: true, confirmActions: c.confirmActions })), auto: false };
@@ -72,10 +72,11 @@ export function useChatTools(chatId: string | null) {
       }
     },
   });
-  const raw = query.data ?? { list: [], auto: false };
+  const raw: { list: ChatTool[]; auto: boolean; afterFolder?: boolean } = query.data ?? { list: [], auto: false };
   const list = chatId ? raw.list.map((c) => (held?.off.has(c.id) ? { ...c, on: false } : c)) : raw.list.map((c) => ({ ...c, on: !d.off.has(c.id) }));
   const auto = chatId ? raw.auto || !!held?.auto : d.auto;
-  return { list, auto: auto && autoAllowed, autoAllowed, on: list.filter((c) => c.on).length, total: list.length };
+  // Once the chat has read from a folder, Auto mode stops covering changes through its other tools.
+  return { list, auto: auto && autoAllowed, autoAllowed, afterFolder: !!chatId && !!raw.afterFolder, on: list.filter((c) => c.on).length, total: list.length };
 }
 
 /** Turns one connection on or off for a chat, or for the new chat when it has no id yet. */
@@ -99,7 +100,12 @@ export function ToolsChooser({ chatId, open, onOpenChange }: { chatId: string | 
   const clusters = !!features?.clusters;
   const devices = !!features?.devices;
   const folders = !!features?.folders;
-  const { list, auto, autoAllowed } = useChatTools(chatId);
+  const { list, auto, autoAllowed, afterFolder } = useChatTools(chatId);
+  // What Auto mode covers can change while a reply runs (it reads a folder), so the list
+  // is read again each time it opens.
+  useEffect(() => {
+    if (open && chatId) void queries.invalidateQueries({ queryKey: chatToolsKey(chatId) });
+  }, [open, chatId, queries]);
   // A folder whose changes ask keeps asking in Auto mode. One set to Read has only its
   // three reading tools, so it has no changes to speak of.
   const folderAsks = list.some((c) => c.kind === "folder" && c.confirmActions === true && c.tools > FOLDER_READ_TOOLS);
@@ -135,6 +141,7 @@ export function ToolsChooser({ chatId, open, onOpenChange }: { chatId: string | 
             <p className="text-sm text-muted-foreground">
               Every tool runs without asking, including ones that submit, apply or delete. For long research runs you won’t be watching.
               {stillAsks}
+              {afterFolder && " This chat has read from a folder on your computer, so changes through its other tools ask too."}
             </p>
           </div>
           <Switch checked={auto} onCheckedChange={switchAuto} aria-label="Auto mode" />

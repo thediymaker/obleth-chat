@@ -8,7 +8,7 @@ import { ChevronDown, Orbit, Shield, Terminal } from "lucide-react";
 import { useChatStore } from "@/components/chat/chat-provider";
 import type { ActivityEntry, Message } from "@/lib/chat/types";
 import { NamedIcon } from "@/components/chat/icon";
-import { FolderChange, folderChangeOf, folderForChat, OWNER_ANSWERS, visibleText } from "@/components/chat/folder-change";
+import { AFTER_FOLDER, FolderChange, folderChangeOf, folderForChat, OWNER_ANSWERS, visibleText } from "@/components/chat/folder-change";
 
 const HIDDEN_KINDS = new Set(["sources", "thought", "saved", "recalled", "learned", "question", "workspace", "research", "project", "browser-request", "browser-handoff", "device-request", "folder-request"]);
 const TOOL_ICONS: Record<string, string> = { sync_code: "branch", write_file: "edit", edit_file: "edit", read_file: "file", list_files: "grid", run_command: "terminal", start_server: "play", server_logs: "file", check_preview: "monitor", pause_work: "pause", paper_read: "file", paper_edit: "edit", paper_write: "edit" };
@@ -33,7 +33,10 @@ function Step({ s }: { s: ActivityEntry }) {
         {s.status === "awaiting" && store.shared && <p className="mt-1 text-sm text-muted-foreground">{OWNER_ANSWERS}</p>}
         {s.status === "awaiting" && !store.shared && (
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-sm">
-            <span className="flex-1">{s.question || `Allow ${s.connection || "this tool"} to run this?`}</span>
+            <span className="flex-1">
+              {s.question || `Allow ${s.connection || "this tool"} to run this?`}
+              {s.afterFolder === true && <span className="block text-muted-foreground">{AFTER_FOLDER}</span>}
+            </span>
             {decisions.map((d) => (
               <button key={d} type="button" className="rounded-md border px-2 py-0.5" title={d === "chat" ? folderForChat(s) || `Run ${s.summary} without asking for the rest of this chat` : undefined} onClick={() => store.decide(s.id!, d, s.generationId)}>
                 {d === "allow" ? (s.question ? "Allow once" : "Allow") : d === "chat" ? s.remember || "Allow for this chat" : "Deny"}

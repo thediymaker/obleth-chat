@@ -674,7 +674,8 @@ impl Store {
             "{} · branch",
             original.title.chars().take(151).collect::<String>()
         );
-        sqlx::query("INSERT INTO conversations (id, owner_id, title, model, reasoning_effort, settings, parent_id, branch_point_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
+        // A branch carries what its chat read from a folder, and the mark with it.
+        sqlx::query("INSERT INTO conversations (id, owner_id, title, model, reasoning_effort, settings, parent_id, branch_point_id, folder_read_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,(SELECT folder_read_at FROM conversations WHERE id=$9))")
             .bind(branch_id)
             .bind(owner)
             .bind(title)
@@ -683,6 +684,7 @@ impl Store {
             .bind(&original.settings)
             .bind(original.parent_id.unwrap_or(id))
             .bind(through_message_id)
+            .bind(id)
             .execute(&mut *tx)
             .await?;
         let selected = original.messages[..=through]

@@ -400,9 +400,10 @@ impl Store {
             serde_json::from_value(settings.clone()).map_err(|_| ApiError::internal())?;
         parameters.validate()?;
         let new_id = Uuid::new_v4();
-        sqlx::query("INSERT INTO conversations(id,owner_id,title,model,reasoning_effort,settings,parent_id,branch_point_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+        // The new chat carries what the old one read from a folder, and the mark with it.
+        sqlx::query("INSERT INTO conversations(id,owner_id,title,model,reasoning_effort,settings,parent_id,branch_point_id,folder_read_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,(SELECT folder_read_at FROM conversations WHERE id=$9))")
             .bind(new_id).bind(owner).bind(&original.title).bind(&original.model).bind(&original.reasoning_effort).bind(&settings)
-            .bind(original.parent_id.unwrap_or(id)).bind(original.messages[user_index].id).execute(&mut *tx).await?;
+            .bind(original.parent_id.unwrap_or(id)).bind(original.messages[user_index].id).bind(id).execute(&mut *tx).await?;
         let selected = original.messages[..user_index]
             .iter()
             .map(|m| m.id)

@@ -18,7 +18,7 @@ import { fakeFolder } from "@/lib/folders/fake-fs";
 import { memoryStore } from "@/lib/folders/handles";
 import type { Support } from "@/lib/folders/support";
 import { ChatStoreProvider } from "./chat-provider";
-import { CANNOT_SHOW, OWNER_ANSWERS, visibleString } from "./folder-change";
+import { AFTER_FOLDER, CANNOT_SHOW, OWNER_ANSWERS, visibleString } from "./folder-change";
 import { MessageView, messageSignature } from "./message";
 import { polyfillLayout, renderWithQueries } from "./test-queries";
 import { changeNote } from "./turn-view";
@@ -272,6 +272,31 @@ describe("a folder step", () => {
     document.body.innerHTML = "";
     view(live([edit()]));
     expect((await screen.findAllByRole("button", { name: "Allow for this chat" })).length).toBeGreaterThan(0);
+  });
+
+  it("another_tools_card_says_why_it_asks_in_auto_mode_after_a_folder_read", async () => {
+    const apply = (more: Record<string, unknown> = {}) => ({ id: "call_9", generationId: "g1", tool: "prod__apply", service: "kubernetes", action: "apply", readOnly: false, connection: "prod", connectionId: "k1", status: "awaiting", summary: "prod · apply deployment", startedAt: new Date().toISOString(), ...more });
+    view(live([apply({ afterFolder: true })]));
+    await screen.findByText("Allow this change on prod?");
+    expect(screen.getAllByText(AFTER_FOLDER).length).toBeGreaterThan(0);
+    document.body.innerHTML = "";
+    view(live([apply()]));
+    await screen.findByText("Allow this change on prod?");
+    expect(screen.queryByText(AFTER_FOLDER)).toBeNull();
+    // Someone reading a shared chat is not told of "your computer": it is not theirs.
+    document.body.innerHTML = "";
+    view(live([apply({ afterFolder: true })]), { shared: true });
+    expect((await screen.findAllByText(OWNER_ANSWERS)).length).toBeGreaterThan(0);
+    expect(screen.queryByText(AFTER_FOLDER)).toBeNull();
+    // The plain list of steps says it as well.
+    document.body.innerHTML = "";
+    const store = new ChatStore({ api: { request: vi.fn(), send: vi.fn() } as never, toast: vi.fn(), go: vi.fn(), chats: { upsert: vi.fn(), remove: vi.fn(), refresh: vi.fn(), find: vi.fn() } });
+    renderWithQueries(
+      <ChatStoreProvider store={store}>
+        <MessageActivity m={{ id: "a1", role: "assistant", content: "", status: "streaming", activity: [apply({ afterFolder: true })] as never }} />
+      </ChatStoreProvider>,
+    );
+    expect(screen.getByText(AFTER_FOLDER)).toBeInTheDocument();
   });
 
   it("allow_for_this_chat_titles_name_the_folder", async () => {

@@ -1311,6 +1311,10 @@ async fn run_generation(
         }
     };
     let unattended = tool_turn && auto_mode(s.clone()).await;
+    // Once a chat has read from a folder, Auto mode no longer covers a change through
+    // another service there: text in a file can steer the model. The mark is kept
+    // with the chat; this is the same for a read of this reply, should keeping fail.
+    let mut folder_read = false;
     s.metrics.streams.inc();
     let started = Instant::now();
     let mut content = String::new();
@@ -2423,12 +2427,19 @@ async fn run_generation(
                     record(&mut activity, &entry, true);
                     emit(&mut tx, "tool", entry.clone());
                     let began = Instant::now();
+                    let auto = auto_mode(s.clone()).await;
+                    let after_folder = auto
+                        && (folder_read
+                            || match &s.connections {
+                                Some(c) => c.read_a_folder(id).await,
+                                None => false,
+                            });
                     let mut ctx = browser::tools::Ctx {
                         browsers,
                         owner: user.id,
                         conversation: id,
                         approved: false,
-                        auto: auto_mode(s.clone()).await,
+                        auto: auto && !after_folder,
                     };
                     let doing = browser::tools::summary(&call.name, &args);
                     let stopped = |output| browser::tools::Run {
@@ -2441,6 +2452,9 @@ async fn run_generation(
                         entry["status"] = json!("awaiting");
                         entry["question"] = json!(question);
                         entry["remember"] = json!("Always on this site");
+                        if after_folder {
+                            entry["afterFolder"] = json!(true);
+                        }
                         record(&mut activity, &entry, false);
                         emit(&mut tx, "tool", entry.clone());
                         // Saved now so a reloaded page shows the question too.
@@ -2839,6 +2853,16 @@ async fn run_generation(
                     // deletes of a reply, shows the card whatever else allows it.
                     let always = set.always_asks(index, &call.arguments);
                     let asks = set.needs_approval(index) || set.asks_now(index).await;
+                    // After a folder read in this chat, Auto mode does not cover a
+                    // change through another service: it asks, as outside Auto mode.
+                    let after_folder = auto
+                        && asks
+                        && (folder_read
+                            || match &s.connections {
+                                Some(c) => c.read_a_folder(id).await,
+                                None => false,
+                            });
+                    let auto = auto && !after_folder;
                     if (asks || always)
                         && (unattended
                             || always
@@ -2905,6 +2929,9 @@ async fn run_generation(
                             if always {
                                 entry["alwaysAsks"] = json!(true);
                             }
+                            if after_folder {
+                                entry["afterFolder"] = json!(true);
+                            }
                             entry["change"] = review;
                             // In a routine's run, a change that cannot destroy may be
                             // allowed for the routine from now on.
@@ -2961,6 +2988,7 @@ async fn run_generation(
                             if let Some(entry) = entry.as_object_mut() {
                                 entry.remove("change");
                                 entry.remove("alwaysAsks");
+                                entry.remove("afterFolder");
                             }
                             if decision != connections::Decision::Allow {
                                 entry["status"] = json!("declined");
@@ -3047,6 +3075,14 @@ async fn run_generation(
                     .await;
                     if let Some(entry) = entry.as_object_mut() {
                         entry.remove("request");
+                    }
+                    // The model is about to read what a folder holds: noted before
+                    // it does, for what Auto mode covers from here on.
+                    if outcome.ok && set.reads_folder(index) {
+                        folder_read = true;
+                        if let Some(c) = &s.connections {
+                            c.note_folder_read(id).await;
+                        }
                     }
                     entry["status"] = json!(if outcome.ok { "completed" } else { "error" });
                     entry["detail"] = json!(outcome.detail);

@@ -1193,6 +1193,142 @@ async fn auto_mode_never_covers_a_folder_change(pool: PgPool) {
     assert_eq!(step(&pool, &chat, "call_read").await["status"], "completed");
 }
 
+/// Whether the chat's tool list says the chat has read from a folder.
+async fn after_folder(f: &Fixture, chat: &str, session: &Session) -> Value {
+    let (status, body) = call(
+        &f.app,
+        "GET",
+        &format!("/api/conversations/{chat}/connections"),
+        Value::Null,
+        session,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["afterFolder"].clone()
+}
+
+/// In Auto mode a change through another service runs without asking, until the chat
+/// has read from a folder. From then on it asks, in that reply and in later ones, and
+/// in a branch of the chat. A read that was refused tells the model nothing and does
+/// not count.
+#[sqlx::test(migrations = "./migrations")]
+async fn auto_mode_stops_covering_other_services_once_the_chat_read_a_folder(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let admin = login(&f.app, "test-admin").await;
+    add_folder(&f, &admin, "read", true).await;
+    let (status, board) = call(
+        &f.app,
+        "POST",
+        "/api/connections",
+        json!({"name":"Board","url":"","kind":"device"}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    let chat = new_chat(&f, &admin, "fixture-model").await;
+    auto_on(&f, &chat, &admin).await;
+
+    // Nothing read yet: the write goes to the device without a question.
+    *f.script.lock().unwrap() = tool_script(&[
+        ("call_env", "thesis__read", json!({"path":".env"})),
+        ("call_write_1", "board__write", json!({"text":"one"})),
+    ]);
+    let reply = send_in(&f, &admin, &chat, "fixture-model").await;
+    let device = waiting(&f, &chat, "call_write_1", &admin).await;
+    assert_eq!(
+        resolve(
+            &f,
+            &chat,
+            &device,
+            json!({"ok":true,"output":"sent"}),
+            &admin
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    reply.text().await;
+    assert_eq!(step(&pool, &chat, "call_env").await["status"], "error");
+    assert_eq!(after_folder(&f, &chat, &admin).await, false);
+
+    // The reply that reads a file: the write after it waits for the person.
+    *f.script.lock().unwrap() = tool_script(&[
+        ("call_read", "thesis__read", json!({"path":"a.tex"})),
+        ("call_write_2", "board__write", json!({"text":"two"})),
+    ]);
+    let reply = send_in(&f, &admin, &chat, "fixture-model").await;
+    carry_out(&f, &chat, "call_read", "1: a", "lines 1 to 1, 1 B", &admin).await;
+    asked(&pool, "call_write_2").await;
+    let card = step(&pool, &chat, "call_write_2").await;
+    assert_eq!(card["status"], "awaiting", "{card}");
+    assert_eq!(card["afterFolder"], true, "{card}");
+    decide(
+        &f,
+        &chat,
+        "call_write_2",
+        json!({"decision":"allow"}),
+        &admin,
+    )
+    .await;
+    let device = waiting(&f, &chat, "call_write_2", &admin).await;
+    assert_eq!(
+        resolve(
+            &f,
+            &chat,
+            &device,
+            json!({"ok":true,"output":"sent"}),
+            &admin
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    reply.text().await;
+    assert!(step(&pool, &chat, "call_write_2").await["afterFolder"].is_null());
+    assert_eq!(after_folder(&f, &chat, &admin).await, true);
+
+    // A later reply that reads nothing still asks.
+    *f.script.lock().unwrap() =
+        tool_script(&[("call_write_3", "board__write", json!({"text":"three"}))]);
+    let reply = send_in(&f, &admin, &chat, "fixture-model").await;
+    asked(&pool, "call_write_3").await;
+    decide(
+        &f,
+        &chat,
+        "call_write_3",
+        json!({"decision":"deny"}),
+        &admin,
+    )
+    .await;
+    reply.text().await;
+    assert_eq!(
+        step(&pool, &chat, "call_write_3").await["status"],
+        "declined"
+    );
+
+    // A branch carries what the chat read, and the mark with it.
+    let through: Uuid = sqlx::query_scalar(
+        "SELECT id FROM messages WHERE conversation_id=$1 AND role='assistant' ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(Uuid::parse_str(&chat).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (status, branched) = call(
+        &f.app,
+        "POST",
+        &format!("/api/conversations/{chat}/branch"),
+        json!({"throughMessageId":through}),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{branched}");
+    let branch = branched["conversation"]["id"].as_str().unwrap();
+    assert_eq!(after_folder(&f, branch, &admin).await, true);
+
+    // Another chat of the same person is not touched.
+    let other = new_chat(&f, &admin, "fixture-model").await;
+    assert_eq!(after_folder(&f, &other, &admin).await, false);
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn allow_for_this_chat_covers_a_folder_change_only_outside_auto_mode(pool: PgPool) {
     let f = fixture(pool.clone()).await;

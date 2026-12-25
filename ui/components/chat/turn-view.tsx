@@ -25,7 +25,7 @@ import { duration, count, compact } from "@/lib/format";
 import { JobCards } from "./job-card";
 import { FolderCards } from "./globus-folder";
 import { TransferCards } from "./transfer-card";
-import { FolderChange, folderChangeOf, folderForChat, OWNER_ANSWERS, visibleText } from "./folder-change";
+import { AFTER_FOLDER, FolderChange, folderChangeOf, folderForChat, OWNER_ANSWERS, visibleText } from "./folder-change";
 import { UNSUPPORTED } from "@/lib/folders/support";
 import { folderConnection, useConnections } from "@/components/connections/connections";
 
@@ -197,6 +197,7 @@ function Approval({ s, denyOnly }: { s: ActivityEntry; denyOnly?: boolean }) {
     <div className="mt-2 grid gap-2 rounded-lg border border-amber/40 bg-amber/[0.06] px-3 py-2.5">
       <span className={EYEBROW_ASK}>Needs your say</span>
       <span className="text-md">{s.question || `Allow ${s.connection || "this tool"} to run this?`}</span>
+      {s.afterFolder === true && <span className="text-sm text-muted-foreground">{AFTER_FOLDER}</span>}
       <div className="flex flex-wrap items-center gap-2">
         <Decisions s={s} denyOnly={denyOnly} />
       </div>
@@ -807,6 +808,7 @@ function AskCard({ s, now }: { s: ActivityEntry; now: number }) {
         {s.readOnly === false && (
           <span className="text-sm text-muted-foreground">{changeNote(s.service)}</span>
         )}
+        {s.afterFolder === true && !store.shared && <span className="block text-sm text-muted-foreground">{AFTER_FOLDER}</span>}
       </div>
       {s.service !== "folder" ? <AskDetails s={s} /> : store.shared ? <span className="text-md">{visibleText(String(s.summary || ""))}</span> : <FolderChange s={s} />}
       {store.shared ? (

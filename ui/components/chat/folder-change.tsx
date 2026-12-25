@@ -147,6 +147,9 @@ function Item({ c }: { c: ChangeItem }) {
 }
 
 /** What a folder change does, in full, for the Allow card and the waiting step. */
+/** Why a step of another tool asks in a chat that is in Auto mode (the server marks it `afterFolder`). */
+export const AFTER_FOLDER = "Auto mode does not cover this: the chat has read from a folder on your computer.";
+
 export function FolderChange({ s, compact = false }: { s: ActivityEntry; compact?: boolean }) {
   const { items, malformed } = folderChangeOf(s);
   if (malformed) return <p className={cn("text-sm text-destructive-foreground", compact && "mt-1.5")}>{CANNOT_SHOW}</p>;

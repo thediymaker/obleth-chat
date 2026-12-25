@@ -491,6 +491,30 @@ impl Connections {
                 .unwrap_or(false)
     }
 
+    /// Whether this chat has read from a folder on the person's computer. From then
+    /// on Auto mode does not cover a change through another service there, since
+    /// text in a file can steer the model. A read that fails counts as having read.
+    pub async fn read_a_folder(&self, conversation: Uuid) -> bool {
+        sqlx::query_scalar("SELECT folder_read_at IS NOT NULL FROM conversations WHERE id=$1")
+            .bind(conversation)
+            .fetch_optional(&self.pool)
+            .await
+            .map_or(true, |read| read.unwrap_or(false))
+    }
+
+    /// Notes that the chat read from a folder; the first time is kept.
+    pub async fn note_folder_read(&self, conversation: Uuid) {
+        let noted = sqlx::query(
+            "UPDATE conversations SET folder_read_at=NOW() WHERE id=$1 AND folder_read_at IS NULL",
+        )
+        .bind(conversation)
+        .execute(&self.pool)
+        .await;
+        if let Err(error) = noted {
+            tracing::error!("a folder read could not be noted for its chat: {error}");
+        }
+    }
+
     /// Whether "Allow for this chat" covers a tool on a folder of the person's
     /// at this call: the chat has the grant and is not in Auto mode now. Both are
     /// read in one query, so a read that fails is never taken as "not in Auto
@@ -1056,6 +1080,10 @@ impl Toolset {
             self.servers[self.tools[index].server].backend,
             Backend::Folder(_)
         )
+    }
+    /// A folder tool that returns what the folder holds: list, read or search.
+    pub fn reads_folder(&self, index: usize) -> bool {
+        self.is_folder(index) && self.tools[index].tool.read_only
     }
     /// A tool the person's browser carries out: a device's or a folder's.
     pub fn is_browser(&self, index: usize) -> bool {
@@ -2866,8 +2894,10 @@ async fn chat_connections(
         .map(|r| json!({"id":r.id,"name":r.name,"kind":r.kind,"shared":r.shared(),"tools":r.tools().len(),"on":!off.contains(&r.id),"confirmActions":r.confirm_actions}))
         .collect();
     let auto = connections.auto(conversation).await;
+    // In Auto mode, changes through other services ask once the chat read a folder.
+    let after_folder = connections.read_a_folder(conversation).await;
     Ok(Json(
-        json!({"connections": list, "auto": auto, "autoAllowed": connections.auto_mode}),
+        json!({"connections": list, "auto": auto, "autoAllowed": connections.auto_mode, "afterFolder": after_folder}),
     ))
 }
 

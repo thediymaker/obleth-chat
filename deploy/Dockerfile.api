@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
-FROM rust:1.99.1-trixie@sha256:e259494b14672950a909b4c54527e19d29cae6ebf980672114c8bb85e5594e4a AS chef
+FROM rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS chef
 WORKDIR /source
 RUN cargo install cargo-chef --locked --version 0.1.78
 
@@ -21,7 +21,7 @@ COPY migrations/ ./migrations/
 RUN cargo build --locked --release --bin obleth-chat \
     && cp target/release/obleth-chat /usr/local/bin/obleth-chat
 
-FROM debian:trixie-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f AS runtime
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends ca-certificates curl git poppler-utils unzip \
     && rm -rf /var/lib/apt/lists/*

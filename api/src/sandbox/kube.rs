@@ -73,7 +73,7 @@ impl Kube {
         }
         let tls = Arc::new(
             rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                ring_provider(),
             ))
             .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
@@ -99,7 +99,7 @@ impl Kube {
     pub fn unconfigured(namespace: String) -> Self {
         let tls = Arc::new(
             rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                ring_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -370,6 +370,14 @@ impl Kube {
         .context("Could not open a Kubernetes exec session")?;
         Ok(socket)
     }
+}
+
+/// rustls marks this provider deprecated for its lack of post-quantum key
+/// exchange, not for a flaw. Chat is built with no other, and this one is only
+/// used to reach the cluster's own API server.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 /// Adds output, keeping its end. The start is dropped only once the buffer is a

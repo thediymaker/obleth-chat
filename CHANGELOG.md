@@ -14,6 +14,7 @@ Each release's section is also its GitHub Release notes.
 - **A page under the preview check can no longer use up the server's memory.** What a page logged, and requests it sent, waited in a queue without a limit. The queue now holds at most 8 MiB of console messages and 96 MiB in all, and one message over 1 MiB is left out; the check says when something was left out.
 - **One person's workspace no longer decides which action versions everyone's assistant is told to use.** The newest releases were looked up in one workspace and kept for the whole server. They are now kept per workspace, and only for the names that were asked about.
 - **What the owner's own preview logged stays out of a shared chat.** When the preview check could not use the browser, the step's details, which readers of a shared chat see, held the messages of the owner's own open preview. The model still gets them; the step no longer keeps them.
+- **The engine that runs an app's Code step is updated.** The earlier one, `rquickjs` 0.14, had known memory errors that a script written for it could use to crash Chat's server or possibly to run code there (RUSTSEC-2026-0709). Anyone who may make apps can write such a script.
 
 **Changes**
 
@@ -32,6 +33,7 @@ Each release's section is also its GitHub Release notes.
 - **Signed-in devices is one row for each browser, with when it was last used.** Every sign-in was a row of its own until it ended, so private windows and cleared cookies filled the page, most of all with long sessions. A browser's sign-ins now open under its row and can be signed out one by one or together, and those not used for 30 days have a button of their own. `GET /api/auth/sessions` gains `lastUsedAt`, noted to within ten minutes, and `usesNotedSince`, since when it is noted, and `POST /api/auth/sessions/revoke` ends the listed ones. Someone who signs in more than 32 times loses the sign-in unused for the longest, no longer the oldest. Migration `138_session_last_used`.
 - **Sign-ins nobody uses end by themselves after 30 days.** Administrators change the number of days, or turn this off, under **Settings › Administration › System › Sign-ins**. A sign-in that an API token, a routine or an open preview still uses counts as used, a single sign-on one whose sign-in Chat passes on to the gateway stays while an API token made in it can still be used, and for sign-ins made before the last use was noted the days count from the upgrade. Only servers whose sign-ins last longer than that see a difference (`OBLETH_CHAT_SESSION_HOURS`); nothing but the sign-in goes, and the person signs in again. Under Signed-in devices each person sees the number of days. `GET` and `PUT /api/admin/sign-ins`; `GET /api/auth/sessions` gains `idleDays`. Migration `140_idle_sign_ins`.
 - **Failed requests no longer include stopped ones.** `errors` in the usage answers counted replies the person stopped and suggestions given up for their next message. These are now in `stopped`. Limits count requests as before.
+- **Dependencies are brought up to date,** among them Next.js 16.5.3, and the server image's Rust and Debian bases.
 
 **Fixes**
 

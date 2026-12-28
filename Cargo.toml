@@ -27,7 +27,7 @@ openidconnect = { version = "4", default-features = false, features = ["reqwest"
 prometheus = { version = "0.14", default-features = false }
 percent-encoding = "2"
 rand = "0.8"
-rquickjs = "0.14"
+rquickjs = "0.15"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 hmac = "0.12"
 rsa = { version = "0.9", features = ["pem", "sha2"] }

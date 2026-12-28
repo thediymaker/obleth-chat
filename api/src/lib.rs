@@ -1,3 +1,7 @@
+// The optimised build works out how large every nested async call is; with sqlx 0.9 the
+// deepest one goes past the compiler's default limit of 128.
+#![recursion_limit = "256"]
+
 pub mod agents;
 pub mod appearance;
 pub mod apps;

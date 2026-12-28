@@ -236,9 +236,9 @@ impl Files {
             ("generated_images", image_key),
         ] {
             let mut tx = self.pool.begin().await?;
-            let Some(row) = sqlx::query(&format!(
+            let Some(row) = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT id, owner_id, mime_type, data FROM {table} WHERE data IS NOT NULL LIMIT 1 FOR UPDATE SKIP LOCKED"
-            ))
+            )))
             .fetch_optional(&mut *tx)
             .await?
             else {
@@ -255,9 +255,9 @@ impl Files {
                 None,
             )
             .await?;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE {table} SET data = NULL, object_key = $2 WHERE id = $1"
-            ))
+            )))
             .bind(id)
             .bind(&key)
             .execute(&mut *tx)
@@ -347,20 +347,20 @@ pub async fn empty_trash(pool: &PgPool, store: &ObjectStore) {
     let Ok(mut tx) = pool.begin().await else {
         return;
     };
-    let keys: Vec<String> = sqlx::query_scalar(&format!(
+    let keys: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT object_key FROM object_trash WHERE (NOT pending OR created_at < NOW() - INTERVAL '{PENDING_GRACE}')
          AND (retry_at IS NULL OR retry_at <= NOW())
          ORDER BY created_at LIMIT 20 FOR UPDATE SKIP LOCKED"
-    ))
+    )))
     .fetch_all(&mut *tx)
     .await
     .unwrap_or_default();
     for key in keys {
         if let Err(error) = store.delete(&key).await {
             tracing::warn!("could not delete a stored file: {error:#}");
-            let _ = sqlx::query(&format!(
+            let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE object_trash SET retry_at = NOW() + INTERVAL '{TRASH_RETRY}' WHERE object_key = $1"
-            ))
+            )))
             .bind(&key)
             .execute(&mut *tx)
             .await;

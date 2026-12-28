@@ -550,10 +550,10 @@ async fn begin(s: &AppState, gateway: Gateway, st: &Starting) -> Result<(Uuid, U
         .into());
     };
     if let Some(project) = st.project {
-        let visible: bool = sqlx::query_scalar(&format!(
+        let visible: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM projects p WHERE p.id = $2 AND {})",
             crate::projects::VISIBLE
-        ))
+        )))
         .bind(st.owner)
         .bind(project)
         .fetch_one(pool)
@@ -929,14 +929,14 @@ pub async fn finish(
         (Outcome::Failed, false) | (Outcome::Skipped, _) => "failures",
         _ => "0",
     };
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE routines SET failures = {failures},
            status = CASE WHEN status = 'on' AND ($2::text IS NOT NULL OR {failures} >= $3) THEN 'paused' ELSE status END,
            paused_reason = CASE WHEN status = 'on' AND $2::text IS NOT NULL THEN $2
                                 WHEN status = 'on' AND {failures} >= $3 THEN 'failures' ELSE paused_reason END,
            updated_at = NOW()
          WHERE id = $1"
-    ))
+    )))
     .bind(routine)
     .bind(pause)
     .bind(FAILURES_TO_PAUSE)
@@ -949,14 +949,14 @@ pub async fn finish(
             .execute(&mut *tx)
             .await?;
     }
-    let dropped: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!(
+    let dropped: Vec<(Uuid, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH gone AS (
            DELETE FROM routine_runs WHERE routine_id = $1 AND status <> 'running' AND id NOT IN
              (SELECT id FROM routine_runs WHERE routine_id = $1 ORDER BY started_at DESC LIMIT $2)
            RETURNING owner_id, conversation_id, status, seen_at)
          SELECT owner_id, conversation_id FROM gone WHERE {}",
         super::FORGOTTEN
-    ))
+    )))
     .bind(routine)
     .bind(KEEP_RUNS)
     .fetch_all(&mut *tx)

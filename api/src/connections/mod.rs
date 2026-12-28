@@ -697,9 +697,9 @@ impl Connections {
     }
 
     async fn visible(&self, user: &Identity) -> Result<Vec<Row>, ApiError> {
-        let mut rows: Vec<Row> = sqlx::query_as(&format!(
+        let mut rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "{SELECT} ORDER BY c.owner_id IS NULL, LOWER(c.name)"
-        ))
+        )))
         .bind(user.id)
         .fetch_all(&self.pool)
         .await?;
@@ -735,9 +735,9 @@ impl Connections {
     /// an Auto mode nudge, a message a script or an API token sent) never gets a
     /// folder's tools.
     pub async fn toolset_in(&self, user: Uuid, conversation: Uuid, attended: bool) -> Toolset {
-        let rows: Vec<(Row, bool)> = match sqlx::query_as::<_, Row>(&format!(
+        let rows: Vec<(Row, bool)> = match sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
             "{SELECT} AND c.enabled AND (c.kind<>'mcp' OR jsonb_array_length(c.tools)>0) ORDER BY c.owner_id IS NULL, c.created_at"
-        ))
+        )))
         .bind(user)
         .fetch_all(&self.pool)
         .await
@@ -2627,10 +2627,12 @@ async fn update(
             // People's own tokens and their "allow" answers were given for the old
             // server: each person connects and allows again for the new one.
             for table in ["connection_credentials", "tool_grants", "routine_grants"] {
-                sqlx::query(&format!("DELETE FROM {table} WHERE connection_id=$1"))
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM {table} WHERE connection_id=$1"
+                )))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
             }
             sqlx::query("UPDATE cluster_sessions SET state='ended', error='The cluster''s address changed' WHERE connection_id=$1 AND state<>'ended'")
                 .bind(id)

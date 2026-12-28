@@ -145,11 +145,13 @@ struct GroupChat {
 
 async fn list(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let user = s.auth.require(&headers, false).await?;
-    let groups: Vec<Group> = sqlx::query_as(&format!("{MINE} ORDER BY member DESC, g.name"))
-        .bind(user.id)
-        .bind(user.role == Role::Admin)
-        .fetch_all(&s.store.pool)
-        .await?;
+    let groups: Vec<Group> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{MINE} ORDER BY member DESC, g.name"
+    )))
+    .bind(user.id)
+    .bind(user.role == Role::Admin)
+    .fetch_all(&s.store.pool)
+    .await?;
     Ok(Json(
         json!({"groups":groups,"canManage":user.role == Role::Admin}),
     ))
@@ -162,13 +164,15 @@ async fn detail(
 ) -> Result<Json<Value>, ApiError> {
     let user = s.auth.require(&headers, false).await?;
     let pool = &s.store.pool;
-    let group: Group = sqlx::query_as(&format!("SELECT * FROM ({MINE}) g WHERE g.id = $3"))
-        .bind(user.id)
-        .bind(user.role == Role::Admin)
-        .bind(id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
+    let group: Group = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT * FROM ({MINE}) g WHERE g.id = $3"
+    )))
+    .bind(user.id)
+    .bind(user.role == Role::Admin)
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
     let (members, more_members) = members_of(pool, id, MEMBERS_SHOWN).await?;
     let projects: Vec<GroupProject> = sqlx::query_as(
         "SELECT p.id, p.name, p.description, p.color, u.display_name AS owner_name, p.owner_id = $2 AS mine,

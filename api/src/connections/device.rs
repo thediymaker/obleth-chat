@@ -560,13 +560,13 @@ pub async fn pending(
         bool,
         bool,
     );
-    let rows: Vec<Pending> = sqlx::query_as(&format!(
+    let rows: Vec<Pending> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT d.generation_id,d.call_id,d.connection_id,d.tool_name,d.arguments,d.created_at,c.kind,d.claimed_at,\
          COALESCE(d.claimed_at > NOW() - make_interval(secs => $2), FALSE),\
          (d.session_id IS NULL OR d.session_id IS NOT DISTINCT FROM $3) \
          FROM device_calls d JOIN connections c ON c.id=d.connection_id \
          WHERE d.conversation_id=$1 AND d.ok IS NULL AND {LIVE} ORDER BY d.created_at",
-    ))
+    )))
     .bind(conversation)
     .bind(super::folder::CLAIM_LEASE_SECS as f64)
     .bind(session)
@@ -645,7 +645,7 @@ pub async fn claim(
                 AND ($7 OR (d.tool_name NOT IN ('list','read','search') AND NOT {MAY_CHANGE}))"
     );
     let give_back = |any: bool| {
-        sqlx::query(&taken_back)
+        sqlx::query(sqlx::AssertSqlSafe(taken_back.as_str()))
             .bind(conversation)
             .bind(&call)
             .bind(user.id)
@@ -661,7 +661,7 @@ pub async fn claim(
             _ => Ok(StatusCode::NO_CONTENT.into_response()),
         };
     }
-    let claimed: Option<(String, Value, Uuid)> = sqlx::query_as(&format!(
+    let claimed: Option<(String, Value, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE device_calls d SET claimed_by=$5, claimed_at=NOW() \
            FROM connections c \
           WHERE c.id=d.connection_id AND c.kind='folder' \
@@ -671,7 +671,7 @@ pub async fn claim(
             AND (d.claimed_by IS NULL OR d.claimed_by=$5 \
                  OR (d.claimed_at < NOW() - make_interval(secs => $7) AND d.tool_name IN ('list','read','search'))) \
         RETURNING d.tool_name, d.arguments, d.connection_id",
-    ))
+    )))
     .bind(conversation)
     .bind(&call)
     .bind(user.id)
@@ -741,7 +741,7 @@ pub async fn resolve(
         true => s.auth.session_id(&headers).await?,
         false => None,
     };
-    let done = sqlx::query(&format!("UPDATE device_calls d SET ok=$4,output=$5,detail=$6 FROM connections c WHERE c.id=d.connection_id AND d.conversation_id=$1 AND d.call_id=$2 AND d.owner_id=$3 AND d.generation_id=$7 AND d.ok IS NULL AND (c.kind='device' OR (d.claimed_by=$8 AND d.session_id=$9)) AND {LIVE}"))
+    let done = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE device_calls d SET ok=$4,output=$5,detail=$6 FROM connections c WHERE c.id=d.connection_id AND d.conversation_id=$1 AND d.call_id=$2 AND d.owner_id=$3 AND d.generation_id=$7 AND d.ok IS NULL AND (c.kind='device' OR (d.claimed_by=$8 AND d.session_id=$9)) AND {LIVE}")))
         .bind(conversation).bind(&call).bind(user.id).bind(body.ok).bind(output).bind(detail).bind(body.generation_id).bind(&body.tab).bind(session)
         .execute(&s.store.pool).await?;
     if done.rows_affected() == 0 {

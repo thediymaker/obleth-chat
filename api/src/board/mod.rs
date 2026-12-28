@@ -308,9 +308,9 @@ struct Event {
 
 /// Whether person `user` may use the project; not found when not.
 pub async fn visible(pool: &PgPool, user: Uuid, project: Uuid) -> Result<(), ApiError> {
-    let found: Option<Uuid> = sqlx::query_scalar(&format!(
+    let found: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT p.id FROM projects p WHERE p.id = $2 AND {VISIBLE}"
-    ))
+    )))
     .bind(user)
     .bind(project)
     .fetch_optional(pool)
@@ -322,9 +322,9 @@ pub async fn visible(pool: &PgPool, user: Uuid, project: Uuid) -> Result<(), Api
 /// `user` may use it. Every board write takes it first, so writes to one board take
 /// turns. FOR NO KEY UPDATE leaves rows that only point at the project free to change.
 pub(crate) async fn lock(tx: &mut PgConnection, user: Uuid, project: Uuid) -> Result<(), ApiError> {
-    let found: Option<Uuid> = sqlx::query_scalar(&format!(
+    let found: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT p.id FROM projects p WHERE p.id = $2 AND {VISIBLE} FOR NO KEY UPDATE OF p"
-    ))
+    )))
     .bind(user)
     .bind(project)
     .fetch_optional(&mut *tx)
@@ -334,28 +334,30 @@ pub(crate) async fn lock(tx: &mut PgConnection, user: Uuid, project: Uuid) -> Re
 
 /// One card as person `user` sees it.
 pub async fn card(pool: &PgPool, user: Uuid, project: Uuid, id: Uuid) -> Result<Card, ApiError> {
-    sqlx::query_as(&format!("{CARD} WHERE c.id = $2 AND c.project_id = $3"))
-        .bind(user)
-        .bind(id)
-        .bind(project)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(ApiError::not_found)
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{CARD} WHERE c.id = $2 AND c.project_id = $3"
+    )))
+    .bind(user)
+    .bind(id)
+    .bind(project)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(ApiError::not_found)
 }
 
 /// The board: every card in the open columns in order, and the latest done ones.
 pub async fn board(pool: &PgPool, user: Uuid, project: Uuid) -> Result<(Vec<Card>, i64), ApiError> {
-    let mut cards: Vec<Card> = sqlx::query_as(&format!(
+    let mut cards: Vec<Card> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{CARD} WHERE c.project_id = $2 AND c.status = ANY($3) ORDER BY c.status, c.position, c.created_at, c.id"
-    ))
+    )))
     .bind(user)
     .bind(project)
     .bind(OPEN)
     .fetch_all(pool)
     .await?;
-    let done: Vec<Card> = sqlx::query_as(&format!(
+    let done: Vec<Card> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{CARD} WHERE c.project_id = $2 AND c.status = 'done' ORDER BY c.done_at DESC NULLS LAST, c.id LIMIT $3"
-    ))
+    )))
     .bind(user)
     .bind(project)
     .bind(DONE_SHOWN)
@@ -970,9 +972,9 @@ async fn list(
         } else {
             "c.position, c.created_at, c.id"
         };
-        let rows: Vec<Card> = sqlx::query_as(&format!(
+        let rows: Vec<Card> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "{CARD} WHERE c.project_id = $2 AND c.status = $3 ORDER BY {order} OFFSET $4 LIMIT $5"
-        ))
+        )))
         .bind(user.id)
         .bind(project)
         .bind(status)

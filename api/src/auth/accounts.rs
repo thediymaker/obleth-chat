@@ -410,9 +410,9 @@ async fn delete_group(
     let mut tx = crate::operations::admin_transaction(&auth.pool, admin.id).await?;
     // What was shared with the group goes back to its owner alone.
     for table in ["projects", "knowledge_collections"] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {table} SET scope='personal', group_id=NULL WHERE group_id=$1"
-        ))
+        )))
         .bind(id)
         .execute(&mut *tx)
         .await?;

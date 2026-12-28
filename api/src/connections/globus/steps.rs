@@ -243,9 +243,9 @@ pub async fn client(connections: &Connections, user: Uuid) -> Result<Client, Tro
 
 /// The transfers a person's run started, as cards.
 pub async fn cards(pool: &sqlx::PgPool, user: Uuid, run: Uuid) -> Result<Vec<Value>, sqlx::Error> {
-    let found: Vec<Recorded> = sqlx::query_as(&format!(
+    let found: Vec<Recorded> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {RECORDED} FROM globus_transfers WHERE owner_id=$1 AND app_run_id=$2 ORDER BY created_at LIMIT 50"
-    ))
+    )))
     .bind(user)
     .bind(run)
     .fetch_all(pool)
@@ -502,9 +502,9 @@ impl Client {
     async fn cancel_run(&mut self, run: Uuid) -> Result<usize, sqlx::Error> {
         let pool = self.connections.pool.clone();
         // These first: one that gets its record in between is among the transfers below.
-        let sent: Vec<(Uuid, Value, Option<Uuid>, String)> = sqlx::query_as(&format!(
+        let sent: Vec<(Uuid, Value, Option<Uuid>, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT submission_id, document, task_id, call_id FROM globus_submissions s WHERE {OF_RUN_SENT}"
-        ))
+        )))
         .bind(run)
         .fetch_all(&pool)
         .await?;
@@ -548,9 +548,9 @@ impl Client {
                 missed += 1;
             }
         }
-        let going: Vec<Uuid> = sqlx::query_scalar(&format!(
+        let going: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT task_id FROM globus_transfers WHERE {OF_RUN_GOING}"
-        ))
+        )))
         .bind(run)
         .fetch_all(&pool)
         .await?;
@@ -575,9 +575,9 @@ pub async fn cancel_run(
     user: Uuid,
     run: Uuid,
 ) -> Result<bool, sqlx::Error> {
-    let any: bool = sqlx::query_scalar(&format!(
+    let any: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS (SELECT 1 FROM globus_transfers WHERE {OF_RUN_GOING}) OR EXISTS (SELECT 1 FROM globus_submissions s WHERE {OF_RUN_SENT})"
-    ))
+    )))
     .bind(run)
     .fetch_one(pool)
     .await?;

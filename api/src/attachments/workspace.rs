@@ -167,10 +167,10 @@ pub async fn shown(
     if ids.is_empty() {
         return Ok(None);
     }
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=ANY($1) AND ma.message_id IN {})",
         crate::shares::path_ids("$2")
-    ))
+    )))
     .bind(&ids)
     .bind(conversation)
     .fetch_one(pool)

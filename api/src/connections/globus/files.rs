@@ -875,9 +875,9 @@ pub(super) async fn started(
     Query(input): Query<Of>,
 ) -> Result<Json<Value>, ApiError> {
     let user = s.auth.require(&headers, false).await?;
-    let found: Vec<Recorded> = sqlx::query_as(&format!(
+    let found: Vec<Recorded> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {RECORDED} FROM globus_transfers WHERE message_id=$1 AND owner_id=$2 AND call_id LIKE '{BY_HAND}%' ORDER BY created_at LIMIT 50"
-    ))
+    )))
     .bind(input.message)
     .bind(user.id)
     .fetch_all(&s.store.pool)

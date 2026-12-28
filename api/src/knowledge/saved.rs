@@ -430,10 +430,10 @@ impl Knowledge {
 
 /// A project the person may use, or not found.
 async fn usable_project(pool: &sqlx::PgPool, user: Uuid, project: Uuid) -> Result<Uuid, ApiError> {
-    sqlx::query_scalar::<_, Uuid>(&format!(
+    sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(format!(
         "SELECT p.id FROM projects p WHERE p.id = $2 AND {}",
         crate::projects::VISIBLE
-    ))
+    )))
     .bind(user)
     .bind(project)
     .fetch_optional(pool)
@@ -449,10 +449,10 @@ pub async fn in_project(
     project: Uuid,
     limit: i64,
 ) -> Result<Vec<Value>, ApiError> {
-    Ok(sqlx::query(&format!(
+    Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM saved_items s LEFT JOIN conversations c ON c.id = s.source_conversation_id AND c.owner_id = $1
          WHERE s.project_id = $2 ORDER BY s.pinned DESC, s.created_at DESC LIMIT $3"
-    ))
+    )))
     .bind(user)
     .bind(project)
     .bind(limit)
@@ -516,9 +516,9 @@ async fn list(
            AND ($2::text IS NULL OR s.kind=$2) AND ($3::text IS NULL OR $3 = ANY(s.tags))"
     );
     let (items, more) = if query.trim().is_empty() {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{base} ORDER BY s.pinned DESC, s.created_at DESC LIMIT $5 OFFSET $6"
-        ))
+        )))
         .bind(user.id)
         .bind(&kind)
         .bind(&tag)
@@ -556,7 +556,7 @@ async fn list(
             .skip(page.offset as usize)
             .map(|r| r.0)
             .collect();
-        let rows = sqlx::query(&format!("{base} AND s.id = ANY($5)"))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("{base} AND s.id = ANY($5)")))
             .bind(user.id)
             .bind(&kind)
             .bind(&tag)
@@ -598,9 +598,9 @@ async fn list(
 /// One item as `owner` sees it, read on `db` (the pool, or a transaction that holds
 /// the row).
 async fn item_on<'e>(db: impl PgExecutor<'e>, owner: Uuid, id: Uuid) -> Result<Value, ApiError> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM saved_items s LEFT JOIN conversations c ON c.id = s.source_conversation_id AND c.owner_id = $1 WHERE s.id=$2 AND {SEES}"
-    ))
+    )))
     .bind(owner)
     .bind(id)
     .fetch_optional(db)

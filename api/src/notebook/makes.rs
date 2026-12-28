@@ -189,9 +189,9 @@ fn item_json(r: &sqlx::postgres::PgRow) -> Value {
 
 /// One of the person's items; with `full`, its text and citations.
 pub async fn item(pool: &PgPool, user: Uuid, id: Uuid, full: bool) -> Result<Value, ApiError> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS}, project_id, body, citations FROM notebook_items WHERE id = $1 AND owner_id = $2"
-    ))
+    )))
     .bind(id)
     .bind(user)
     .fetch_optional(pool)
@@ -208,9 +208,9 @@ pub async fn item(pool: &PgPool, user: Uuid, id: Uuid, full: bool) -> Result<Val
 
 /// The person's items in a project's notebook, newest first.
 pub async fn list(pool: &PgPool, user: Uuid, project: Uuid) -> Result<Vec<Value>, sqlx::Error> {
-    Ok(sqlx::query(&format!(
+    Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM notebook_items WHERE owner_id = $1 AND project_id = $2 ORDER BY created_at DESC, id LIMIT $3"
-    ))
+    )))
     .bind(user)
     .bind(project)
     .bind(LISTED)
@@ -433,11 +433,11 @@ pub(crate) fn sources_text(sources: &[Source]) -> String {
 /// The worker's part: items a stopped replica left running are tried again once, then
 /// failed.
 pub async fn recover(pool: &PgPool, gateway: Option<&Gateway>) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE notebook_items SET status = 'failed', claimed_until = NULL, finished_at = NOW(),
              error = 'It stopped before it finished. Make it again.'
          WHERE status = 'running' AND claimed_until < NOW() AND attempts >= {TRIES}"
-    ))
+    )))
     .execute(pool)
     .await?;
     let Some(gateway) = gateway else {

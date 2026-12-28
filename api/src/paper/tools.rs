@@ -118,9 +118,9 @@ fn told(error: ApiError) -> String {
 
 /// The project's papers, when person `user` may use the project.
 async fn papers(pool: &PgPool, user: Uuid, project: Uuid) -> Result<Vec<Paper>, String> {
-    sqlx::query_as::<_, Paper>(&format!(
+    sqlx::query_as::<_, Paper>(sqlx::AssertSqlSafe(format!(
         "{PAPER} WHERE pp.project_id = $2 AND {VISIBLE} ORDER BY pp.created_at LIMIT 10"
-    ))
+    )))
     .bind(user)
     .bind(project)
     .fetch_all(pool)

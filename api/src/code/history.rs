@@ -34,10 +34,10 @@ const LOG_FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%at%x1f%s%x1f%(trailers:ke
 
 /// The project's name, when the person may see it.
 pub(crate) async fn visible(pool: &PgPool, user: Uuid, project: Uuid) -> Result<String, ApiError> {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT p.name FROM projects p WHERE p.id = $2 AND {}",
         crate::projects::VISIBLE
-    ))
+    )))
     .bind(user)
     .bind(project)
     .fetch_optional(pool)
@@ -90,11 +90,11 @@ async fn chats(pool: &PgPool, user: Uuid, ids: &[Uuid]) -> Result<HashMap<Uuid, 
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT c.id, c.title, c.owner_id = $1 AS mine, u.display_name, (c.owner_id = $1 OR ({})) AS readable
          FROM conversations c JOIN users u ON u.id = c.owner_id WHERE c.id = ANY($2)",
         crate::shares::SEES
-    ))
+    )))
     .bind(user)
     .bind(ids)
     .fetch_all(pool)

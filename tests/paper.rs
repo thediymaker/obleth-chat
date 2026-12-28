@@ -1085,13 +1085,13 @@ async fn text_typed_during_a_save_keeps_what_others_saved(pool: PgPool) {
 
     // Ana types while her save commits: main moving is the moment.
     let typed = format!("{mine}% typed while saving\n");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION typing() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
            UPDATE paper_drafts SET content = content || '% typed while saving' || chr(10),
                updated_at = clock_timestamp() WHERE owner_id = '{}';
            RETURN NEW; END $$",
         ana.who.id
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();

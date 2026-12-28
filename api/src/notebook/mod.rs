@@ -113,12 +113,12 @@ pub async fn restriction(
     user: Uuid,
     conversation: Uuid,
 ) -> Result<Option<Restriction>, sqlx::Error> {
-    let row: Option<(Uuid, bool)> = sqlx::query_as(&format!(
+    let row: Option<(Uuid, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT nc.project_id, nc.only_sources FROM notebook_chats nc
          JOIN conversations v ON v.id = nc.conversation_id AND v.project_id = nc.project_id
          JOIN projects p ON p.id = nc.project_id
          WHERE nc.conversation_id = $2 AND v.owner_id = $1 AND {PROJECT_VISIBLE}"
-    ))
+    )))
     .bind(user)
     .bind(conversation)
     .fetch_optional(pool)
@@ -152,10 +152,10 @@ async fn project_collections(
     user: Uuid,
     project: Uuid,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT c.id FROM project_collections pc JOIN knowledge_collections c ON c.id = pc.collection_id
          WHERE pc.project_id = $2 AND {COLLECTION_VISIBLE} ORDER BY c.name, c.id"
-    ))
+    )))
     .bind(user)
     .bind(project)
     .fetch_all(pool)
@@ -164,9 +164,9 @@ async fn project_collections(
 
 /// The project if the person may use it: its name, and whether they own it.
 async fn usable(pool: &PgPool, user: Uuid, project: Uuid) -> Result<(String, bool), ApiError> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT p.name, p.owner_id = $1 FROM projects p WHERE p.id = $2 AND {PROJECT_VISIBLE}"
-    ))
+    )))
     .bind(user)
     .bind(project)
     .fetch_optional(pool)
@@ -466,10 +466,10 @@ pub async fn view(s: &AppState, user: &Identity, project: Uuid) -> Result<Value,
         }
         None => true,
     };
-    let collections: Vec<(Uuid, String, bool)> = sqlx::query_as(&format!(
+    let collections: Vec<(Uuid, String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT c.id, c.name, c.owner_id = $1 FROM project_collections pc JOIN knowledge_collections c ON c.id = pc.collection_id
          WHERE pc.project_id = $2 AND {COLLECTION_VISIBLE} ORDER BY c.name, c.id"
-    ))
+    )))
     .bind(user.id)
     .bind(project)
     .fetch_all(pool)

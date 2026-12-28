@@ -279,9 +279,9 @@ pub async fn paper_of(
     project: Uuid,
     paper: Uuid,
 ) -> Result<Paper, ApiError> {
-    sqlx::query_as::<_, Paper>(&format!(
+    sqlx::query_as::<_, Paper>(sqlx::AssertSqlSafe(format!(
         "{PAPER} WHERE pp.id = $2 AND pp.project_id = $3 AND {VISIBLE}"
-    ))
+    )))
     .bind(user)
     .bind(paper)
     .bind(project)
@@ -343,9 +343,9 @@ async fn list(
     let user = s.auth.require(&headers, false).await?;
     let pool = &s.store.pool;
     visible(pool, user.id, project).await?;
-    let papers = sqlx::query_as::<_, Paper>(&format!(
+    let papers = sqlx::query_as::<_, Paper>(sqlx::AssertSqlSafe(format!(
         "{PAPER} WHERE pp.project_id = $2 AND {VISIBLE} ORDER BY pp.created_at"
-    ))
+    )))
     .bind(user.id)
     .bind(project)
     .fetch_all(pool)

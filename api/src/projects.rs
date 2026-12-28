@@ -49,10 +49,10 @@ impl Context {
 
 /// The project a conversation belongs to, if the person may still use it.
 pub async fn for_conversation(pool: &PgPool, user: Uuid, conversation: Uuid) -> Option<Context> {
-    let (id, name, instructions): (Uuid, String, String) = sqlx::query_as(&format!(
+    let (id, name, instructions): (Uuid, String, String) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT p.id, p.name, p.instructions FROM conversations v JOIN projects p ON p.id = v.project_id
          WHERE v.id = $2 AND v.owner_id = $1 AND {VISIBLE}"
-    ))
+    )))
     .bind(user)
     .bind(conversation)
     .fetch_optional(pool)
@@ -138,10 +138,10 @@ fn select() -> String {
 
 async fn list(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let user = s.auth.require(&headers, false).await?;
-    let projects: Vec<Project> = sqlx::query_as(&format!(
+    let projects: Vec<Project> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{} ORDER BY p.owner_id = $1 DESC, p.updated_at DESC",
         select()
-    ))
+    )))
     .bind(user.id)
     .bind(None::<Uuid>)
     .fetch_all(&s.store.pool)
@@ -285,7 +285,7 @@ async fn create(
 }
 
 async fn one(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Project, ApiError> {
-    sqlx::query_as(&select())
+    sqlx::query_as(sqlx::AssertSqlSafe(select()))
         .bind(user)
         .bind(Some(id))
         .fetch_optional(pool)
@@ -303,11 +303,11 @@ async fn detail(
     let project = one(pool, user.id, id).await?;
     // Only collections this person can open: a member never learns the names of ones
     // the owner was given by someone else.
-    let collections: Vec<ProjectCollection> = sqlx::query_as(&format!(
+    let collections: Vec<ProjectCollection> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT c.id, c.name, (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id)::bigint AS documents
          FROM project_collections pc JOIN knowledge_collections c ON c.id = pc.collection_id WHERE pc.project_id = $2 AND {} ORDER BY c.name",
         crate::knowledge::VISIBLE
-    ))
+    )))
     .bind(user.id)
     .bind(id)
     .fetch_all(pool)
@@ -354,9 +354,9 @@ async fn chats_in(
 }
 
 pub(crate) async fn owned(pool: &PgPool, user: Uuid, id: Uuid) -> Result<(), ApiError> {
-    let owner: Option<Uuid> = sqlx::query_scalar(&format!(
+    let owner: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT p.owner_id FROM projects p WHERE p.id = $2 AND {VISIBLE}"
-    ))
+    )))
     .bind(user)
     .bind(id)
     .fetch_optional(pool)

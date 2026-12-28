@@ -195,25 +195,25 @@ impl Browsers {
             .bind(new_slug())
             .execute(pool)
             .await?;
-        Ok(
-            sqlx::query_as::<_, Browser>(&format!("{BROWSER} WHERE owner_id=$1"))
-                .bind(owner)
-                .fetch_one(pool)
-                .await?,
-        )
+        Ok(sqlx::query_as::<_, Browser>(sqlx::AssertSqlSafe(format!(
+            "{BROWSER} WHERE owner_id=$1"
+        )))
+        .bind(owner)
+        .fetch_one(pool)
+        .await?)
     }
     pub async fn get(&self, owner: Uuid) -> Result<Option<Browser>, ApiError> {
-        Ok(
-            sqlx::query_as::<_, Browser>(&format!("{BROWSER} WHERE owner_id=$1"))
-                .bind(owner)
-                .fetch_optional(&self.inner.pool)
-                .await?,
-        )
+        Ok(sqlx::query_as::<_, Browser>(sqlx::AssertSqlSafe(format!(
+            "{BROWSER} WHERE owner_id=$1"
+        )))
+        .bind(owner)
+        .fetch_optional(&self.inner.pool)
+        .await?)
     }
     pub async fn get_tab(&self, owner: Uuid, conversation: Uuid) -> Result<Option<Tab>, ApiError> {
-        Ok(sqlx::query_as::<_, Tab>(&format!(
+        Ok(sqlx::query_as::<_, Tab>(sqlx::AssertSqlSafe(format!(
             "{TAB} WHERE conversation_id=$1 AND browser_id=(SELECT id FROM browsers WHERE owner_id=$2)"
-        ))
+        )))
         .bind(conversation)
         .bind(owner)
         .fetch_optional(&self.inner.pool)
@@ -714,9 +714,9 @@ impl Browsers {
         }
         let kube = &self.inner.kube;
         if let Some(retention) = self.inner.sandbox.retention {
-            let expired = sqlx::query_as::<_, Browser>(&format!(
+            let expired = sqlx::query_as::<_, Browser>(sqlx::AssertSqlSafe(format!(
                 "{BROWSER} WHERE last_used_at<NOW()-make_interval(secs=>$1)"
-            ))
+            )))
             .bind(retention.as_secs() as f64)
             .fetch_all(&mut *tx)
             .await?;
@@ -724,18 +724,18 @@ impl Browsers {
                 self.expire(&browser, retention).await?;
             }
         }
-        let idle = sqlx::query_as::<_, Browser>(&format!(
+        let idle = sqlx::query_as::<_, Browser>(sqlx::AssertSqlSafe(format!(
             "{BROWSER} WHERE status IN ('running','error','starting') AND last_used_at<NOW()-make_interval(secs=>$1)"
-        ))
+        )))
         .bind(self.inner.config.idle.as_secs() as f64)
         .fetch_all(&mut *tx)
         .await?;
         for browser in idle {
             self.sleep(&browser).await?;
         }
-        let overdue = sqlx::query_as::<_, Browser>(&format!(
+        let overdue = sqlx::query_as::<_, Browser>(sqlx::AssertSqlSafe(format!(
             "{BROWSER} WHERE status='starting' AND starting_since<NOW()-make_interval(secs=>$1)"
-        ))
+        )))
         .bind(START_OVERDUE.as_secs() as f64)
         .fetch_all(&mut *tx)
         .await?;

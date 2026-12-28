@@ -241,10 +241,10 @@ impl Store {
             )";
         let filter = "id IN (SELECT id FROM owned) AND ($2='' OR strpos(lower(title),lower($2))>0
             OR id IN (SELECT conversation_id FROM hits))";
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{matching} SELECT {SUMMARY},COUNT(*) OVER () AS total FROM conversations WHERE {filter}
              ORDER BY pinned DESC,updated_at DESC,id LIMIT $7 OFFSET $8"
-        ))
+        )))
         .bind(owner)
         .bind(&query)
         .bind(archived)
@@ -260,9 +260,9 @@ impl Store {
             Some(row) => row.try_get("total")?,
             None if offset == 0 => 0,
             // A page past the end has no row to carry the window count.
-            None => sqlx::query_scalar(&format!(
+            None => sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "{matching} SELECT COUNT(*) FROM conversations WHERE {filter}"
-            ))
+            )))
             .bind(owner)
             .bind(&query)
             .bind(archived)
@@ -427,7 +427,7 @@ impl Store {
         let mut tx = self.owner_transaction(owner).await?;
         let original = read_conversation(&mut tx, owner, id).await?;
         let root = original.parent_id.unwrap_or(id);
-        let rows=sqlx::query_as::<_,ConversationSummary>(&format!("SELECT {SUMMARY} FROM conversations WHERE owner_id=$1 AND (id=$2 OR parent_id=$2) ORDER BY created_at,id LIMIT 100"))
+        let rows=sqlx::query_as::<_,ConversationSummary>(sqlx::AssertSqlSafe(format!("SELECT {SUMMARY} FROM conversations WHERE owner_id=$1 AND (id=$2 OR parent_id=$2) ORDER BY created_at,id LIMIT 100")))
             .bind(owner).bind(root).fetch_all(&mut *tx).await?;
         tx.commit().await?;
         Ok(rows)
@@ -757,9 +757,9 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         set_leaves(&mut tx, owner, &chats, &leaves).await?;
-        let imported = sqlx::query_as::<_, ConversationSummary>(&format!(
+        let imported = sqlx::query_as::<_, ConversationSummary>(sqlx::AssertSqlSafe(format!(
             "SELECT {SUMMARY} FROM conversations WHERE owner_id=$2 AND id=ANY($1) ORDER BY array_position($1,id)"
-        ))
+        )))
         .bind(&ids)
         .bind(owner)
         .fetch_all(&mut *tx)

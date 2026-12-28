@@ -335,16 +335,17 @@ async fn chat_of(
     owner: Uuid,
     conversation: Uuid,
 ) -> Result<Option<Chat>, sqlx::Error> {
-    let row: Option<(bool, Option<Uuid>, Option<String>)> = sqlx::query_as(&format!(
-        "SELECT v.temporary, p.id, p.name FROM conversations v
+    let row: Option<(bool, Option<Uuid>, Option<String>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT v.temporary, p.id, p.name FROM conversations v
          LEFT JOIN projects p ON p.id = v.project_id AND {}
          WHERE v.id = $2 AND v.owner_id = $1",
-        crate::projects::VISIBLE
-    ))
-    .bind(owner)
-    .bind(conversation)
-    .fetch_optional(pool)
-    .await?;
+            crate::projects::VISIBLE
+        )))
+        .bind(owner)
+        .bind(conversation)
+        .fetch_optional(pool)
+        .await?;
     Ok(row.map(|(temporary, project, project_name)| Chat {
         temporary,
         project,
@@ -1413,10 +1414,13 @@ async fn read(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<Valu
     let settings = settings(pool).await?;
     let available = settings.enabled && settings.model.is_some() && s.gateway.is_some();
     let chosen = choices(pool, user.id, settings.default_on).await?;
-    let memories = sqlx::query(&format!("{} ORDER BY m.created_at DESC", select()))
-        .bind(user.id)
-        .fetch_all(pool)
-        .await?;
+    let memories = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{} ORDER BY m.created_at DESC",
+        select()
+    )))
+    .bind(user.id)
+    .fetch_all(pool)
+    .await?;
     let topics = sqlx::query(
         "SELECT t.id, t.name, t.kind, COUNT(l.memory_id) AS count FROM memory_topics t
          LEFT JOIN memory_links l ON l.topic_id = t.id WHERE t.owner_id = $1
@@ -1481,7 +1485,7 @@ fn memory_json(r: &sqlx::postgres::PgRow) -> Value {
 }
 
 async fn one(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Value, ApiError> {
-    let row = sqlx::query(&format!("{} AND m.id = $2", select()))
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!("{} AND m.id = $2", select())))
         .bind(owner)
         .bind(id)
         .fetch_optional(pool)

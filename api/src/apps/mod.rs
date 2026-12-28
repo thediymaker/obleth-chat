@@ -156,11 +156,13 @@ async fn editable(
     write: bool,
 ) -> Result<(Identity, App), ApiError> {
     let user = state.auth.require_admin(headers, write).await?;
-    let app = sqlx::query_as::<_, App>(&format!("SELECT {APP_COLUMNS} FROM apps WHERE id = $1"))
-        .bind(id)
-        .fetch_optional(&state.store.pool)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
+    let app = sqlx::query_as::<_, App>(sqlx::AssertSqlSafe(format!(
+        "SELECT {APP_COLUMNS} FROM apps WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(&state.store.pool)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
     crate::projects::owned(&state.store.pool, user.id, app.project_id).await?;
     Ok((user, app))
 }
@@ -172,9 +174,9 @@ async fn project_app(
 ) -> Result<Json<Value>, ApiError> {
     let user = state.auth.require_admin(&headers, false).await?;
     crate::projects::owned(&state.store.pool, user.id, project).await?;
-    let app = sqlx::query_as::<_, App>(&format!(
+    let app = sqlx::query_as::<_, App>(sqlx::AssertSqlSafe(format!(
         "SELECT {APP_COLUMNS} FROM apps WHERE project_id = $1"
-    ))
+    )))
     .bind(project)
     .fetch_optional(&state.store.pool)
     .await?;
@@ -236,10 +238,10 @@ async fn create(
     };
     let description: String = input.description.trim().chars().take(1000).collect();
     for _ in 0..5 {
-        let created = sqlx::query_as::<_, App>(&format!(
+        let created = sqlx::query_as::<_, App>(sqlx::AssertSqlSafe(format!(
             "INSERT INTO apps (id, project_id, owner_id, name, slug, description, draft) VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (id) DO NOTHING RETURNING {APP_COLUMNS}"
-        ))
+        )))
         .bind(new_code())
         .bind(project)
         .bind(user.id)
@@ -288,9 +290,9 @@ async fn save(
     let slug = slug(body.slug.as_deref().unwrap_or(name));
     body.definition.validate().map_err(ApiError::bad)?;
     let draft = serde_json::to_value(&body.definition).map_err(|_| ApiError::internal())?;
-    let saved = sqlx::query_as::<_, App>(&format!(
+    let saved = sqlx::query_as::<_, App>(sqlx::AssertSqlSafe(format!(
         "UPDATE apps SET name = $2, slug = $3, description = $4, draft = $5, updated_at = NOW() WHERE id = $1 RETURNING {APP_COLUMNS}"
-    ))
+    )))
     .bind(&app.id)
     .bind(name)
     .bind(&slug)
@@ -335,9 +337,9 @@ async fn publish(
     if definition.steps.is_empty() {
         return Err(ApiError::bad("Add a step before publishing"));
     }
-    let saved = sqlx::query_as::<_, App>(&format!(
+    let saved = sqlx::query_as::<_, App>(sqlx::AssertSqlSafe(format!(
         "UPDATE apps SET live = draft, version = version + 1, published_at = NOW(), updated_at = NOW() WHERE id = $1 RETURNING {APP_COLUMNS}"
-    ))
+    )))
     .bind(&app.id)
     .fetch_one(&state.store.pool)
     .await?;
@@ -358,9 +360,9 @@ async fn unpublish(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let (user, app) = editable(&state, &headers, &id, true).await?;
-    let saved = sqlx::query_as::<_, App>(&format!(
+    let saved = sqlx::query_as::<_, App>(sqlx::AssertSqlSafe(format!(
         "UPDATE apps SET live = NULL, updated_at = NOW() WHERE id = $1 RETURNING {APP_COLUMNS}"
-    ))
+    )))
     .bind(&app.id)
     .fetch_one(&state.store.pool)
     .await?;
@@ -559,11 +561,13 @@ async fn call(
     }
     .filter(|u| u.role == Role::Admin)
     .ok_or_else(|| ApiError::denied("The person who made this key can no longer run apps"))?;
-    let app = sqlx::query_as::<_, App>(&format!("SELECT {APP_COLUMNS} FROM apps WHERE id = $1"))
-        .bind(&id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
+    let app = sqlx::query_as::<_, App>(sqlx::AssertSqlSafe(format!(
+        "SELECT {APP_COLUMNS} FROM apps WHERE id = $1"
+    )))
+    .bind(&id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
     let live = app
         .live
         .clone()
@@ -586,9 +590,9 @@ async fn runs(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let (_, app) = editable(&state, &headers, &id, false).await?;
-    let runs: Vec<Value> = sqlx::query_scalar(&format!(
+    let runs: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT json_build_object({RUN_FIELDS}) FROM app_runs WHERE app_id = $1 ORDER BY started_at DESC LIMIT 25"
-    ))
+    )))
     .bind(&app.id)
     .fetch_all(&state.store.pool)
     .await?;
@@ -616,11 +620,11 @@ async fn run_detail(
     Path((id, run)): Path<(String, Uuid)>,
 ) -> Result<Json<Value>, ApiError> {
     let (_, app) = editable(&state, &headers, &id, false).await?;
-    let run: Value = sqlx::query_scalar(&format!(
+    let run: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT json_build_object({RUN_FIELDS}, 'inputs', inputs, 'output', output, 'now', now,
              'trace', CASE WHEN status = 'running' THEN {} ELSE trace END) FROM app_runs r WHERE app_id = $1 AND id = $2",
         lasting::KEPT_TRACE
-    ))
+    )))
     .bind(&app.id)
     .bind(run)
     .fetch_optional(&state.store.pool)
@@ -666,11 +670,13 @@ async fn live_app(
     write: bool,
 ) -> Result<(Identity, App, Definition), ApiError> {
     let user = state.auth.require_admin(headers, write).await?;
-    let app = sqlx::query_as::<_, App>(&format!("SELECT {APP_COLUMNS} FROM apps WHERE id = $1"))
-        .bind(id)
-        .fetch_optional(&state.store.pool)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
+    let app = sqlx::query_as::<_, App>(sqlx::AssertSqlSafe(format!(
+        "SELECT {APP_COLUMNS} FROM apps WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(&state.store.pool)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
     let live = app
         .live
         .clone()
@@ -821,9 +827,9 @@ async fn mine(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let (user, app, _) = live_app(&state, &headers, &id, false).await?;
-    let runs: Vec<Value> = sqlx::query_scalar(&format!(
+    let runs: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT json_build_object({RUN_FIELDS}, 'inputs', inputs) FROM app_runs WHERE app_id = $1 AND actor_id = $2 AND trigger = 'form' ORDER BY started_at DESC LIMIT 25"
-    ))
+    )))
     .bind(&app.id)
     .bind(user.id)
     .fetch_all(&state.store.pool)
@@ -839,11 +845,11 @@ async fn mine_detail(
     Path((id, run)): Path<(String, Uuid)>,
 ) -> Result<Json<Value>, ApiError> {
     let (user, app, _) = live_app(&state, &headers, &id, false).await?;
-    let mut found: Value = sqlx::query_scalar(&format!(
+    let mut found: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT json_build_object({RUN_FIELDS}, 'inputs', inputs, 'output', output, 'now', now, 'trace', COALESCE({}, '[]'::jsonb))
          FROM app_runs r WHERE app_id = $1 AND id = $2 AND actor_id = $3 AND trigger = 'form'",
         lasting::LINES
-    ))
+    )))
     .bind(&app.id)
     .bind(run)
     .bind(user.id)

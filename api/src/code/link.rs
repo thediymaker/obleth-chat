@@ -137,9 +137,9 @@ fn moved(link: &Link) -> ApiError {
 
 /// Asked just before commits go either way.
 async fn still(pool: &PgPool, project: Uuid, link: &Link) -> Result<(), ApiError> {
-    let same: bool = sqlx::query_scalar(&format!(
+    let same: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS (SELECT 1 FROM project_code_links WHERE {SAME})"
-    ))
+    )))
     .bind(project)
     .bind(link.repo_id)
     .bind(&link.branch)
@@ -538,9 +538,9 @@ async fn record(
     main: Option<&str>,
     seen: &Seen,
 ) -> Result<(), ApiError> {
-    sqlx::query(&format!("UPDATE project_code_links SET remote_tip = $4, checked_main = $5, ahead = $6, behind = $7, checked_at = NOW(),
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE project_code_links SET remote_tip = $4, checked_main = $5, ahead = $6, behind = $7, checked_at = NOW(),
             push_error = CASE WHEN $6 = 0 AND $7 = 0 THEN NULL ELSE push_error END
-        WHERE {SAME} AND (SELECT main FROM project_code WHERE project_id = $1) IS NOT DISTINCT FROM $5"))
+        WHERE {SAME} AND (SELECT main FROM project_code WHERE project_id = $1) IS NOT DISTINCT FROM $5")))
         .bind(project)
         .bind(link.repo_id)
         .bind(&link.branch)
@@ -565,9 +565,9 @@ async fn main_now(pool: &PgPool, project: Uuid) -> Result<Option<String>, ApiErr
 
 /// Someone agreed that this public repository gets the project's code.
 async fn agree(pool: &PgPool, project: Uuid, link: &Link) -> Result<(), ApiError> {
-    let agreed = sqlx::query(&format!(
+    let agreed = sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE project_code_links SET public_confirmed_at = NOW() WHERE {SAME} AND NOT private"
-    ))
+    )))
     .bind(project)
     .bind(link.repo_id)
     .bind(&link.branch)
@@ -647,10 +647,10 @@ async fn current(
     {
         let opened = link.private && !now.private;
         let mut tx = pool.begin().await?;
-        let same = sqlx::query(&format!("UPDATE project_code_links SET owner = $4, name = $5, url = $6, private = $7,
+        let same = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE project_code_links SET owner = $4, name = $5, url = $6, private = $7,
                 push_error = CASE WHEN $8 AND EXISTS (SELECT 1 FROM project_code_push_choices WHERE project_id = $1 AND repo_id = $2) THEN 'The repository is public now, so pushing after a Sync was turned off for everyone. Turn it on again for yours if you want that' ELSE push_error END,
                 public_confirmed_at = CASE WHEN $7 OR $8 THEN NULL ELSE public_confirmed_at END
-            WHERE {SAME}"))
+            WHERE {SAME}")))
             .bind(project)
             .bind(link.repo_id)
             .bind(&link.branch)
@@ -968,12 +968,12 @@ async fn project_for(
     let (found, created) = resolve(&s, &account, &body, "").await?;
     let branch = body.branch.as_deref().map(str::trim);
     // One of the person's own first, then one shared with them.
-    let existing: Option<Uuid> = sqlx::query_scalar(&format!(
+    let existing: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT p.id FROM project_code_links l JOIN projects p ON p.id = l.project_id
          WHERE l.repo_id = $2 AND ($3::text IS NULL OR l.branch = $3) AND {}
          ORDER BY p.owner_id = $1 DESC, l.linked_at LIMIT 1",
         crate::projects::VISIBLE
-    ))
+    )))
     .bind(user.id)
     .bind(found.id)
     .bind(branch)
@@ -1055,12 +1055,12 @@ async fn change(
     if body.auto_push {
         github::account(&s, user.id).await?;
         may_publish(pool, id, &link, body.public).await?;
-        let chosen = sqlx::query(&format!(
+        let chosen = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO project_code_push_choices(project_id, owner_id, repo_id)
              SELECT project_id, $4, repo_id FROM project_code_links
              WHERE {SAME} AND (private OR public_confirmed_at IS NOT NULL)
              ON CONFLICT (project_id, owner_id) DO UPDATE SET repo_id = EXCLUDED.repo_id, chosen_at = NOW()"
-        ))
+        )))
         .bind(id)
         .bind(link.repo_id)
         .bind(&link.branch)
@@ -1079,9 +1079,9 @@ async fn change(
         .execute(pool)
         .await?;
     }
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE project_code_links SET push_error = NULL WHERE {SAME}"
-    ))
+    )))
     .bind(id)
     .bind(link.repo_id)
     .bind(&link.branch)
@@ -1152,11 +1152,11 @@ async fn check(
     let pool = &s.store.pool;
     let remote = Remote::new(&link.owner, &link.name, account.api.token());
     let tip = remote_tip(&Repo::empty().await?, &remote, &link).await?;
-    let same = sqlx::query(&format!(
+    let same = sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE project_code_links SET checked_at = NOW() WHERE {SAME} AND checked_at IS NOT NULL
             AND remote_tip IS NOT DISTINCT FROM $4
             AND checked_main IS NOT DISTINCT FROM (SELECT main FROM project_code WHERE project_id = $1)",
-    ))
+    )))
     .bind(id)
     .bind(link.repo_id)
     .bind(&link.branch)
@@ -1297,7 +1297,7 @@ async fn push_now(
     let pool = &s.store.pool;
     let remote = Remote::new(&link.owner, &link.name, account.api.token());
     let done = |main: String, sent: i64| async move {
-        let kept = sqlx::query(&format!("UPDATE project_code_links SET remote_tip = $4, checked_main = $4, ahead = 0, behind = 0, checked_at = NOW(), pushed_at = NOW(), pushed_by = $5, push_error = NULL WHERE {SAME}"))
+        let kept = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE project_code_links SET remote_tip = $4, checked_main = $4, ahead = 0, behind = 0, checked_at = NOW(), pushed_at = NOW(), pushed_by = $5, push_error = NULL WHERE {SAME}")))
             .bind(project)
             .bind(link.repo_id)
             .bind(&link.branch)
@@ -1432,9 +1432,9 @@ pub fn after_sync(s: &AppState, user: &Identity, project: Uuid) {
         .await;
         if let Err(error) = pushed {
             let why: String = error.1.chars().take(300).collect();
-            let _ = sqlx::query(&format!(
+            let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE project_code_links SET push_error = $4 WHERE {SAME}"
-            ))
+            )))
             .bind(project)
             .bind(link.repo_id)
             .bind(&link.branch)
@@ -1602,9 +1602,9 @@ async fn bring_in(
         related: true,
     };
     record(pool, id, link, Some(&main), &after).await?;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE project_code_links SET pulled_at = NOW() WHERE {SAME}"
-    ))
+    )))
     .bind(id)
     .bind(link.repo_id)
     .bind(&link.branch)

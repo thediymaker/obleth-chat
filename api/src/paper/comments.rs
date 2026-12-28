@@ -78,21 +78,23 @@ impl Comment {
 
 /// Every comment of a paper, oldest first.
 pub async fn list(pool: &PgPool, paper: Uuid) -> Result<Vec<Comment>, ApiError> {
-    Ok(sqlx::query_as::<_, Comment>(&format!(
+    Ok(sqlx::query_as::<_, Comment>(sqlx::AssertSqlSafe(format!(
         "{COMMENT} WHERE c.paper_id = $1 ORDER BY c.created_at, c.id"
-    ))
+    )))
     .bind(paper)
     .fetch_all(pool)
     .await?)
 }
 
 async fn one(pool: &PgPool, paper: Uuid, id: Uuid) -> Result<Comment, ApiError> {
-    sqlx::query_as::<_, Comment>(&format!("{COMMENT} WHERE c.id = $1 AND c.paper_id = $2"))
-        .bind(id)
-        .bind(paper)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(ApiError::not_found)
+    sqlx::query_as::<_, Comment>(sqlx::AssertSqlSafe(format!(
+        "{COMMENT} WHERE c.id = $1 AND c.paper_id = $2"
+    )))
+    .bind(id)
+    .bind(paper)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(ApiError::not_found)
 }
 
 fn clean_body(body: &str) -> Result<String, ApiError> {

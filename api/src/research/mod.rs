@@ -617,10 +617,10 @@ pub fn router(state: AppState) -> Router {
 }
 
 async fn visible_project(pool: &PgPool, user: Uuid, project: Uuid) -> Result<(), ApiError> {
-    let seen: Option<i32> = sqlx::query_scalar(&format!(
+    let seen: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT 1 FROM projects p WHERE p.id=$2 AND {}",
         crate::projects::VISIBLE
-    ))
+    )))
     .bind(user)
     .bind(project)
     .fetch_optional(pool)

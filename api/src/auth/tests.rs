@@ -3287,9 +3287,9 @@ async fn signing_key() -> String {
 }
 
 async fn expire_soon(pool: &PgPool, filter: &str) {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE oidc_grants SET access_expires_at = NOW() + INTERVAL '30 seconds' {filter}"
-    ))
+    )))
     .execute(pool)
     .await
     .unwrap();
@@ -3618,9 +3618,9 @@ async fn retry_now(pool: &PgPool) {
 }
 
 async fn expire(pool: &PgPool, ago: &str) {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE oidc_grants SET access_expires_at = NOW() - INTERVAL '{ago}'"
-    ))
+    )))
     .execute(pool)
     .await
     .unwrap();

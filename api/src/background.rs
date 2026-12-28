@@ -63,10 +63,10 @@ pub async fn settle(
     if let Failure::Answer(why) = &failure {
         tracing::info!(conversation = %id, "{}: {why}", claims.failed);
     }
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET claimed_until = NULL, failed_at = NOW(), attempts = {} WHERE conversation_id = $1",
         claims.table, claims.attempts
-    ))
+    )))
     .bind(id)
     .execute(pool)
     .await?;

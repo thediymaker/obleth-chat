@@ -430,9 +430,9 @@ impl Knowledge {
 
     /// The collections among `ids` that the person may search.
     pub async fn visible(&self, user: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>, ApiError> {
-        Ok(sqlx::query_scalar(&format!(
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT c.id FROM knowledge_collections c WHERE c.id = ANY($2) AND {VISIBLE}"
-        ))
+        )))
         .bind(user)
         .bind(ids)
         .fetch_all(&self.pool)
@@ -721,7 +721,7 @@ fn knowledge(s: &AppState) -> Result<&Knowledge, ApiError> {
 async fn list(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let user = s.auth.require(&headers, false).await?;
     let k = knowledge(&s)?;
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT c.id, c.name, c.description, c.scope, c.group_id, g.name AS group_name, c.owner_id = $1 AS mine,
                 u.display_name AS owner_name, c.updated_at,
                 COUNT(d.id) AS documents, COUNT(d.id) FILTER (WHERE d.status IN ('queued','processing')) AS processing,
@@ -731,7 +731,7 @@ async fn list(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<Valu
          LEFT JOIN user_groups g ON g.id = c.group_id
          LEFT JOIN knowledge_documents d ON d.collection_id = c.id
          WHERE {VISIBLE} AND c.attachment_id IS NULL GROUP BY c.id, g.name, u.display_name ORDER BY c.owner_id = $1 DESC, c.updated_at DESC"
-    ))
+    )))
     .bind(user.id)
     .fetch_all(&k.pool)
     .await?;
@@ -851,11 +851,11 @@ async fn visible_collection(
     user: Uuid,
     id: Uuid,
 ) -> Result<(Value, bool), ApiError> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT c.id, c.name, c.description, c.scope, c.group_id, g.name AS group_name, c.owner_id = $1 AS mine, u.display_name AS owner_name
          FROM knowledge_collections c JOIN users u ON u.id=c.owner_id LEFT JOIN user_groups g ON g.id=c.group_id
          WHERE c.id=$2 AND {VISIBLE}"
-    ))
+    )))
     .bind(user)
     .bind(id)
     .fetch_optional(pool)
@@ -1275,10 +1275,10 @@ async fn visible_document(
     user: Uuid,
     id: Uuid,
 ) -> Result<(sqlx::postgres::PgRow, bool), ApiError> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT d.id, d.name, d.mime_type, d.object_key, d.status, d.collection_id, c.owner_id = $1 AS mine
          FROM knowledge_documents d JOIN knowledge_collections c ON c.id = d.collection_id WHERE d.id=$2 AND {VISIBLE}"
-    ))
+    )))
     .bind(user)
     .bind(id)
     .fetch_optional(pool)
@@ -1411,11 +1411,11 @@ pub async fn for_conversation(
     user: Uuid,
     conversation: Uuid,
 ) -> Result<Vec<Uuid>, ApiError> {
-    Ok(sqlx::query_scalar(&format!(
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT c.id FROM conversation_collections cc JOIN knowledge_collections c ON c.id = cc.collection_id
          JOIN conversations v ON v.id = cc.conversation_id
          WHERE cc.conversation_id=$2 AND v.owner_id=$1 AND {VISIBLE} ORDER BY c.name"
-    ))
+    )))
     .bind(user)
     .bind(conversation)
     .fetch_all(pool)
@@ -1480,10 +1480,10 @@ pub async fn set_for_conversation(
         .bind(conversation)
         .execute(&mut *tx)
         .await?;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO conversation_collections (conversation_id, collection_id)
          SELECT $2, c.id FROM knowledge_collections c WHERE c.id = ANY($3) AND {VISIBLE}"
-    ))
+    )))
     .bind(user.id)
     .bind(conversation)
     .bind(ids)

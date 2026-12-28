@@ -678,10 +678,10 @@ pub(crate) async fn expire(tx: &mut Transaction<'_, Postgres>) -> Result<u64, sq
         ("batch_sources", "created_at", "batch_id"),
         ("batch_labels", "updated_at", "user_id, batch_id"),
     ] {
-        removed += sqlx::query(&format!(
+        removed += sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE ({key}) IN (SELECT {key} FROM {table}
              WHERE {stamp} < NOW() - make_interval(days => $1) ORDER BY {stamp} LIMIT 200 FOR UPDATE SKIP LOCKED)"
-        ))
+        )))
         .bind(KEEP_DAYS)
         .execute(&mut **tx)
         .await?
@@ -945,9 +945,9 @@ async fn remove(
         }
     }
     for table in ["batch_sources", "batch_labels"] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE user_id = $1 AND batch_id = $2"
-        ))
+        )))
         .bind(user.id)
         .bind(&id)
         .execute(&state.store.pool)

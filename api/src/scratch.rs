@@ -76,10 +76,10 @@ pub async fn page(
     owner: Uuid,
     page: Page,
 ) -> Result<(Vec<Jotting>, bool), ApiError> {
-    let rows: Vec<Jotting> = sqlx::query_as(&format!(
+    let rows: Vec<Jotting> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{} ORDER BY j.created_at DESC, j.id DESC LIMIT $2 OFFSET $3",
         select()
-    ))
+    )))
     .bind(owner)
     .bind(page.fetch())
     .bind(page.offset)
@@ -89,7 +89,7 @@ pub async fn page(
 }
 
 async fn one(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Jotting, ApiError> {
-    sqlx::query_as(&format!("{} AND j.id = $2", select()))
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("{} AND j.id = $2", select())))
         .bind(owner)
         .bind(id)
         .fetch_optional(pool)

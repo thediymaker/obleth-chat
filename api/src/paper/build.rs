@@ -1349,10 +1349,10 @@ pub async fn pdf_route(
             .await?
         }
         None | Some("main") => {
-            sqlx::query_as(&format!(
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT f.data, f.object_key FROM project_papers pp JOIN paper_pdfs f ON f.id = pp.main_pdf_id
                  JOIN projects p ON p.id = pp.project_id WHERE pp.id = $2 AND {VISIBLE}"
-            ))
+            )))
             .bind(user.id)
             .bind(paper.id)
             .fetch_optional(pool)

@@ -131,9 +131,9 @@ const VIEW: &str = "id,name,prefix,scopes,created_at,expires_at,last_used_at";
 
 async fn list(State(auth): State<Auth>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let user = auth.require(&headers, false).await?;
-    let tokens = sqlx::query_as::<_, TokenView>(&format!(
+    let tokens = sqlx::query_as::<_, TokenView>(sqlx::AssertSqlSafe(format!(
         "SELECT {VIEW} FROM api_tokens WHERE user_id=$1 AND revoked_at IS NULL AND expires_at>NOW() ORDER BY created_at DESC,id"
-    ))
+    )))
     .bind(user.id)
     .fetch_all(&auth.pool)
     .await?;
@@ -163,12 +163,12 @@ pub(super) async fn insert(
 ) -> Result<(String, TokenView), ApiError> {
     let secret = random_token();
     let token = format!("{MARKER}{secret}");
-    let view = sqlx::query_as::<_, TokenView>(&format!(
+    let view = sqlx::query_as::<_, TokenView>(sqlx::AssertSqlSafe(format!(
         "INSERT INTO api_tokens(id,user_id,name,token_hash,prefix,scopes,expires_at,session_id,single_sign_on) \
          SELECT $1,$2,$3,$4,$5,$6,NOW() + make_interval(days => $7),s.id,s.single_sign_on \
          FROM auth_sessions s WHERE s.id=$8 AND s.user_id=$2 AND s.expires_at > NOW() FOR SHARE \
          RETURNING {VIEW}"
-    ))
+    )))
     .bind(Uuid::new_v4())
     .bind(user)
     .bind(name)

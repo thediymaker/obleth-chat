@@ -64,19 +64,19 @@ pub(crate) async fn claim(
     pool: &PgPool,
     since: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<(Uuid, Uuid, i16, chrono::DateTime<chrono::Utc>)>, sqlx::Error> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE notebook_guides SET status = 'failed', claimed_until = NULL, finished_at = NOW(),
              error = COALESCE(error, 'Stopped before it finished')
          WHERE status = 'running' AND claimed_until < NOW() AND attempts >= {TRIES}"
-    ))
+    )))
     .execute(pool)
     .await?;
-    let claimed = sqlx::query_as(&format!(
+    let claimed = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE notebook_guides SET claimed_until = NOW() + INTERVAL '{CLAIM}', attempts = attempts + 1
          WHERE document_id IN (SELECT document_id FROM notebook_guides WHERE status = 'running' AND claimed_until < NOW()
                                ORDER BY claimed_until LIMIT 1 FOR UPDATE SKIP LOCKED)
          RETURNING document_id, owner_id, attempts, claimed_until"
-    ))
+    )))
     .fetch_optional(pool)
     .await?;
     if claimed.is_some() {
@@ -84,7 +84,7 @@ pub(crate) async fn claim(
     }
     // A document another replica takes at the same moment is skipped by the primary
     // key; documents of disabled accounts wait.
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO notebook_guides (document_id, owner_id, status, attempts, claimed_until)
          SELECT d.id, d.owner_id, 'running', 1, NOW() + INTERVAL '{CLAIM}' FROM knowledge_documents d
          JOIN users u ON u.id = d.owner_id AND u.enabled
@@ -94,7 +94,7 @@ pub(crate) async fn claim(
          ORDER BY d.updated_at LIMIT 1
          ON CONFLICT (document_id) DO NOTHING
          RETURNING document_id, owner_id, attempts, claimed_until"
-    ))
+    )))
     .bind(since)
     .fetch_optional(pool)
     .await

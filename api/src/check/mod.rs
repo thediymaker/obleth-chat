@@ -140,9 +140,9 @@ fn check_json(r: &sqlx::postgres::PgRow) -> Value {
 }
 
 async fn one(pool: &PgPool, id: Uuid) -> Result<Value, ApiError> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM source_checks WHERE id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_optional(pool)
     .await?
@@ -153,10 +153,10 @@ async fn one(pool: &PgPool, id: Uuid) -> Result<Value, ApiError> {
 /// A chat's newest `LISTED` checks, oldest first, for anyone who may read the chat;
 /// `mine` says whether the viewer is its owner, who alone may change them.
 pub async fn list(pool: &PgPool, viewer: Uuid, conversation: Uuid) -> Result<Value, ApiError> {
-    let owner: Uuid = sqlx::query_scalar(&format!(
+    let owner: Uuid = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT c.owner_id FROM conversations c WHERE c.id = $2 AND (c.owner_id = $1 OR {})",
         crate::shares::SEES
-    ))
+    )))
     .bind(viewer)
     .bind(conversation)
     .fetch_optional(pool)
@@ -168,11 +168,11 @@ pub async fn list(pool: &PgPool, viewer: Uuid, conversation: Uuid) -> Result<Val
     } else {
         format!(" AND message_id IN {}", crate::shares::path_ids("$1"))
     };
-    let checks: Vec<Value> = sqlx::query(&format!(
+    let checks: Vec<Value> = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT * FROM (SELECT {COLUMNS} FROM source_checks WHERE conversation_id = $1{shown}
                         ORDER BY created_at DESC, id DESC LIMIT $2) newest
          ORDER BY created_at, id"
-    ))
+    )))
     .bind(conversation)
     .bind(LISTED)
     .fetch_all(pool)
@@ -238,15 +238,15 @@ async fn admit(
         ));
     }
     let today = "(NOW() AT TIME ZONE 'UTC')::date";
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM source_check_days WHERE owner_id = $1 AND day < {today}"
-    ))
+    )))
     .bind(owner)
     .execute(&mut **tx)
     .await?;
-    let done: i32 = sqlx::query_scalar(&format!(
+    let done: i32 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COALESCE((SELECT checks FROM source_check_days WHERE owner_id = $1 AND day = {today}), 0)"
-    ))
+    )))
     .bind(owner)
     .fetch_one(&mut **tx)
     .await?;
@@ -255,10 +255,10 @@ async fn admit(
             "You have started {daily_limit} checks today, the most for one day. More can start after 00:00 UTC."
         )));
     }
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO source_check_days (owner_id, day, checks) VALUES ($1, {today}, 1)
          ON CONFLICT (owner_id, day) DO UPDATE SET checks = source_check_days.checks + 1"
-    ))
+    )))
     .bind(owner)
     .execute(&mut **tx)
     .await?;

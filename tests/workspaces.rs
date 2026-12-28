@@ -172,7 +172,7 @@ async fn serve_kube(kube: Arc<FakeKube>) -> (String, PathBuf) {
             get(|State(kube): State<Arc<FakeKube>>| async move {
                 let meanwhile = kube.on_list.lock().unwrap().take();
                 if let Some((pool, statement)) = meanwhile {
-                    sqlx::query(&statement).execute(&pool).await.unwrap();
+                    sqlx::query(sqlx::AssertSqlSafe(statement)).execute(&pool).await.unwrap();
                 }
                 Json(json!({"items": *kube.pods.lock().unwrap()}))
             }),
@@ -1419,9 +1419,9 @@ async fn stopping_an_idle_pod_does_not_wait_on_its_own_pass(pool: PgPool) {
     workspace(&pool, 3000, "running").await;
     // Idle past the hour allowed: the pass deletes the pod, then finds it gone.
     for table in ["sandbox_pods", "sandboxes"] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {table} SET last_used_at=NOW()-interval '2 hours'"
-        ))
+        )))
         .execute(&pool)
         .await
         .unwrap();
@@ -2451,9 +2451,9 @@ async fn reconcile_until(sandboxes: &Sandboxes, mut done: impl FnMut() -> bool) 
 
 async fn unused_for_a_month(pool: &PgPool) {
     for table in ["sandbox_pods", "sandboxes"] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {table} SET last_used_at=NOW()-interval '30 days'"
-        ))
+        )))
         .execute(pool)
         .await
         .unwrap();
@@ -2988,7 +2988,7 @@ async fn a_start_refused_for_storage_counts_as_refused(pool: PgPool) {
         .await
         .unwrap();
     for table in ["sandbox_pods", "browsers"] {
-        sqlx::query(&format!("UPDATE {table} SET status='error', error_message='There is no storage left for another volume. This will not clear by waiting.'"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET status='error', error_message='There is no storage left for another volume. This will not clear by waiting.'")))
             .execute(&pool)
             .await
             .unwrap();

@@ -686,9 +686,9 @@ async fn download(
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     let user = s.auth.require(&headers, false).await?;
-    let row: Option<DownloadRow> = sqlx::query_as(&format!(
+    let row: Option<DownloadRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT name,{SERVED_TYPE},data,object_key FROM attachments WHERE id=$1 AND owner_id=$2"
-    ))
+    )))
     .bind(id)
     .bind(user.id)
     .fetch_optional(&s.store.pool)
@@ -816,9 +816,9 @@ pub async fn load_owner(
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    let rows: Vec<AttachmentRow> = sqlx::query_as(&format!(
+    let rows: Vec<AttachmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {CONTEXT_COLUMNS} FROM attachments a WHERE a.owner_id=$1 AND a.id=ANY($2)"
-    ))
+    )))
     .bind(owner)
     .bind(ids)
     .bind(false)
@@ -1085,10 +1085,10 @@ async fn load_message_data(
     originals: bool,
     skip: &(Vec<Uuid>, Vec<Uuid>),
 ) -> Result<HashMap<Uuid, Vec<Unread>>, ApiError> {
-    let rows: Vec<MessageAttachmentRow> = sqlx::query_as(&format!(
+    let rows: Vec<MessageAttachmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT ma.message_id,{CONTEXT_COLUMNS} FROM message_attachments ma JOIN attachments a ON a.id=ma.attachment_id JOIN messages m ON m.id=ma.message_id JOIN conversations c ON c.id=m.conversation_id WHERE a.owner_id=$1 AND c.owner_id=$1 AND ma.message_id=ANY($2)
            AND (ma.message_id,a.id) NOT IN (SELECT * FROM unnest($4::uuid[],$5::uuid[])) ORDER BY ma.message_id,ma.position",
-    )).bind(owner).bind(messages).bind(originals).bind(&skip.0).bind(&skip.1).fetch_all(&mut **tx).await?;
+    ))).bind(owner).bind(messages).bind(originals).bind(&skip.0).bind(&skip.1).fetch_all(&mut **tx).await?;
     let (rows, stored): (Vec<_>, Vec<_>) = rows
         .into_iter()
         .map(

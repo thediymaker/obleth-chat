@@ -1316,20 +1316,20 @@ impl Client {
         // took it, rather than starting a second one. A chat asks again with a new
         // call, so there it is the same document; in a run it is the same step.
         let earlier: Result<Option<(Uuid, Value)>, _> = match place.run {
-            Some(holder) => sqlx::query_as(&format!(
+            Some(holder) => sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT submission_id, document FROM globus_submissions s WHERE app_run_id=$1 AND call_id=$2 AND {UNSETTLED} \
                  ORDER BY created_at DESC LIMIT 1"
-            ))
+            )))
             .bind(holder.run)
             .bind(&place.call)
             .fetch_optional(&pool)
             .await,
-            None => sqlx::query_as(&format!(
+            None => sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT submission_id, document FROM globus_submissions s \
                  WHERE owner_id=$1 AND connection_id=$2 AND app_run_id IS NULL AND {UNSETTLED} \
                    AND document - 'submission_id' = $3::jsonb - 'submission_id' \
                  ORDER BY created_at DESC LIMIT 1"
-            ))
+            )))
             .bind(self.user)
             .bind(self.app.connection)
             .bind(plan.document(""))
@@ -1487,13 +1487,13 @@ impl Client {
         let destination = self.collection_name(&plan.destination).await;
         let options = json!({"sync": plan.sync, "verify": plan.verify, "notes": plan.notes()});
         // A run finds its transfer by the step's name, so that name stays.
-        let recorded: Result<Recorded, sqlx::Error> = sqlx::query_as(&format!(
+        let recorded: Result<Recorded, sqlx::Error> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO globus_transfers(id,owner_id,connection_id,conversation_id,message_id,call_id,task_id,submission_id,label,source_id,source_name,destination_id,destination_name,items,options,app_run_id) \
              VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) \
              ON CONFLICT (owner_id,task_id) DO UPDATE \
              SET call_id=CASE WHEN globus_transfers.app_run_id IS NULL THEN EXCLUDED.call_id ELSE globus_transfers.call_id END \
              RETURNING {RECORDED}"
-        ))
+        )))
         .bind(Uuid::new_v4())
         .bind(self.user)
         .bind(self.app.connection)
@@ -1521,9 +1521,9 @@ impl Client {
     /// The person's record of a task, when a chat of theirs started it.
     async fn recorded(&self, task: &str) -> Option<Recorded> {
         let task = Uuid::parse_str(task).ok()?;
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {RECORDED} FROM globus_transfers WHERE owner_id=$1 AND task_id=$2"
-        ))
+        )))
         .bind(self.user)
         .bind(task)
         .fetch_optional(&self.connections.pool)
@@ -1538,11 +1538,11 @@ impl Client {
     async fn record(&self, task: &Value) -> Option<Recorded> {
         let id = Uuid::parse_str(task["task_id"].as_str()?).ok()?;
         let progress = progress(task);
-        let found: Option<(Recorded, String)> = sqlx::query_as::<_, Looked>(&format!(
+        let found: Option<(Recorded, String)> = sqlx::query_as::<_, Looked>(sqlx::AssertSqlSafe(format!(
             "UPDATE globus_transfers SET status=$3, progress=$4, checked_at=NOW() \
              FROM (SELECT id AS was_id, status AS was FROM globus_transfers WHERE owner_id=$1 AND task_id=$2 FOR UPDATE) before \
              WHERE id=was_id RETURNING {RECORDED}, was"
-        ))
+        )))
         .bind(self.user)
         .bind(id)
         .bind(progress["status"].as_str().unwrap_or("ACTIVE"))
@@ -1734,9 +1734,9 @@ pub async fn transfer_card(
         .connections
         .clone()
         .ok_or_else(|| ApiError::feature_off("Connections are not configured"))?;
-    let recorded: Option<Recorded> = sqlx::query_as(&format!(
+    let recorded: Option<Recorded> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {RECORDED} FROM globus_transfers WHERE id=$1 AND owner_id=$2"
-    ))
+    )))
     .bind(id)
     .bind(user.id)
     .fetch_optional(&connections.pool)

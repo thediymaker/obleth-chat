@@ -270,10 +270,10 @@ impl Grants {
         // The sign-in's own grant first: having one means the person has an identity
         // here, which is never unlinked.
         if let Some(session) = session {
-            let own = sqlx::query_as::<_, GrantRow>(&format!(
+            let own = sqlx::query_as::<_, GrantRow>(sqlx::AssertSqlSafe(format!(
                 "SELECT {COLUMNS} FROM oidc_grants g JOIN auth_sessions s ON s.id = g.session_id \
                  WHERE g.session_id = $1 AND g.user_id = $2 AND g.issuer = $4 AND s.expires_at > NOW()"
-            ))
+            )))
             .bind(session)
             .bind(user)
             .bind(REFRESH_MARGIN_SECS)
@@ -298,11 +298,11 @@ impl Grants {
             return Ok(None);
         }
         loop {
-            let grant = sqlx::query_as::<_, GrantRow>(&format!(
+            let grant = sqlx::query_as::<_, GrantRow>(sqlx::AssertSqlSafe(format!(
                 "SELECT {COLUMNS} FROM oidc_grants g JOIN auth_sessions s ON s.id = g.session_id \
                  WHERE g.user_id = $1 AND g.issuer = $2 AND s.expires_at > NOW() \
                  ORDER BY g.refreshed_at DESC, g.id LIMIT 1"
-            ))
+            )))
             .bind(user)
             .bind(&self.issuer)
             .bind(REFRESH_MARGIN_SECS)

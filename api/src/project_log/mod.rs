@@ -160,10 +160,10 @@ async fn open(
     if !available(s).await {
         return Err(off());
     }
-    let seen: Option<i32> = sqlx::query_scalar(&format!(
+    let seen: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT 1 FROM projects p WHERE p.id = $2 AND {}",
         crate::projects::VISIBLE
-    ))
+    )))
     .bind(user.id)
     .bind(project)
     .fetch_optional(&s.store.pool)
@@ -238,13 +238,13 @@ pub async fn days(
     from: NaiveDate,
     to: NaiveDate,
 ) -> Result<Vec<Day>, sqlx::Error> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT d.id, d.day, d.time_zone, d.headline, d.written_at, d.model, {STATE} AS state,
                 d.attempts > 0 AND d.failed_at IS NOT NULL AS failed,
                 d.written_at IS NOT NULL AND (d.written_through IS NULL OR d.written_through < d.work_at) AS newer
          FROM project_log_days d WHERE d.project_id = $1 AND d.owner_id = $2 AND d.day BETWEEN $3 AND $4
          ORDER BY d.day"
-    ))
+    )))
     .bind(project)
     .bind(owner)
     .bind(from)
@@ -519,13 +519,13 @@ pub async fn day_list(
     owner: Uuid,
     page: crate::paging::Page,
 ) -> Result<(Vec<Value>, bool), sqlx::Error> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT d.day, d.headline, {STATE} AS state, d.attempts > 0 AND d.failed_at IS NOT NULL AS failed,
                 (SELECT COUNT(*) FROM project_log_lines l WHERE l.day_id = d.id AND l.kind = 'decision') AS decisions,
                 (SELECT COUNT(*) FROM project_log_notes n WHERE n.day_id = d.id) AS notes
          FROM project_log_days d WHERE d.project_id = $1 AND d.owner_id = $2
          ORDER BY d.day DESC LIMIT $3 OFFSET $4"
-    ))
+    )))
     .bind(project)
     .bind(owner)
     .bind(page.fetch())

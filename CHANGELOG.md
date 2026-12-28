@@ -34,6 +34,7 @@ Each release's section is also its GitHub Release notes.
 - **Sign-ins nobody uses end by themselves after 30 days.** Administrators change the number of days, or turn this off, under **Settings › Administration › System › Sign-ins**. A sign-in that an API token, a routine or an open preview still uses counts as used, a single sign-on one whose sign-in Chat passes on to the gateway stays while an API token made in it can still be used, and for sign-ins made before the last use was noted the days count from the upgrade. Only servers whose sign-ins last longer than that see a difference (`OBLETH_CHAT_SESSION_HOURS`); nothing but the sign-in goes, and the person signs in again. Under Signed-in devices each person sees the number of days. `GET` and `PUT /api/admin/sign-ins`; `GET /api/auth/sessions` gains `idleDays`. Migration `140_idle_sign_ins`.
 - **Failed requests no longer include stopped ones.** `errors` in the usage answers counted replies the person stopped and suggestions given up for their next message. These are now in `stopped`. Limits count requests as before.
 - **Dependencies are brought up to date,** among them Next.js 16.5.3, and the server image's Rust and Debian bases.
+- **The database library is on its supported version** (`sqlx` 0.9.1), with fixes for transactions left open by a cancelled request and for an idle connection pool spinning a CPU. Nothing changes in the database.
 
 **Fixes**
 

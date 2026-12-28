@@ -72,12 +72,10 @@ impl Kube {
             roots.add(cert.context("Invalid Kubernetes CA certificate")?)?;
         }
         let tls = Arc::new(
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                ring_provider(),
-            ))
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
+            rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+                .with_safe_default_protocol_versions()?
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
         );
         let http = reqwest::Client::builder()
             .use_preconfigured_tls((*tls).clone())
@@ -98,13 +96,11 @@ impl Kube {
     #[cfg(test)]
     pub fn unconfigured(namespace: String) -> Self {
         let tls = Arc::new(
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                ring_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth(),
+            rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
         );
         Self {
             http: reqwest::Client::new(),

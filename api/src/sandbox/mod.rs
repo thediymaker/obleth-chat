@@ -439,10 +439,12 @@ impl Sandboxes {
         let Some((id, slug)) = pod else {
             return Ok(());
         };
-        let left = sqlx::query_as::<_, Sandbox>(&format!("{SELECT} WHERE s.pod_id=$1 LIMIT 1"))
-            .bind(id)
-            .fetch_optional(pool)
-            .await?;
+        let left = sqlx::query_as::<_, Sandbox>(sqlx::AssertSqlSafe(format!(
+            "{SELECT} WHERE s.pod_id=$1 LIMIT 1"
+        )))
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
         if let Some(sandbox) = left {
             if sandbox.status == "running" {
                 tools::forget_deleted(self, &sandbox).await;
@@ -632,9 +634,9 @@ impl Sandboxes {
     }
 
     pub async fn get(&self, owner: Uuid, conversation: Uuid) -> Result<Option<Sandbox>, ApiError> {
-        Ok(sqlx::query_as::<_, Sandbox>(&format!(
+        Ok(sqlx::query_as::<_, Sandbox>(sqlx::AssertSqlSafe(format!(
             "{SELECT} WHERE s.conversation_id=$1 AND s.owner_id=$2"
-        ))
+        )))
         .bind(conversation)
         .bind(owner)
         .fetch_optional(&self.inner.pool)
@@ -642,9 +644,9 @@ impl Sandboxes {
     }
     /// A person's projects with their conversation titles, most recently used first.
     pub async fn list(&self, owner: Uuid) -> Result<Vec<(Sandbox, String)>, ApiError> {
-        let projects = sqlx::query_as::<_, Sandbox>(&format!(
+        let projects = sqlx::query_as::<_, Sandbox>(sqlx::AssertSqlSafe(format!(
             "{SELECT} WHERE s.owner_id=$1 ORDER BY s.last_used_at DESC"
-        ))
+        )))
         .bind(owner)
         .fetch_all(&self.inner.pool)
         .await?;
@@ -667,7 +669,7 @@ impl Sandboxes {
     }
     async fn by_id(&self, id: Uuid) -> Result<Option<Sandbox>, ApiError> {
         Ok(
-            sqlx::query_as::<_, Sandbox>(&format!("{SELECT} WHERE s.id=$1"))
+            sqlx::query_as::<_, Sandbox>(sqlx::AssertSqlSafe(format!("{SELECT} WHERE s.id=$1")))
                 .bind(id)
                 .fetch_optional(&self.inner.pool)
                 .await?,
@@ -679,11 +681,11 @@ impl Sandboxes {
     /// does not run code for whoever opens it. Asked on every request, so unsharing the
     /// chat or its app or disabling the owner ends access at once.
     pub async fn viewable(&self, slug: &str, viewer: Uuid) -> Result<Option<Sandbox>, ApiError> {
-        Ok(sqlx::query_as::<_, Sandbox>(&format!(
+        Ok(sqlx::query_as::<_, Sandbox>(sqlx::AssertSqlSafe(format!(
             "{SELECT} JOIN conversations c ON c.id=s.conversation_id JOIN users o ON o.id=s.owner_id \
              WHERE s.slug=$2 AND o.enabled AND ($3 OR o.role='admin') AND (s.owner_id=$1 OR (c.share_preview AND NOT s.owner_only AND {sees}))",
             sees = crate::shares::SEES
-        ))
+        )))
         .bind(viewer)
         .bind(slug)
         .bind(self.inner.config.everyone)
@@ -1260,7 +1262,7 @@ impl Sandboxes {
                 tracing::warn!(pod=%id, "could not stop an emptied workspace pod: {error:#}");
             }
         }
-        let idle_servers = sqlx::query_as::<_, Sandbox>(&format!("{SELECT} WHERE p.status='running' AND s.preview_port IS NOT NULL AND s.last_used_at<NOW()-make_interval(secs=>$1)"))
+        let idle_servers = sqlx::query_as::<_, Sandbox>(sqlx::AssertSqlSafe(format!("{SELECT} WHERE p.status='running' AND s.preview_port IS NOT NULL AND s.last_used_at<NOW()-make_interval(secs=>$1)")))
             .bind(SERVER_IDLE.as_secs() as f64).fetch_all(&mut *tx).await?;
         for sandbox in idle_servers {
             tools::stop_server(self, &sandbox).await;
@@ -1270,7 +1272,7 @@ impl Sandboxes {
                 .await?;
         }
         // One project per running pod stands in for the pod when measuring the volume.
-        let unmeasured = sqlx::query_as::<_, Sandbox>(&format!("{SELECT} WHERE s.id IN (SELECT DISTINCT ON (s2.pod_id) s2.id FROM sandboxes s2 JOIN sandbox_pods p2 ON p2.id=s2.pod_id WHERE p2.status='running' AND (p2.disk_checked_at IS NULL OR p2.disk_checked_at<NOW()-make_interval(secs=>$1)) ORDER BY s2.pod_id, s2.last_used_at DESC)"))
+        let unmeasured = sqlx::query_as::<_, Sandbox>(sqlx::AssertSqlSafe(format!("{SELECT} WHERE s.id IN (SELECT DISTINCT ON (s2.pod_id) s2.id FROM sandboxes s2 JOIN sandbox_pods p2 ON p2.id=s2.pod_id WHERE p2.status='running' AND (p2.disk_checked_at IS NULL OR p2.disk_checked_at<NOW()-make_interval(secs=>$1)) ORDER BY s2.pod_id, s2.last_used_at DESC)")))
             .bind(DISK_CHECK.as_secs() as f64).fetch_all(&mut *tx).await?;
         for sandbox in unmeasured {
             self.measure(&sandbox).await;

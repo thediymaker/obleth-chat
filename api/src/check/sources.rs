@@ -121,7 +121,7 @@ pub async fn gather(
         bool,
     );
     // A document's original bytes are never read: its text was kept when it was uploaded.
-    let rows: Vec<Row> = sqlx::query_as(&format!(
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT DISTINCT ON (a.id) a.id, a.name, a.kind, CASE WHEN a.kind = 'text' THEN a.data END,
                 CASE WHEN a.kind = 'text' THEN a.object_key END, a.extracted_text, a.searched
          FROM message_attachments ma JOIN attachments a ON a.id = ma.attachment_id
@@ -130,7 +130,7 @@ pub async fn gather(
            AND m.id IN {}
          ORDER BY a.id LIMIT $3",
         before_reply("$1", "$4")
-    ))
+    )))
     .bind(conversation)
     .bind(owner)
     .bind(MAX_FILES)
@@ -160,11 +160,11 @@ pub async fn gather(
         }
     }
     if knowledge {
-        sources.attached = sqlx::query_scalar(&format!(
+        sources.attached = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM knowledge_collections WHERE owner_id = $2 AND conversation_id = $1 AND attachment_id IN (
                SELECT ma.attachment_id FROM message_attachments ma WHERE ma.message_id IN {}) ORDER BY id",
             before_reply("$1", "$3")
-        ))
+        )))
         .bind(conversation)
         .bind(owner)
         .bind(reply)
@@ -187,9 +187,9 @@ pub async fn gather(
                         }
                     }
                 }
-                sources.collections = sqlx::query_scalar(&format!(
+                sources.collections = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                     "SELECT c.id FROM knowledge_collections c WHERE c.id = ANY($2) AND {VISIBLE} ORDER BY c.name, c.id"
-                ))
+                )))
                 .bind(owner)
                 .bind(&ids)
                 .fetch_all(pool)
@@ -350,7 +350,7 @@ async fn candidates(
 ) -> Result<Vec<Source>, sqlx::Error> {
     // Document, its name, and each passage's place in it, page, section and text.
     type Row = (Uuid, String, i32, Option<i32>, Option<String>, String);
-    let rows: Vec<Row> = sqlx::query_as(&format!(
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH hit AS (
             SELECT p.document_id, p.ordinal FROM knowledge_passages p JOIN knowledge_collections c ON c.id = p.collection_id
             WHERE p.collection_id = ANY($2) AND {VISIBLE} AND ($3::uuid[] IS NULL OR p.document_id = ANY($3))
@@ -360,7 +360,7 @@ async fn candidates(
          FROM knowledge_passages p JOIN hit h ON h.document_id = p.document_id AND p.ordinal BETWEEN h.ordinal - 1 AND h.ordinal + 1
          JOIN knowledge_documents d ON d.id = p.document_id
          ORDER BY p.document_id, p.ordinal"
-    ))
+    )))
     .bind(owner)
     .bind(collections)
     .bind(documents)

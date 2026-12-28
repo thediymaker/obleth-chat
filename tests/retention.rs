@@ -219,9 +219,9 @@ async fn defaults_keep_user_data_forever_but_expired_authentication_is_pruned(po
         ("attachments", attachment),
         ("audit_events", old_event),
     ] {
-        assert!(sqlx::query_scalar::<_, bool>(&format!(
+        assert!(sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM {table} WHERE id=$1)"
-        ))
+        )))
         .bind(id)
         .fetch_one(&pool)
         .await

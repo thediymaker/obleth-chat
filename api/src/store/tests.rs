@@ -71,9 +71,9 @@ async fn deleting_a_chat_finds_message_links_through_indexes() {
         ("saved_items", "source_message_id"),
         ("memories", "source_message_id"),
     ] {
-        let plan: Vec<String> = sqlx::query_scalar(&format!(
+        let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "EXPLAIN SELECT 1 FROM {table} WHERE {column} = $1"
-        ))
+        )))
         .bind(ids[0])
         .fetch_all(&mut *conn)
         .await
@@ -84,9 +84,9 @@ async fn deleting_a_chat_finds_message_links_through_indexes() {
         );
     }
     for table in ["attachments", "generated_images"] {
-        let plan: Vec<String> = sqlx::query_scalar(&format!(
+        let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "EXPLAIN SELECT id FROM {table} WHERE data IS NOT NULL LIMIT 1"
-        ))
+        )))
         .fetch_all(&mut *conn)
         .await
         .unwrap();

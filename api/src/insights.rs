@@ -773,10 +773,10 @@ async fn counts(
     days: i32,
     group: Option<Uuid>,
 ) -> Result<Vec<Value>, sqlx::Error> {
-    let rows: Vec<(Option<String>, i64, i64)> = sqlx::query_as(&format!(
+    let rows: Vec<(Option<String>, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT l.{column}, COUNT(*), COALESCE(SUM(l.tokens), 0)::bigint FROM conversation_labels l
          WHERE {IN_SCOPE} GROUP BY l.{column} ORDER BY COUNT(*) DESC, l.{column}"
-    ))
+    )))
     .bind(days)
     .bind(group)
     .fetch_all(pool)
@@ -810,35 +810,36 @@ async fn streams_summary(
     group: Option<Uuid>,
     stalled: Option<&str>,
 ) -> Result<Value, sqlx::Error> {
-    let state: Streams =
-        sqlx::query_as(&format!("SELECT {STREAMS_COLUMNS} FROM insights WHERE id"))
-            .fetch_one(pool)
-            .await?;
+    let state: Streams = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {STREAMS_COLUMNS} FROM insights WHERE id"
+    )))
+    .fetch_one(pool)
+    .await?;
     let streams: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT id, name, description FROM workstreams WHERE retired_at IS NULL ORDER BY created_at, name",
     )
     .fetch_all(pool)
     .await?;
     // Counted over every chat in scope, as the totals are, so the two agree.
-    let counts: Vec<Counted> = sqlx::query_as(&format!(
+    let counts: Vec<Counted> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT l.workstream_id, l.topic IS NOT NULL AS topic, l.kind, l.output, COUNT(*) AS sessions,
            COALESCE(SUM(l.tokens), 0)::bigint AS tokens,
            COUNT(*) FILTER (WHERE l.topic IS NOT NULL AND l.placed_at IS NULL) AS waiting
          FROM conversation_labels l WHERE {IN_SCOPE}
          GROUP BY l.workstream_id, l.topic IS NOT NULL, l.kind, l.output"
-    ))
+    )))
     .bind(days)
     .bind(group)
     .fetch_all(pool)
     .await?;
     // Only the chats a workstream lists: the most tokens first in each.
-    let rows: Vec<Labelled> = sqlx::query_as(&format!(
+    let rows: Vec<Labelled> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT topic, kind, output, field, turns, tokens, workstream_id FROM (
            SELECT l.topic, l.kind, l.output, l.field, l.turns, l.tokens, l.workstream_id, l.labeled_through,
              ROW_NUMBER() OVER (PARTITION BY l.workstream_id ORDER BY l.tokens DESC, l.labeled_through DESC) AS n
            FROM conversation_labels l WHERE {IN_SCOPE} AND l.topic IS NOT NULL
          ) listed WHERE n <= {REPORT_ROWS} ORDER BY tokens DESC, labeled_through DESC"
-    ))
+    )))
     .bind(days)
     .bind(group)
     .fetch_all(pool)
@@ -876,10 +877,10 @@ async fn summary(
     if group.is_some_and(|g| !groups.iter().any(|(id, _)| *id == g)) {
         return Err(ApiError::not_found());
     }
-    let (sessions, people, tokens): (i64, i64, i64) = sqlx::query_as(&format!(
+    let (sessions, people, tokens): (i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*), COUNT(DISTINCT l.owner_id), COALESCE(SUM(l.tokens), 0)::bigint
          FROM conversation_labels l WHERE {IN_SCOPE}"
-    ))
+    )))
     .bind(days)
     .bind(group)
     .fetch_one(pool)
@@ -912,9 +913,9 @@ async fn summary(
     ] {
         out[key] = json!(counts(pool, column, days, group).await?);
     }
-    let flags: Vec<(String, i64)> = sqlx::query_as(&format!(
+    let flags: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT f, COUNT(*) FROM conversation_labels l, unnest(l.flags) AS f WHERE {IN_SCOPE} GROUP BY f"
-    ))
+    )))
     .bind(days)
     .bind(group)
     .fetch_all(pool)
@@ -942,9 +943,9 @@ async fn summary(
     .await?;
     out["previous"] = json!({"sessions": sessions, "people": people, "tokens": tokens});
     // One chat can hold most of a period's tokens, which flattens every token share.
-    let largest: Option<i64> = sqlx::query_scalar(&format!(
+    let largest: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT MAX(l.tokens) FROM conversation_labels l WHERE {IN_SCOPE}"
-    ))
+    )))
     .bind(days)
     .bind(group)
     .fetch_one(pool)
@@ -952,10 +953,10 @@ async fn summary(
     out["largestChat"] = json!(largest.unwrap_or(0));
     // The kind of use by day for short periods, by week for longer ones.
     let unit = if days <= 14 { "day" } else { "week" };
-    let trend: Vec<(String, String, i64)> = sqlx::query_as(&format!(
+    let trend: Vec<(String, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT to_char(date_trunc($3, l.labeled_through AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS at, l.kind, COUNT(*)
          FROM conversation_labels l WHERE {IN_SCOPE} GROUP BY at, l.kind ORDER BY at"
-    ))
+    )))
     .bind(days)
     .bind(group)
     .bind(unit)
@@ -988,10 +989,10 @@ pub async fn usage_mix(
     if !settings(lane.next().await?).await?.enabled {
         return Ok(json!({"enabled": false}));
     }
-    let (sessions, people, tokens): (i64, i64, i64) = sqlx::query_as(&format!(
+    let (sessions, people, tokens): (i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*), COUNT(DISTINCT l.owner_id), COALESCE(SUM(l.tokens), 0)::bigint
          FROM conversation_labels l WHERE {MIX_SCOPE}"
-    ))
+    )))
     .bind(start)
     .bind(group)
     .bind(model)
@@ -1002,15 +1003,16 @@ pub async fn usage_mix(
         out["tooFew"] = json!(true);
         return Ok(out);
     }
-    let rows: Vec<(Option<String>, String, i64, i64)> = sqlx::query_as(&format!(
-        "SELECT l.chat_model, l.kind, COUNT(*), COALESCE(SUM(l.tokens), 0)::bigint
+    let rows: Vec<(Option<String>, String, i64, i64)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT l.chat_model, l.kind, COUNT(*), COALESCE(SUM(l.tokens), 0)::bigint
          FROM conversation_labels l WHERE {MIX_SCOPE} GROUP BY l.chat_model, l.kind"
-    ))
-    .bind(start)
-    .bind(group)
-    .bind(model)
-    .fetch_all(lane.next().await?)
-    .await?;
+        )))
+        .bind(start)
+        .bind(group)
+        .bind(model)
+        .fetch_all(lane.next().await?)
+        .await?;
     // Chats and tokens per kind of use.
     type Kinds = BTreeMap<String, (i64, i64)>;
     let mut kinds = Kinds::new();
@@ -1042,13 +1044,13 @@ pub async fn usage_mix(
     // The people who used the most: a tenth of everyone, and at least MIN_PEOPLE on each side.
     let heavy = (people as usize).div_ceil(10).max(MIN_PEOPLE as usize) as i64;
     if people - heavy >= MIN_PEOPLE {
-        let sides: Vec<(bool, String, i64, i64, i64)> = sqlx::query_as(&format!(
+        let sides: Vec<(bool, String, i64, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "WITH ranked AS (SELECT l.owner_id, ROW_NUMBER() OVER (ORDER BY SUM(l.tokens) DESC, l.owner_id) AS place
                FROM conversation_labels l WHERE {MIX_SCOPE} GROUP BY l.owner_id)
              SELECT r.place <= $4, l.kind, COUNT(*), COALESCE(SUM(l.tokens), 0)::bigint, COUNT(DISTINCT l.owner_id)
              FROM conversation_labels l JOIN ranked r ON r.owner_id = l.owner_id
              WHERE {MIX_SCOPE} GROUP BY 1, 2"
-        ))
+        )))
         .bind(start)
         .bind(group)
         .bind(model)
@@ -1156,10 +1158,11 @@ async fn refresh(
             tracing::warn!("insights workstreams: {error}");
         }
     });
-    let state: Streams =
-        sqlx::query_as(&format!("SELECT {STREAMS_COLUMNS} FROM insights WHERE id"))
-            .fetch_one(pool)
-            .await?;
+    let state: Streams = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {STREAMS_COLUMNS} FROM insights WHERE id"
+    )))
+    .fetch_one(pool)
+    .await?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "state": state }))))
 }
 

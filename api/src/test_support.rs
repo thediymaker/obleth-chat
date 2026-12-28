@@ -35,9 +35,7 @@ impl Database {
             .collect();
         Self::migrated(&Migrator {
             migrations: Cow::Owned(migrations),
-            ignore_missing: false,
-            locking: true,
-            no_tx: false,
+            ..Migrator::DEFAULT
         })
         .await
     }
@@ -52,7 +50,7 @@ impl Database {
         };
         let schema = format!("test_{}", Uuid::new_v4().simple());
         let admin = PgPool::connect(&url).await.unwrap();
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -71,7 +69,9 @@ impl Database {
             .after_connect(move |conn, _| {
                 let statement = search_path.clone();
                 Box::pin(async move {
-                    sqlx::query(&statement).execute(conn).await?;
+                    sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+                        .execute(conn)
+                        .await?;
                     Ok(())
                 })
             })
@@ -88,10 +88,13 @@ impl Database {
     /// Drops the schema; call it at the end of a test.
     pub async fn close(self) {
         self.pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .execute(&self.admin)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA {} CASCADE",
+            self.schema
+        )))
+        .execute(&self.admin)
+        .await
+        .unwrap();
         self.admin.close().await;
     }
 }

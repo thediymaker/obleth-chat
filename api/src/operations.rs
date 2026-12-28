@@ -129,7 +129,7 @@ pub async fn reserve_in(
     // Interactive turns take priority over this owner's optional housekeeping.
     // The worker observes this revocation and closes its upstream within 1s.
     // Keep the admitted request in the ledger, and accept any actual usage later.
-    sqlx::query(&format!("WITH preempted AS (UPDATE generation_usage SET status='interrupted',finished_at=NOW(),usage_complete=FALSE,charged_tokens={} WHERE user_id=$1 AND purpose='follow_up' AND status='reserved' RETURNING generation_id) UPDATE messages SET follow_ups_status='error',follow_ups_expires_at=NULL WHERE id IN (SELECT generation_id FROM preempted) AND follow_ups_status='pending'", charge_estimate("NULL")))
+    sqlx::query(sqlx::AssertSqlSafe(format!("WITH preempted AS (UPDATE generation_usage SET status='interrupted',finished_at=NOW(),usage_complete=FALSE,charged_tokens={} WHERE user_id=$1 AND purpose='follow_up' AND status='reserved' RETURNING generation_id) UPDATE messages SET follow_ups_status='error',follow_ups_expires_at=NULL WHERE id IN (SELECT generation_id FROM preempted) AND follow_ups_status='pending'", charge_estimate("NULL"))))
         .bind(owner).execute(&mut **tx).await?;
     reserve_kind_in(
         tx,
@@ -325,7 +325,7 @@ async fn reserve_kind_in(
     if counted && active >= limits.concurrent_requests {
         return Err(ApiError::too_many(format!("Your account allows {} responses at once. Stop or wait for a response before starting another.",limits.concurrent_requests)).with_code(crate::error::code::AT_ONCE));
     }
-    let (requests,tokens,reserved):(i64,i64,i64)=sqlx::query_as(&format!("SELECT COUNT(*),COALESCE(SUM(COALESCE(charged_tokens,total_tokens)),0)::bigint,COALESCE(SUM(CASE WHEN status='reserved' AND {LIVE} THEN reserved_output_tokens ELSE 0 END),0)::bigint FROM generation_usage g WHERE user_id=$1 AND created_at >= (date_trunc('day',NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')")).bind(owner).fetch_one(&mut **tx).await?;
+    let (requests,tokens,reserved):(i64,i64,i64)=sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT COUNT(*),COALESCE(SUM(COALESCE(charged_tokens,total_tokens)),0)::bigint,COALESCE(SUM(CASE WHEN status='reserved' AND {LIVE} THEN reserved_output_tokens ELSE 0 END),0)::bigint FROM generation_usage g WHERE user_id=$1 AND created_at >= (date_trunc('day',NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')"))).bind(owner).fetch_one(&mut **tx).await?;
     if limits.daily_requests.is_some_and(|limit| requests >= limit) {
         return Err(ApiError::too_many(
             "Your daily Chat request limit has been reached. It resets at 00:00 UTC.",
@@ -348,7 +348,7 @@ async fn reserve_kind_in(
 /// turns are charged an estimate from their last checkpointed output.
 pub async fn recover_in(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Result<(), ApiError> {
     let charge = charge_estimate("SELECT OCTET_LENGTH(m.content)+OCTET_LENGTH(m.reasoning_content) FROM messages m WHERE m.generation_id=g.generation_id");
-    sqlx::query(&format!("UPDATE generation_usage g SET status='interrupted',finished_at=NOW(),usage_complete=FALSE,charged_tokens={charge} WHERE user_id=$1 AND status='reserved' AND NOT {LIVE}")).bind(owner).execute(&mut **tx).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE generation_usage g SET status='interrupted',finished_at=NOW(),usage_complete=FALSE,charged_tokens={charge} WHERE user_id=$1 AND status='reserved' AND NOT {LIVE}"))).bind(owner).execute(&mut **tx).await?;
     Ok(())
 }
 /// Settle a turn whose streamed output size is unknown; without reported usage,
@@ -418,7 +418,7 @@ pub async fn finish_with_output_in(
     // one request at least, whether or not its silent ones were counted.
     let context = "CASE WHEN $9::bigint>0 THEN CEIL($9::bigint/4.0)::bigint ELSE GREATEST($8::bigint,1)*CEIL(context_bytes/4.0)::bigint END";
     let output = output_estimate("$7::bigint");
-    sqlx::query(&format!("UPDATE generation_usage SET status=CASE WHEN status='interrupted' THEN status ELSE $2 END,prompt_tokens=$3,completion_tokens=$4,total_tokens=$5,usage_complete=$6,charged_tokens=CASE WHEN $5::bigint IS NULL THEN {context}+{output} WHEN $8::bigint>0 OR $9::bigint>0 THEN $5::bigint+{context} END,finished_at=NOW() WHERE generation_id=$1 AND (status='reserved' OR (purpose='follow_up' AND status='interrupted' AND NOT usage_complete))")).bind(generation).bind(status).bind(prompt).bind(completion).bind(total).bind(complete).bind(output_bytes).bind(requests).bind(bytes).execute(&mut **tx).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE generation_usage SET status=CASE WHEN status='interrupted' THEN status ELSE $2 END,prompt_tokens=$3,completion_tokens=$4,total_tokens=$5,usage_complete=$6,charged_tokens=CASE WHEN $5::bigint IS NULL THEN {context}+{output} WHEN $8::bigint>0 OR $9::bigint>0 THEN $5::bigint+{context} END,finished_at=NOW() WHERE generation_id=$1 AND (status='reserved' OR (purpose='follow_up' AND status='interrupted' AND NOT usage_complete))"))).bind(generation).bind(status).bind(prompt).bind(completion).bind(total).bind(complete).bind(output_bytes).bind(requests).bind(bytes).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -506,11 +506,11 @@ struct ByModel {
 }
 /// The last 30 days by UTC day, oldest first.
 async fn daily(pool: &PgPool, owner: Uuid) -> Result<Vec<Daily>, ApiError> {
-    Ok(sqlx::query_as::<_,Daily>(&format!("SELECT to_char(g.created_at AT TIME ZONE 'UTC','YYYY-MM-DD') AS date,to_char(NOW() AT TIME ZONE 'UTC','YYYY-MM-DD') AS today,{AGGREGATES} FROM generation_usage g WHERE user_id=$1 AND created_at >= (date_trunc('day',NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')-INTERVAL '29 days' GROUP BY date ORDER BY date")).bind(owner).fetch_all(pool).await?)
+    Ok(sqlx::query_as::<_,Daily>(sqlx::AssertSqlSafe(format!("SELECT to_char(g.created_at AT TIME ZONE 'UTC','YYYY-MM-DD') AS date,to_char(NOW() AT TIME ZONE 'UTC','YYYY-MM-DD') AS today,{AGGREGATES} FROM generation_usage g WHERE user_id=$1 AND created_at >= (date_trunc('day',NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')-INTERVAL '29 days' GROUP BY date ORDER BY date"))).bind(owner).fetch_all(pool).await?)
 }
 /// The last 30 days per model, most tokens first.
 async fn by_model(pool: &PgPool, owner: Uuid) -> Result<Vec<ByModel>, ApiError> {
-    Ok(sqlx::query_as::<_,ByModel>(&format!("SELECT g.model,{AGGREGATES} FROM generation_usage g WHERE user_id=$1 AND created_at >= (date_trunc('day',NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')-INTERVAL '29 days' GROUP BY g.model ORDER BY COALESCE(SUM(g.total_tokens),0) DESC LIMIT 20")).bind(owner).fetch_all(pool).await?)
+    Ok(sqlx::query_as::<_,ByModel>(sqlx::AssertSqlSafe(format!("SELECT g.model,{AGGREGATES} FROM generation_usage g WHERE user_id=$1 AND created_at >= (date_trunc('day',NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')-INTERVAL '29 days' GROUP BY g.model ORDER BY COALESCE(SUM(g.total_tokens),0) DESC LIMIT 20"))).bind(owner).fetch_all(pool).await?)
 }
 /// When this replica started, for the About card.
 static STARTED: std::sync::LazyLock<DateTime<Utc>> = std::sync::LazyLock::new(Utc::now);
@@ -797,11 +797,13 @@ async fn own_overview(
     let cells_sql = span.cells_sql("g.created_at >= $1 AND g.user_id=$2");
     let (cells, hours, limits) = tokio::try_join!(
         async {
-            Ok(sqlx::query_as::<_, Cell>(&cells_sql)
-                .bind(span.start)
-                .bind(user.id)
-                .fetch_all(pool)
-                .await?)
+            Ok(
+                sqlx::query_as::<_, Cell>(sqlx::AssertSqlSafe(cells_sql.as_str()))
+                    .bind(span.start)
+                    .bind(user.id)
+                    .fetch_all(pool)
+                    .await?,
+            )
         },
         hours_of_week(pool, user.id, span.start, &zone),
         effective_limits(pool, user.id)
@@ -886,7 +888,7 @@ async fn admin_usage(
     let ids: Vec<Uuid> = users.iter().map(|user| user.id).collect();
     let aggregate_sql = format!("SELECT user_id,created_at >= (date_trunc('day',NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS today,{AGGREGATES} FROM generation_usage g WHERE user_id=ANY($1) AND created_at >= (date_trunc('day',NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')-INTERVAL '29 days' GROUP BY user_id,today");
     let (aggregates, overrides, defaults) = tokio::try_join!(
-        sqlx::query_as::<_, UserCounts>(&aggregate_sql)
+        sqlx::query_as::<_, UserCounts>(sqlx::AssertSqlSafe(aggregate_sql.as_str()))
             .bind(&ids)
             .fetch_all(&state.store.pool),
         sqlx::query_as::<_, (Uuid, Value)>(
@@ -991,7 +993,7 @@ const SCOPE: &str = "g.created_at >= $1 AND ($2::timestamptz IS NULL OR g.create
     AND ($4::text IS NULL OR g.model=$4)";
 /// Binds a query's SCOPE. The caller adds what the query takes from $5 on.
 fn scoped<'q, T>(
-    sql: &'q str,
+    sql: impl sqlx::SqlSafeStr,
     start: DateTime<Utc>,
     end: Option<DateTime<Utc>>,
     group: Option<Uuid>,
@@ -1133,10 +1135,10 @@ async fn read_overview(
     let (mut one, mut two) = tokio::try_join!(Lane::open(pool, until), Lane::open(pool, until))?;
     let ((cells, previous, choices), (counted, active, mut people, searched)) = tokio::try_join!(
         async {
-            let cells = scoped::<Cell>(&cells_sql, start, None, group, model)
+            let cells = scoped::<Cell>(sqlx::AssertSqlSafe(cells_sql.as_str()), start, None, group, model)
                 .fetch_all(one.next().await?)
                 .await?;
-            let previous = scoped::<Totals>(&totals_sql, before, Some(start), group, model)
+            let previous = scoped::<Totals>(sqlx::AssertSqlSafe(totals_sql.as_str()), before, Some(start), group, model)
                 .fetch_one(one.next().await?)
                 .await?;
             let choices: Vec<String> = sqlx::query_scalar("SELECT DISTINCT model FROM generation_usage WHERE model IS NOT NULL AND created_at >= NOW()-INTERVAL '90 days' ORDER BY model")
@@ -1258,9 +1260,15 @@ async fn people_counts(
     model: Option<&str>,
 ) -> Result<PeopleCounts, sqlx::Error> {
     let sql = format!("WITH used AS (SELECT g.model,g.purpose,g.user_id FROM generation_usage g WHERE {SCOPE} GROUP BY 1,2,3) SELECT FALSE,model,COUNT(DISTINCT user_id) FROM used GROUP BY model UNION ALL SELECT TRUE,purpose,COUNT(DISTINCT user_id) FROM used GROUP BY purpose UNION ALL SELECT NULL,NULL,COUNT(DISTINCT user_id) FROM used");
-    let rows = scoped::<(Option<bool>, Option<String>, i64)>(&sql, start, None, group, model)
-        .fetch_all(db)
-        .await?;
+    let rows = scoped::<(Option<bool>, Option<String>, i64)>(
+        sqlx::AssertSqlSafe(sql.as_str()),
+        start,
+        None,
+        group,
+        model,
+    )
+    .fetch_all(db)
+    .await?;
     let mut out = PeopleCounts {
         all: 0,
         of: HashMap::new(),
@@ -1283,9 +1291,15 @@ async fn people_by_bucket(
     model: Option<&str>,
 ) -> Result<HashMap<i32, i64>, sqlx::Error> {
     let sql = format!("SELECT bucket,COUNT(*) FROM (SELECT {} AS bucket,g.user_id FROM generation_usage g WHERE {SCOPE} GROUP BY 1,2) used GROUP BY bucket", span.bucket_sql());
-    let rows = scoped::<(i32, i64)>(&sql, span.start, None, group, model)
-        .fetch_all(db)
-        .await?;
+    let rows = scoped::<(i32, i64)>(
+        sqlx::AssertSqlSafe(sql.as_str()),
+        span.start,
+        None,
+        group,
+        model,
+    )
+    .fetch_all(db)
+    .await?;
     Ok(rows.into_iter().collect())
 }
 /// Every bucket with requests, oldest first.
@@ -1315,7 +1329,7 @@ async fn heaviest(
     limit: i64,
 ) -> Result<Vec<Heavy>, sqlx::Error> {
     let sql = format!("SELECT u.id,u.username,u.display_name,u.enabled,MAX(g.created_at) AS last_active,{AGGREGATES} FROM generation_usage g JOIN users u ON u.id=g.user_id WHERE {SCOPE} AND ($5='' OR strpos(lower(u.username),lower($5))>0 OR strpos(lower(u.display_name),lower($5))>0) GROUP BY u.id ORDER BY COALESCE(SUM(g.total_tokens),0) DESC,COUNT(*) DESC,u.username LIMIT $6");
-    scoped::<Heavy>(&sql, start, None, group, model)
+    scoped::<Heavy>(sqlx::AssertSqlSafe(sql.as_str()), start, None, group, model)
         .bind(search)
         .bind(limit)
         .fetch_all(db)
@@ -1338,10 +1352,16 @@ async fn person_lines(
     ids: &[Uuid],
 ) -> Result<HashMap<Uuid, Line>, sqlx::Error> {
     let sql = format!("SELECT g.user_id,{} AS bucket,{AGGREGATES} FROM generation_usage g WHERE {SCOPE} AND g.user_id=ANY($5) GROUP BY 1,2", span.bucket_sql());
-    let cells = scoped::<PersonCell>(&sql, span.start, None, group, model)
-        .bind(ids)
-        .fetch_all(db)
-        .await?;
+    let cells = scoped::<PersonCell>(
+        sqlx::AssertSqlSafe(sql.as_str()),
+        span.start,
+        None,
+        group,
+        model,
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await?;
     let mut lines: HashMap<Uuid, Line> = HashMap::new();
     for cell in cells {
         lines
@@ -1407,7 +1427,9 @@ async fn used_today(
 ) -> Result<Vec<(Uuid, i64, i64, i64)>, sqlx::Error> {
     let sql = format!("SELECT t.user_id,t.requests,t.charged,t.reserved_tokens FROM (SELECT g.user_id,COALESCE(SUM(COALESCE(g.charged_tokens,g.total_tokens)),0)::bigint AS charged,{AGGREGATES} FROM generation_usage g WHERE {SCOPE} GROUP BY g.user_id) t");
     let today = Span::new(1, Utc::now()).start;
-    scoped(&sql, today, None, group, None).fetch_all(db).await
+    scoped(sqlx::AssertSqlSafe(sql.as_str()), today, None, group, None)
+        .fetch_all(db)
+        .await
 }
 impl Allowances {
     async fn load(

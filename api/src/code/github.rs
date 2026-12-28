@@ -417,10 +417,11 @@ async fn renewed(s: &AppState, user: Uuid) -> Result<Account, ApiError> {
     // To renew, the row is locked and read again: another replica may have renewed it
     // meanwhile, and a refresh token works once.
     let mut tx = s.store.pool.begin().await?;
-    let row: Option<AccountRow> = sqlx::query_as(&format!("{ACCOUNT} FOR UPDATE"))
-        .bind(user)
-        .fetch_optional(&mut *tx)
-        .await?;
+    let row: Option<AccountRow> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("{ACCOUNT} FOR UPDATE")))
+            .bind(user)
+            .fetch_optional(&mut *tx)
+            .await?;
     let sealed = row.as_ref().map(|(_, sealed, _)| sealed.clone());
     let (login, tokens) = read_account(&connections, user, row)?;
     if tokens.fresh() {

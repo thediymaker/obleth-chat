@@ -527,7 +527,10 @@ async fn stored_alternatives_share_the_total_storage_budget(pool: PgPool) {
 #[sqlx::test(migrations = false)]
 async fn migration_preserves_existing_linear_message_ids_and_selected_history(pool: PgPool) {
     for migration in MIGRATOR.iter().filter(|m| m.version <= 9) {
-        sqlx::raw_sql(&migration.sql).execute(&pool).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(migration.sql.as_str()))
+            .execute(&pool)
+            .await
+            .unwrap();
     }
     let owner = user(&pool).await;
     let chat = Uuid::new_v4();
@@ -544,7 +547,10 @@ async fn migration_preserves_existing_linear_message_ids_and_selected_history(po
     sqlx::query("INSERT INTO messages(id,conversation_id,ordinal,role,content,status)VALUES($1,$2,0,'user','Original prompt','completed')").bind(prompt).bind(chat).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO messages(id,conversation_id,ordinal,role,content,status,generation_id)VALUES($1,$2,1,'assistant','Original answer','completed',$3)").bind(answer).bind(chat).bind(Uuid::new_v4()).execute(&pool).await.unwrap();
     for migration in MIGRATOR.iter().filter(|m| m.version >= 10) {
-        sqlx::raw_sql(&migration.sql).execute(&pool).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(migration.sql.as_str()))
+            .execute(&pool)
+            .await
+            .unwrap();
     }
     let restored = Store::new(pool).get(owner, chat).await.unwrap();
     assert_eq!(

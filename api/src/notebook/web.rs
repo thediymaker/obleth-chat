@@ -445,15 +445,15 @@ struct Job {
 /// pages are read one after another. Reads a stopped replica left are taken up again,
 /// and failed after TRIES.
 async fn claim(pool: &PgPool, owner: Uuid) -> Result<Option<Job>, sqlx::Error> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE notebook_page_reads SET status = 'failed', claimed_at = NULL, finished_at = NOW(),
              error = 'Reading stopped before it finished. Try again.'
          WHERE owner_id = $1 AND status = 'reading' AND claimed_at < NOW() - INTERVAL '{CLAIM}' AND attempts >= {TRIES}"
-    ))
+    )))
     .bind(owner)
     .execute(pool)
     .await?;
-    let row: Option<(Uuid, Uuid, Uuid, Option<Uuid>, bool, String)> = sqlx::query_as(&format!(
+    let row: Option<(Uuid, Uuid, Uuid, Option<Uuid>, bool, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE notebook_page_reads SET claimed_at = NOW(), attempts = attempts + 1
          WHERE id = (SELECT id FROM notebook_page_reads
                      WHERE owner_id = $1 AND status = 'reading' AND (claimed_at IS NULL OR claimed_at < NOW() - INTERVAL '{CLAIM}')
@@ -461,7 +461,7 @@ async fn claim(pool: &PgPool, owner: Uuid) -> Result<Option<Job>, sqlx::Error> {
                                        AND r.claimed_at >= NOW() - INTERVAL '{CLAIM}')
                      ORDER BY requested_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
          RETURNING id, project_id, collection_id, document_id, again, url"
-    ))
+    )))
     .bind(owner)
     .fetch_optional(pool)
     .await?;
@@ -591,12 +591,12 @@ pub async fn recover(s: &AppState) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
-    let owners: Vec<Uuid> = sqlx::query_scalar(&format!(
+    let owners: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT DISTINCT owner_id FROM notebook_page_reads
          WHERE status = 'reading' AND requested_at < NOW() - INTERVAL '30 seconds'
            AND (claimed_at IS NULL OR claimed_at < NOW() - INTERVAL '{CLAIM}')
          LIMIT 50"
-    ))
+    )))
     .fetch_all(pool)
     .await?;
     for owner in owners {

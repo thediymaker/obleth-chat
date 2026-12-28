@@ -58,9 +58,9 @@ pub fn path_ids(chat: &str) -> String {
 
 /// The owner of a chat `viewer` may read, or not found.
 async fn readable(pool: &PgPool, viewer: Uuid, id: Uuid) -> Result<Uuid, ApiError> {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT c.owner_id FROM conversations c WHERE c.id = $2 AND (c.owner_id = $1 OR {SEES})"
-    ))
+    )))
     .bind(viewer)
     .bind(id)
     .fetch_optional(pool)
@@ -348,9 +348,9 @@ async fn attachment(
         format!(" AND m.id IN {}", path_ids("$3"))
     };
     let row: Option<crate::attachments::DownloadRow> = sqlx::query_as(
-        &format!("SELECT a.name, {}, a.data, a.object_key FROM attachments a
+        sqlx::AssertSqlSafe(format!("SELECT a.name, {}, a.data, a.object_key FROM attachments a
          WHERE a.id = $1 AND a.owner_id = $2
-           AND EXISTS (SELECT 1 FROM message_attachments ma JOIN messages m ON m.id = ma.message_id WHERE ma.attachment_id = a.id AND m.conversation_id = $3{shown})", crate::attachments::SERVED_TYPE),
+           AND EXISTS (SELECT 1 FROM message_attachments ma JOIN messages m ON m.id = ma.message_id WHERE ma.attachment_id = a.id AND m.conversation_id = $3{shown})", crate::attachments::SERVED_TYPE)),
     )
     .bind(file)
     .bind(owner)

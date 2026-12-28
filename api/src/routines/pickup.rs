@@ -75,10 +75,10 @@ pub async fn queue_slot(
     let Some(project) = project else {
         return Ok(0);
     };
-    let visible: bool = sqlx::query_scalar(&format!(
+    let visible: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS(SELECT 1 FROM projects p WHERE p.id = $2 AND {})",
         crate::projects::VISIBLE
-    ))
+    )))
     .bind(owner)
     .bind(project)
     .fetch_one(&mut *tx)
@@ -1045,10 +1045,10 @@ async fn save(
 ) -> Result<Json<Value>, ApiError> {
     let (user, settings) = person(&s, &headers, true).await?;
     let pool = &s.store.pool;
-    let name: String = sqlx::query_scalar(&format!(
+    let name: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT p.name FROM projects p WHERE p.id = $2 AND {}",
         crate::projects::VISIBLE
-    ))
+    )))
     .bind(user.id)
     .bind(project)
     .fetch_optional(pool)

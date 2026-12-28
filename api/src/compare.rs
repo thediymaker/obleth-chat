@@ -78,9 +78,11 @@ impl Settings {
 const COLUMNS: &str = "close_call, close_gap, hard, sample_every, daily_limit";
 
 async fn settings(pool: &PgPool) -> Result<Settings, sqlx::Error> {
-    sqlx::query_as(&format!("SELECT {COLUMNS} FROM compare_settings WHERE id"))
-        .fetch_one(pool)
-        .await
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM compare_settings WHERE id"
+    )))
+    .fetch_one(pool)
+    .await
 }
 
 /// Whether a reply starting now could be compared, so its request is worth keeping.

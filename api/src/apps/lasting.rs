@@ -388,11 +388,11 @@ async fn end(
         Err(e) => ("failed", &Value::Null, Some(e)),
     };
     let mut tx = pool.begin().await?;
-    let ended: Option<Option<Uuid>> = sqlx::query_scalar(&format!(
+    let ended: Option<Option<Uuid>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "UPDATE app_runs r SET status = $3, output = $4, error = $5, finished_at = NOW(), now = NULL, claim = NULL, claimed_until = NULL,
              trace = CASE WHEN $6 = '[]'::jsonb THEN {KEPT_TRACE} ELSE $6 END
          WHERE id = $1 AND claim = $2 AND status = 'running' RETURNING actor_id"
-    ))
+    )))
     .bind(run)
     .bind(claim)
     .bind(status)
@@ -582,11 +582,11 @@ pub(super) async fn stop(
 ) -> Result<(), ApiError> {
     let pool = &state.store.pool;
     let mut tx = pool.begin().await?;
-    let stopped: Option<Option<Uuid>> = sqlx::query_scalar(&format!(
+    let stopped: Option<Option<Uuid>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "UPDATE app_runs r SET status = 'failed', error = $4, finished_at = NOW(), now = NULL, claim = NULL, claimed_until = NULL,
              trace = {KEPT_TRACE}
          WHERE id = $1 AND app_id = $2 AND ($3::uuid IS NULL OR actor_id = $3) AND status = 'running' AND definition IS NOT NULL RETURNING actor_id"
-    ))
+    )))
     .bind(run)
     .bind(app)
     .bind(actor)

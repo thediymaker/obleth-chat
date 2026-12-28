@@ -78,10 +78,10 @@ async fn chat_project(
     let Some(project) = exists.ok_or_else(ApiError::not_found)? else {
         return Ok(None);
     };
-    let row: Option<(Uuid, String, bool)> = sqlx::query_as(&format!(
+    let row: Option<(Uuid, String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT p.id, p.name, p.owner_id = $1 FROM projects p WHERE p.id = $2 AND {}",
         crate::projects::VISIBLE
-    ))
+    )))
     .bind(user)
     .bind(project)
     .fetch_optional(pool)

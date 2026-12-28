@@ -241,7 +241,7 @@ fn bind_due<'q>(
 pub async fn due(pool: &PgPool) -> Result<Vec<Uuid>, sqlx::Error> {
     let sql =
         format!("SELECT d.id FROM project_log_days d WHERE {DUE} ORDER BY d.work_at LIMIT $5");
-    bind_due(sqlx::query(&sql))
+    bind_due(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())))
         .bind(BATCH)
         .fetch_all(pool)
         .await?
@@ -284,7 +284,7 @@ pub(super) async fn claim_due(pool: &PgPool, id: Uuid) -> Result<Option<Claimed>
          WHERE d.id = $5 AND {DUE}
          RETURNING d.id, d.project_id, d.owner_id, d.day, d.time_zone, d.work_at"
     );
-    let row = bind_due(sqlx::query(&sql))
+    let row = bind_due(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())))
         .bind(id)
         .bind(CLAIM_SECS)
         .fetch_optional(pool)
@@ -924,10 +924,10 @@ impl Writer {
             done_without(pool, day).await?;
             return Ok(());
         };
-        let name: Option<String> = sqlx::query_scalar(&format!(
+        let name: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT p.name FROM projects p WHERE p.id = $2 AND {}",
             crate::projects::VISIBLE
-        ))
+        )))
         .bind(day.owner)
         .bind(day.project)
         .fetch_optional(pool)

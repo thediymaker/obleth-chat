@@ -447,10 +447,10 @@ impl Store {
     /// chats ran can be stopped.
     pub async fn sweep_temporary_owners(&self) -> Result<Vec<Uuid>, ApiError> {
         const DUE: &str = "temporary AND (left_at IS NOT NULL OR updated_at < NOW() - make_interval(hours => $1))";
-        let due: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!(
+        let due: Vec<(Uuid, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT owner_id, id FROM conversations WHERE {DUE}
              AND (active_generation IS NULL OR generation_expires <= NOW()) ORDER BY updated_at, id LIMIT 100"
-        ))
+        )))
         .bind(TEMPORARY_CHAT_HOURS)
         .fetch_all(&self.pool)
         .await?;
@@ -458,9 +458,9 @@ impl Store {
         for (owner, id) in due {
             let mut tx = self.begin_owner(owner, Require::Any).await?;
             recover_expired_in(&mut tx, owner).await?;
-            let still: bool = sqlx::query_scalar(&format!(
+            let still: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT EXISTS(SELECT 1 FROM conversations WHERE {DUE} AND id = $2 AND owner_id = $3)"
-            ))
+            )))
             .bind(TEMPORARY_CHAT_HOURS)
             .bind(id)
             .bind(owner)
@@ -496,10 +496,10 @@ impl Store {
     ) -> Result<Conversation, ApiError> {
         let mut tx = self.owner_transaction(viewer).await?;
         // Asked again now: a fork can wait its turn, and the share may have ended since.
-        let still: Option<Uuid> = sqlx::query_scalar(&format!(
+        let still: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT c.id FROM conversations c WHERE c.id = $2 AND c.owner_id = $3 AND (c.owner_id = $1 OR {}) FOR SHARE OF c",
             crate::shares::SEES
-        ))
+        )))
         .bind(viewer)
         .bind(id)
         .bind(owner)
@@ -1346,9 +1346,9 @@ async fn read_conversation(
     owner: Uuid,
     id: Uuid,
 ) -> Result<Conversation, ApiError> {
-    let row = sqlx::query_as::<_, ConversationSummary>(&format!(
+    let row = sqlx::query_as::<_, ConversationSummary>(sqlx::AssertSqlSafe(format!(
         "SELECT {SUMMARY} FROM conversations WHERE id = $1 AND owner_id = $2"
-    ))
+    )))
     .bind(id)
     .bind(owner)
     .fetch_optional(&mut **tx)

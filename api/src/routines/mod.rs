@@ -238,9 +238,9 @@ impl Routine {
 
 /// The person's routine, or Not found.
 pub async fn one(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Routine, ApiError> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM routines r WHERE r.id = $1 AND r.owner_id = $2"
-    ))
+    )))
     .bind(id)
     .bind(owner)
     .fetch_optional(pool)
@@ -252,7 +252,7 @@ pub async fn one(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Routine, ApiErr
 /// The person's routines, oldest first, each with its project (while they may open
 /// it), its last run and whether a run is going.
 pub async fn list_for(pool: &PgPool, owner: Uuid) -> Result<Vec<Value>, sqlx::Error> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS}, p.name AS project_name, p.color AS project_color,
                 l.status AS last_status, l.summary AS last_summary, l.started_at AS last_started,
                 l.conversation_id AS last_chat,
@@ -264,7 +264,7 @@ pub async fn list_for(pool: &PgPool, owner: Uuid) -> Result<Vec<Value>, sqlx::Er
                             ORDER BY x.started_at DESC LIMIT 1) l ON TRUE
          WHERE r.owner_id = $1 ORDER BY r.created_at, r.id",
         crate::projects::VISIBLE
-    ))
+    )))
     .bind(owner)
     .fetch_all(pool)
     .await?;
@@ -443,10 +443,10 @@ pub async fn check_for(
         return Err(ApiError::bad("Choose a model you may use"));
     }
     if let Some(project) = input.project_id {
-        let visible: bool = sqlx::query_scalar(&format!(
+        let visible: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM projects p WHERE p.id = $2 AND {})",
             crate::projects::VISIBLE
-        ))
+        )))
         .bind(user.id)
         .bind(project)
         .fetch_one(pool)
@@ -458,10 +458,10 @@ pub async fn check_for(
     if input.collection_ids.len() > 8 {
         return Err(ApiError::bad("A routine can search up to 8 collections"));
     }
-    let collections: Vec<Uuid> = sqlx::query_scalar(&format!(
+    let collections: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT c.id FROM knowledge_collections c WHERE c.id = ANY($2) AND {} ORDER BY c.name",
         crate::knowledge::VISIBLE
-    ))
+    )))
     .bind(user.id)
     .bind(&input.collection_ids)
     .fetch_all(pool)
@@ -935,9 +935,9 @@ async fn remove(
     if found.is_none() {
         return Err(ApiError::not_found());
     }
-    let chats: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!(
+    let chats: Vec<(Uuid, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT owner_id, conversation_id FROM routine_runs WHERE routine_id = $1 AND {FORGOTTEN}"
-    ))
+    )))
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;

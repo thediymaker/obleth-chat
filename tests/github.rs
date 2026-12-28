@@ -1399,11 +1399,13 @@ async fn a_project_is_linked_to_a_repository_and_pushes_and_pulls(pool: PgPool) 
         .await
         .unwrap();
     for table in ["project_code_bundles", "project_code_tips"] {
-        sqlx::query(&format!("DELETE FROM {table} WHERE project_id = $1"))
-            .bind(r)
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE project_id = $1"
+        )))
+        .bind(r)
+        .execute(&pool)
+        .await
+        .unwrap();
     }
     let (status, again) = call(
         &app,

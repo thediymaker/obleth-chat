@@ -120,6 +120,8 @@ async fn serve_kube(kube: Arc<FakeKube>) -> (String, PathBuf) {
         .unwrap();
     let ca_file = std::env::temp_dir().join(format!("obleth-fake-kube-{}.pem", Uuid::new_v4()));
     std::fs::write(&ca_file, ca.pem()).unwrap();
+    // Deprecated for its lack of post-quantum key exchange only.
+    #[allow(deprecated)]
     let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
